@@ -1,6 +1,6 @@
 # mdctrl-core 文档历史
 
-> 文档状态：草案 · 最后复核：2026-12-03
+> 文档状态：草案 · 最后复核：2026-12-04
 
 > History 记录文档从首次观察到当前状态的完整链条，包含节点、变更、系列、溯源、身份关联与 Git 锚点。
 
@@ -521,7 +521,7 @@ HistoryTreeWindow {
 | principal 缺少能力 | `permission.denied` |
 | 未预期错误 | `internal` |
 
-扫描覆盖缺口用 `HistoryHead.state = Unknown` 表达，不作为错误。`error.md` 统一 `HistoryError` 枚举、错误分类与 protocol 错误码映射。
+扫描覆盖缺口用 `HistoryHead.state = Unknown` 表达，不作为错误。`error.md` 汇总 `HistoryError`、错误码映射与 `ErrorReport`，错误契约以 protocol 为准。
 
 ## 9 与 protocol、server、document、write、index 的分工
 

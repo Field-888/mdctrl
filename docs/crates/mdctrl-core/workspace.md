@@ -1,6 +1,6 @@
 # mdctrl-core 工作区
 
-> 文档状态：草案 · 最后复核：2026-12-03
+> 文档状态：草案 · 最后复核：2026-12-04
 
 > Workspace 把工作区根、状态、路径与配置收拢为 core 的基础领域值，供 server 组合，供 Document 与 History 使用。
 
@@ -49,7 +49,7 @@ Workspace 的约定：
 - `state` 与根标记、schema 版本保持一致；
 - `config` 由合法配置层组装，来源指纹可追溯。
 
-core 提供三类纯操作：`classify(markers, schema_version)` 判定工作区状态，`validate_document_path(path)` 执行路径的词法校验，`assemble_config(layers)` 组装有效配置。Workspace 的构造过程同时校验上述约定，违反约定时返回 `WorkspaceError`。
+core 提供三类纯操作：`classify(markers, schema_version)` 判定工作区状态，`validate_document_path(path)` 执行路径的词法校验，`assemble_config(layers)` 组装有效配置。Workspace 的构造过程同时校验上述约定，违反约定时以 `ErrorReport` 返回。
 
 workspace store 由 server 持有，负责文档清单、扫描覆盖、文件监听、锁与端点。core 的 Workspace 是值模型，Document 与 History 通过 server 传入的观察值获得状态。
 
@@ -408,7 +408,7 @@ Workspace 的错误集中在根、配置、schema、状态、可写性与路径�
 | 工作区或配置不可写 | `workspace.not_writable` |
 | 路径越界或指向内部状态 | `path.rejected` |
 
-`workspace.md` 说明这些条件的触发位置；`error.md` 统一 `WorkspaceError` 枚举、错误分类与 protocol 错误码映射。错误消息使用英文，面向用户的文案由 client 按错误码组织。
+`workspace.md` 说明这些条件的触发位置；`error.md` 汇总 `WorkspaceError`、错误码映射与 `ErrorReport`。错误契约以 protocol 为准，错误消息使用英文，面向用户的文案由 client 按错误码组织。
 
 ## 9 与 server、protocol 的分工
 

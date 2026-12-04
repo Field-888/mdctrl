@@ -1,6 +1,6 @@
 # mdctrl-core 技术文档
 
-> 文档状态：草案 · 最后复核：2026-12-02
+> 文档状态：草案 · 最后复核：2026-12-04
 
 > core 是 mdctrl 的领域基础库，提供 Workspace、Document、History 的状态模型，以及 Bus、Error 控制模型。core 由值类型、纯函数和 trait 组成；调用方持有实例。
 
@@ -41,8 +41,8 @@ core 的模型分为领域模型与控制模型。领域模型描述文档与工
 | Workspace | 工作区身份、根语义、状态、路径、配置 |
 | Document | 文档身份、状态、摘要、元数据、标签、生命周期、链接 |
 | History | 文档历史 DAG、节点、变更、溯源、身份关联、Git 锚点 |
-| Bus | 内部 command/query/event、服务注册与分派 |
-| Error | 各模型错误、错误码映射与上下文 |
+| Bus | BusCommand / BusQuery / BusEvent、服务注册与分派 |
+| Error | CoreError、ErrorReport、模块错误与错误码映射 |
 
 ## 3 文档地图
 
@@ -51,14 +51,14 @@ core 的模型分为领域模型与控制模型。领域模型描述文档与工
 | [workspace.md](workspace.md) | Workspace、根语义、路径、配置 |
 | [document.md](document.md) | Document、元数据、标签、生命周期、链接 |
 | [history.md](history.md) | DAG、节点、变更、溯源与 Git 锚点 |
-| [bus.md](bus.md) | 命令、查询、事件与服务注册 |
-| [error.md](error.md) | 错误类型与错误码映射 |
-| [implementation.md](implementation.md) | crate 布局、公共 API、投影与测试 |
+| [bus.md](bus.md) | BusCommand、BusQuery、BusEvent 与服务注册 |
+| [error.md](error.md) | CoreError、ErrorReport 与错误码映射 |
+| implementation.md（延后） | crate 布局、公共 API、投影与测试 |
 
 阅读路径：
 
-- 实现 server：`workspace` → `document` → `history` → `bus` / `error` → `implementation`
-- 扩展 core：`document` → `history` → `bus` / `error` → `implementation`
+- 实现 server：`workspace` → `document` → `history` → `bus` / `error` → implementation（延后）
+- 扩展 core：`document` → `history` → `bus` / `error` → implementation（延后）
 - 评审 core：`document` → `history` → `bus` / `error`
 
 ## 4 与 protocol、server、render 的分工

@@ -1,6 +1,6 @@
 # mdctrl-core 文档
 
-> 文档状态：草案 · 最后复核：2026-12-03
+> 文档状态：草案 · 最后复核：2026-12-04
 
 > Document 是 core 对单篇文档的语义模型，覆盖身份、状态、版本、元数据、标签、生命周期与链接值。
 
@@ -242,7 +242,7 @@ Document 的错误条件：
 | principal 缺少能力 | `permission.denied` |
 | 未预期错误 | `internal` |
 
-元数据缺失、生命周期非法或标签未注册不产生错误：生命周期转为 `Unknown`，标签保留在 `custom` 并给出提示。`document.md` 说明这些条件的触发位置；`error.md` 统一 `DocumentError` 枚举、错误分类与 protocol 错误码映射。
+元数据缺失、生命周期非法或标签未注册不产生错误：生命周期转为 `Unknown`，标签保留在 `custom` 并给出提示。`document.md` 说明这些条件的触发位置；`error.md` 汇总 `DocumentError`、错误码映射与 `ErrorReport`，错误契约以 protocol 为准。
 
 ## 9 与 protocol、server、render、history、index、write 的分工
 
