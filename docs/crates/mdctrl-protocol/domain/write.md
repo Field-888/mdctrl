@@ -1,6 +1,6 @@
 # mdctrl-protocol 文档写入
 
-> 文档状态：草案 · 最后复核：2026-11-27
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > write 定义编辑提案、差异、审批、写入、撤销与溯源关联。
 
@@ -70,7 +70,7 @@ Proposal {
   new_version?,
   diff: [DiffHunk],
   applied_hunks?,
-  conflict?: { current_version },
+  conflict?: { reason, current_version? },
   undo_available,
   undo_deadline?,
   undone_at?,
@@ -95,6 +95,12 @@ ProposalStatus {
   Expired,
   Undone
 }
+
+ConflictReason {
+  ContentChanged,
+  TargetDeleted,
+  TargetExists
+}
 ```
 
 状态含义：
@@ -104,7 +110,7 @@ ProposalStatus {
 | `Pending` | 等待审批 |
 | `Applied` | 全部差异已写入 |
 | `PartiallyApplied` | 选中差异已写入 |
-| `Conflicted` | 审批时版本不匹配 |
+| `Conflicted` | 审批时版本不匹配，或目标文件已删除 / 已存在 |
 | `Failed` | 写入失败，文档未改变 |
 | `NeedsReview` | 写入结果不确定，需要人工核对 |
 | `Rejected` | User 拒绝提案 |
@@ -113,6 +119,8 @@ ProposalStatus {
 | `Undone` | 已执行写入在撤销窗口内被撤销 |
 
 `Approved` 与 `Applying` 是内部过渡状态，不进入协议。`Conflicted` 是终态，重新写入需要创建新提案。
+
+`conflict.reason` 记录审批时的冲突原因：`ContentChanged` 表示当前指纹与 `base_version` 不一致，`TargetDeleted` 表示 `Update` 的目标已缺失，`TargetExists` 表示 `Create` 的目标已出现。`current_version` 只在目标仍存在且可读时返回；目标缺失或不可读时省略。
 
 `undo_available` 表达调用者当前是否可以撤销。owner 由 server 内部保存为稳定主体身份，不以会话为粒度。
 
@@ -170,9 +178,10 @@ WriteApproveRequest {
 - 未选中的差异随提案结束，不进入文档。
 - 审批前版本检查：
   - 当前指纹与 `base_version` 一致：继续；
-  - 不一致：状态变为 `Conflicted`，`conflict.current_version` 携带当前版本，文档保持原内容。
-- `Create` 提案在审批时目标路径已存在：状态变为 `Conflicted`。
-- `Update` 提案在审批时目标路径缺失：状态变为 `Conflicted`。
+  - 不一致：状态变为 `Conflicted`，`conflict.reason = ContentChanged`，`current_version` 携带当前版本，文档保持原内容。
+- `Create` 提案在审批时目标路径已存在：状态变为 `Conflicted`，`conflict.reason = TargetExists`，不返回 `current_version`。
+- `Update` 提案在审批时目标路径缺失：状态变为 `Conflicted`，`conflict.reason = TargetDeleted`，不返回 `current_version`。
+- 目标存在但不可读：状态变为 `Conflicted`，`conflict.reason = ContentChanged`，`current_version` 省略。
 - 已过期返回 `write.proposal_expired`。
 - 包含未知差异块或空选择返回 `write.invalid_hunk`。
 - 非 User 调用返回 `permission.denied`。
@@ -201,6 +210,7 @@ WriteApproveRequest {
 
 - history 记录变更与 `Provenance`；
 - document 发布 `document.changed`；
+- history 暂时拒写时文档快照仍生效，`document.changed` 标记 `history_state = Lagged`，历史恢复后只发布 `history.changed`；
 - write 发布 `proposal.changed`；
 - 所有 client 重新读取文档与提案状态。
 
@@ -235,7 +245,8 @@ WriteUndoRequest {
 ```
 
 - 只接受 `Applied` 与 `PartiallyApplied` 提案。
-- 权限为 owner，策略主体还需要 `workspace.undo`。
+- 权限为 owner，策略主体还需要 `workspace.undo`；该能力默认不授予，需显式授权。
+- 其他主体即使持有 `workspace.undo`，也不能代撤销别人的提案。
 - 自撤销不再走人工审批，但仍使用统一 apply 流程。
 - 每个提案最多撤销一次，撤销后不支持 redo。
 - 撤销成功后状态为 `Undone`，记录 `undone_at` 与 `undone_version`。

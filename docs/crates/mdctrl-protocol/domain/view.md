@@ -1,6 +1,6 @@
 # mdctrl-protocol 视图
 
-> 文档状态：草案 · 最后复核：2026-11-27
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > view 定义 document.view 的 View 载荷、行模型、样式 token、媒体占位与诊断。
 
@@ -10,7 +10,7 @@ view 是阅读与检索的派生域，入口是 document 域的 `document.view`�
 
 View 使用 [base.md](../base.md) 的 `DocumentPath`、`DocumentVersion`、`Viewport`、`SourceSpan`、`ResourceId` 与 `PageInfo`。文档查看请求、exact/latest 与观察语义由 [document.md](document.md) 定义；样式 token 到终端颜色的映射由 client 主题负责。
 
-`Viewport` 使用 base 的 `{ start_line, height, width }`；`start_line` 为 0-based 布局行，`width` 以终端 Cell 为单位。`document.view` 请求以 `viewport` 表达视口。
+`Viewport` 使用 base 的 `{ start_line, height, width }`；`start_line` 为 0-based 布局行，`width` 以终端 Cell 为单位。`document.view` 请求以 `viewport` 表达视口。View 不表达水平偏移；布局行由 server 按宽度生成，client 不横向滚动文档内容。首版不提供增量补丁，`view.incremental` 只作为后续能力。
 
 ## 2 View 结构
 
@@ -30,6 +30,21 @@ View {
 - `lines` 只包含当前视口覆盖的布局行。
 - `media` 收集视口内媒体资源的描述符；`ViewLine.media_id` 引用对应条目。
 - `diagnostics` 是视口内的行内诊断；workspace 级 findings 由 health 域提供。
+- `viewport` 回传 server 实际使用的视口；请求携带源码定位时，`start_line` 由 server 调整。
+
+View 是 render `RenderView` 的协议投影，字段关系如下：
+
+| RenderView | View |
+| --- | --- |
+| `RenderLine` | `ViewLine` |
+| `RenderSpan` | `Span` |
+| `RenderMedia` | `MediaDescriptor` |
+| `RenderDiagnostic` | `ViewDiagnostic` |
+| `RenderStyle` | `style_token` 与修饰字段 |
+| `LinkId` | 由 server/index 解析为 `ViewLink` |
+| `MediaId` | 由 server 映射为 `ResourceId` |
+
+`document`、`version` 与 `viewport` 由 server 补充；`total_lines`、行、媒体与诊断来自 `DocLayout` 与 `RenderView`。server 还负责最终链接分类、媒体资源描述与诊断合并。
 
 ## 3 行与片段
 
@@ -45,7 +60,11 @@ ViewLine {
 
 Span {
   text,
-  style_token,       // StyleToken
+  style_token,       // StyleToken，基础语义角色
+  emphasis?,
+  strong?,
+  strikethrough?,
+  code?,
   display_width,
   source_span?,
   anchor?,
@@ -54,10 +73,13 @@ Span {
 ```
 
 `BlockId` 是文档版本内稳定的不透明字符串。`block_id` 把同一块折行产生的多行归组，支持选择、复制与后续编辑定位。
-- `source_span` 把布局行与片段映射回源码位置。
+- `Span.text` 是 server 渲染后的文本；`source_span` 把布局行与片段映射回 Markdown 源码位置。
 - `display_width` 由 server 按 Unicode 显示宽度计算，client 以它为准布置 Cell。
 - `LineKind` 表达布局差异；标题、引用、列表等语义由 `style_token` 表达。
 - `Span.anchor` 用于标题跳转；正文链接使用 `ViewLink`。
+- 空白布局行映射为空文本 `ViewLine`，`spans` 为空，`display_width` 为 0。
+- `style_token` 是基础角色；`emphasis`、`strong`、`strikethrough`、`code` 是行内修饰，可以与基础 token 叠加。`code` 修饰表示行内代码，代码块由 `style_token = code` 表达。链接样式由 `ViewLink` 表达，不新增复合 token。
+- client 先应用 `style_token`，再应用修饰字段；未知 token 回退到 `text` 并记录诊断。
 
 ```text
 ViewLink {
@@ -91,6 +113,7 @@ View 使用语义 token：
 | `diagnostic_error` / `diagnostic_warning` / `diagnostic_info` | 诊断标记 |
 
 - client 把 token 映射到终端颜色与修饰。
+- `Span` 的修饰字段与 token 正交；client 先应用 token，再叠加 `emphasis`、`strong`、`strikethrough`、`code`。
 - 未知 token 回退到 `text`，并记录诊断。
 - 主题选择与终端配色由 client 管理；server 提供语义 token。
 - `theme_mode` 影响媒体资源的明暗渲染；普通文本布局由 server 维持。
@@ -142,7 +165,7 @@ ViewDiagnostic {
 - `code` 是稳定标识；来自健康规则的诊断使用对应 rule id。`message` 面向人类。
 - 诊断可以来自链接解析、媒体失败、编码问题或健康规则。
 - 行内诊断通过 `source_span` 定位；client 在对应行显示标记。
-- workspace 级 findings 由 `health.check` 提供，View 承载当前视口的行内诊断。
+- 没有源码位置的文档级诊断，在视口包含文档起始行时返回；workspace 级 findings 由 `health.check` 提供，View 承载当前视口的行内诊断。
 
 ## 7 失效与版本
 
@@ -169,7 +192,7 @@ View 失效由上游事件触发，client 按需重新查询。`view.incremental
 | document | `document.view` 是入口；提供文档版本、链接与观察语义 |
 | render | 生成布局行、断行、缩进与显示宽度 |
 | media | 提供媒体资源、`media.read`、就绪/失败事件与降级内容 |
-| plugin | 插件命令返回 `PluginView`；client 在插件面板显示，文档 View 保持文档专属 |
+| plugin | 插件命令返回 `PluginView`；宿主转换为标准 View/Layout，client 在插件面板显示，文档 View 保持文档专属 |
 | index | 提供链接解析结果与行内诊断输入 |
 | health | 提供 workspace findings；View 承载当前视口的行内诊断 |
 | client | 消费 View、映射样式 token、栅格化 Cell、缓存视口 |

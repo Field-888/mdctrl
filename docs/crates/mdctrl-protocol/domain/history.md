@@ -1,12 +1,12 @@
 # mdctrl-protocol 文档历史
 
-> 文档状态：草案 · 最后复核：2026-11-26
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > history 记录文档观察、内容与状态变化、身份关联、写入与撤销溯源。
 
 ## 1 定位
 
-history 是基础状态域，负责记录 server 对文档的观察、内容与状态变化、身份关联、写入与撤销溯源。每个 `DocumentPath` 维护一颗 `DocHistoryTree`；节点组成有向无环图，默认视图呈现 Active 节点，Audit 视图保留完整观察记录。
+history 是基础状态域，负责记录 server 对文档的观察、内容与状态变化、Git 封装、身份关联、写入与撤销溯源。每个 `DocumentPath` 维护一颗 `DocHistoryTree`；节点分 Observation 与 Commit 封装两类，组成有向无环图。默认视图呈现 Active 节点，Audit 视图保留完整观察记录。
 
 history 使用 [base.md](../base.md) 的 `DocumentPath`、`DocumentVersion`、`Timestamp`、`PageRequest` 与 `PageInfo`。文档查看、写入与健康分别由 document、write 与 health 提供。
 
@@ -38,10 +38,11 @@ DocHistoryTree {
 }
 ```
 
-- `parent_ids` 表达文件历史父节点。
+- `nodes` 同时包含 Observation 节点与 Commit 封装节点。
+- `parent_ids` 表达历史树父节点：Observation 链内指向上一 Observation，链起点指向 Commit 封装节点；Commit 封装指向上一 Commit 封装。
 - 无 Git 时节点单父，图呈链表。
-- 有 Git 时分支产生多个子节点；merge 节点使用多个 `parent_ids`。
-- `current` 表达当前工作区或检出位置；`heads` 表达分支与引用位置；`refs` 表达 branch、tag 与 detached HEAD。
+- 有 Git 时分支产生多个子节点；merge 的 Commit 封装节点使用多个 `parent_ids`。
+- `current` 表达当前工作区或检出位置；提交后指向 Commit 封装节点，未提交时指向 Observation 节点；`heads` 表达分支与引用位置；`refs` 表达 branch、tag 与 detached HEAD。
 
 ```text
 HistoryHead {
@@ -60,7 +61,7 @@ GitRef {
 }
 ```
 
-`Unknown` 是覆盖缺口状态，只出现在 `HistoryHead`；节点状态取 `Present`、`Unreadable` 与 `Deleted`。
+`Unknown` 是覆盖缺口状态，只出现在 `HistoryHead`；Observation 节点状态取 `Present`、`Unreadable` 与 `Deleted`，Commit 封装节点没有 `state`。
 
 ## 4 节点、变更与状态
 
@@ -70,19 +71,27 @@ GitRef {
 DocHistoryNode {
   id,                // HistoryNodeId
   path,
-  kind,              // Created | Modified | Deleted | Unreadable | Restored | Merged
-  state,             // Present | Unreadable | Deleted
-  version?,          // 节点内最后一次可读版本
-  parent_ids: [HistoryNodeId],
+  role,              // Observation | Commit
+  kind?,             // Observation: Created | Modified | Deleted | Unreadable | Restored | Merged
+  state?,            // Observation: Present | Unreadable | Deleted
+  version?,          // Observation 内最后一次可读版本
+  parent_ids: [HistoryNodeId], // Observation 链内指向上一 Observation，链起点指向 Commit；Commit 指向上一 Commit
   started_at,
   ended_at?,
   change_count,
   status,            // Active | Absorbed | Abandoned | Archived
   status_reason?,    // Committed | Superseded | BranchSwitch | Discarded | Rewritten
-  absorbed_by?,      // Absorbed 节点指向承接的 commit 节点
-  absorbed_node_ids?,// commit 节点引用被吸收的工作区链
+  absorbed_by?,      // Observation 节点指向封装的 Commit 节点
+  absorbed_node_ids?,// Commit 节点封装的历史节点
   git?,              // GitAnchor
   changes?           // 详情查询时返回
+}
+```
+
+```text
+HistoryNodeRole {
+  Observation,
+  Commit
 }
 ```
 
@@ -103,6 +112,8 @@ HistoryNodeStatusReason {
 }
 ```
 
+`role = Observation` 的节点承载文档变化，`kind`、`state` 与 `changes` 只属于这类节点。`role = Commit` 的节点是历史树的封装节点：它不表达新的文档变化，也没有自己的 `changes`；`absorbed_node_ids` 指向距离上一次 commit 以来的所有 Observation 节点，`change_count` 汇总这些节点的 change 数。节点详情查询 commit 节点时，`changes` 可以按时间顺序展开被封装节点的 change，但这不是 commit 节点新增的 change。
+
 ### 4.2 变更
 
 ```text
@@ -110,7 +121,7 @@ HistoryChange {
   id,                // ChangeId
   node_id,
   path,
-  kind,              // 与节点 kind 对齐
+  kind,              // 与所属 Observation 节点 kind 对齐
   observed_at,
   version?,
   size?,
@@ -119,7 +130,7 @@ HistoryChange {
 }
 ```
 
-非 `Modified` 节点包含一条 change；`Modified` 节点是 series，包含窗口内的多条 change。审批写入与撤销产生的 change 都使用 `source = ServerWrite`。撤销 `Create` 提案时 `kind = Deleted`，撤销 `Update` 提案时 `kind = Modified`；`provenance_id` 分别指向原写入或撤销产生的 `Provenance`。
+change 只属于 `role = Observation` 的节点。非 `Modified` 节点包含一条 change；`Modified` 节点是 series，包含窗口内的多条 change；`role = Commit` 的封装节点没有自己的 change。审批写入与撤销产生的 change 都使用 `source = ServerWrite`。撤销 `Create` 提案时 `kind = Deleted`，撤销 `Update` 提案时 `kind = Modified`；`provenance_id` 分别指向原写入或撤销产生的 `Provenance`。
 
 ### 4.3 状态机
 
@@ -136,9 +147,10 @@ HistoryChange {
 | 多父合并 | 内容合入 | `Merged` | `Present` |
 | 任意 | 扫描覆盖缺口 | 无新节点 | `Unknown` 头 |
 
+- 上表描述 `role = Observation` 节点的状态机；`role = Commit` 的封装节点不参与文档状态转换。
 - 纯观察更新 `HistorySummary.last_observed_at`，节点列表保持原样。
 - 扫描覆盖缺口把 head 置为 `Unknown`，change 列表保持原样。
-- 每次内容或状态变化建立一个节点；`kind` 表达节点相对父节点的变化类型。
+- 每次内容或状态变化建立一个 Observation 节点；`kind` 表达节点相对父节点的变化类型。
 
 ### 4.4 Modified series
 
@@ -166,15 +178,17 @@ HistoryChange {
 
 commit 改变该文件时：
 
-- 建立 Active commit 节点；
-- `parent_ids` 指向活跃工作区链的起点父节点；merge 时指向 Git 父提交对应的文件节点；
-- `absorbed_node_ids` 引用活跃工作区链；
+- 建立 Active 的 commit 封装节点，`role = Commit`；
+- `parent_ids` 指向上一个 commit 封装节点；merge 时指向 Git 父提交对应的 commit 封装节点；
+- `absorbed_node_ids` 引用距离上一次 commit 以来的所有 Observation 节点；
 - `GitAnchor` 记录 commit、父提交、branch 与 `worktree_state = Clean`；
-- 工作区链节点标记 `Absorbed`，原因 `Committed`，`absorbed_by` 指向 commit 节点；
-- refs 与 `current` 指向 commit 节点；
-- commit 节点的 `change_count` 汇总自身与被吸收链的 change 数量，详情查询按时间顺序合并 changes。
+- 被封装的 Observation 节点标记 `Absorbed`，原因 `Committed`，`absorbed_by` 指向 commit 封装节点；
+- refs 与 `current` 指向 commit 封装节点；
+- commit 封装节点没有自己的 change，`change_count` 等于被封装节点的 change 总数；详情查询按时间顺序展开被封装节点的 changes。
 
-commit 未改变该文件时，节点列表保持原样，工作区链保持 Active。commit 内容与链分歧时，commit 节点按 Git 父提交建立；参与结果的链标记 `Absorbed`，未参与结果的链标记 `Abandoned`，原因 `Superseded`。
+commit 未改变该文件时，不建立 commit 封装节点，节点列表保持原样，工作区链保持 Active。commit 内容与链分歧时，commit 封装节点按 Git 父提交建立；参与结果的链标记 `Absorbed`，未参与结果的链标记 `Abandoned`，原因 `Superseded`。
+
+初始导入通过 Git 观察重建 Observation 节点，再按 commit 建立封装节点；每个改变该文件的提交对应一个 commit 封装节点，被封装节点承载 `source = Git` 的 change。初始导入不额外为 commit 节点新增 change。
 
 ### 5.2 分支切换与丢弃
 
@@ -183,18 +197,18 @@ commit 未改变该文件时，节点列表保持原样，工作区链保持 Act
 
 ### 5.3 rebase / amend / force-push
 
-- 新 commit 节点保持 Active；
-- ref 更新后，失去引用的旧提交节点标记 `Archived`，原因 `Rewritten`；
+- 新的 Commit 封装节点保持 Active；
+- ref 更新后，失去引用的旧 Commit 封装节点标记 `Archived`，原因 `Rewritten`；
 - 仍被其他 branch 或 tag 引用的节点保持 Active；
 - refs 更新到新节点。
 
 ### 5.4 Active 与 Audit
 
-- `Active` 视图只返回 `Active` 节点；
-- `Audit` 视图返回全部节点与状态；
-- Active 节点的 `parent_ids` 指向 Active 节点；
-- 分支结构由 refs 指向 commit 节点表达；
-- dirty 叶子、放弃链与旧提交节点保留在 Audit 视图；
+- `Active` 视图返回 Active 的 commit 封装节点与当前未提交的 Observation 链；被封装节点不单独返回；
+- `Audit` 视图返回全部节点与状态，包括 commit 封装节点及其内部的 Observation 节点；
+- Active 节点的 `parent_ids` 指向 Active 节点；commit 封装节点的 `parent_ids` 指向上一个 commit 封装节点；
+- 分支结构由 refs 与 commit 封装节点表达；
+- dirty 叶子、放弃链与旧提交封装节点保留在 Audit 视图；
 - 隐藏节点按 `[history]` 保留策略清理。
 
 ## 6 查询类型与结果
@@ -242,7 +256,7 @@ HistoryTreeReply {
 }
 ```
 
-`view = Active` 只返回 Active 节点；`view = Audit` 返回全部节点与状态。`ref` 从指定分支或标签开始；`depth`、`limit` 与 `cursor` 控制图窗口与继续加载；`truncated` 表示当前窗口之外仍有节点。
+`nodes` 同时包含 Observation 节点与 Commit 封装节点。`view = Active` 返回 Active 的 Commit 封装节点与当前未提交的 Observation 链；`view = Audit` 返回全部节点与状态，并展开封装节点内部。`ref` 从指定分支或标签开始；`depth`、`limit` 与 `cursor` 控制图窗口与继续加载；`truncated` 表示当前窗口之外仍有节点。
 
 ### 6.3 节点
 
@@ -258,7 +272,7 @@ HistoryNodeDetail {
 }
 ```
 
-`history.node` 按节点 id 返回详情；commit 节点按 `absorbed_node_ids` 合并工作区链的 changes，`absorbed_nodes` 提供审计引用。隐藏节点同样可以通过节点 id 查询。
+`history.node` 按节点 id 返回详情；commit 封装节点按 `absorbed_node_ids` 展开被封装节点的 changes，`absorbed_nodes` 提供审计引用。commit 封装节点自身不新增 change。隐藏节点同样可以通过节点 id 查询。
 
 ### 6.4 变更
 
@@ -276,7 +290,7 @@ HistoryChangesReply {
 }
 ```
 
-省略 `path` 时返回工作区范围的 change 列表；`since` 是包含下界的时间过滤；默认只返回 Active 节点的 changes，`view = Audit` 包含隐藏节点；结果按 `observed_at` 降序、`ChangeId` 降序排列。
+省略 `path` 时返回工作区范围的 change 列表；`since` 是包含下界的时间过滤；默认返回 Active 视图内的 changes，包括 Commit 封装节点所封装 Observation 节点的 changes；`view = Audit` 包含隐藏节点；结果按 `observed_at` 降序、`ChangeId` 降序排列。
 
 ### 6.5 溯源
 
@@ -370,13 +384,22 @@ GitAnchor {
 }
 ```
 
-`parent_ids` 表达文件历史父节点；`GitAnchor.parent_commits` 表达 Git 提交父节点。Git 持有提交图、branch、tag、diff 与提交信息；`DocHistoryTree` 通过 `GitAnchor` 与 `GitRef` 关联提交与分支。作者信息默认保留姓名。
+`parent_ids` 表达历史树父节点：Observation 节点在链内指向上一 Observation，链起点指向 Commit 封装节点；Commit 封装节点指向上一 Commit 封装节点；`GitAnchor.parent_commits` 表达 Git 提交父节点。`GitRef.node_id` 指向对应的 Commit 封装节点；`HistoryHead.node_id` 在提交后指向 Commit 封装节点，未提交时指向 Observation 节点。Git 持有提交图、branch、tag、diff 与提交信息；`DocHistoryTree` 通过 `GitAnchor` 与 `GitRef` 关联提交与分支。作者信息默认保留姓名。
 
-Git 缺失时，`DocHistoryTree` 以链表维护，Git 字段省略；Git 出现后新增节点带锚点，已有节点保持原样。
+Git 缺失时，`DocHistoryTree` 以链表维护，Git 字段省略；Git 出现后新增节点带锚点，已有节点保持原样。`GitSnapshot` 是 core/server 的内部输入，不进入 wire；协议只暴露 `GitAnchor` 与 `GitRef`。
 
 ## 8 事件、错误与协作
 
 ### 8.1 事件
+
+```text
+HistoryState {
+  Synced,
+  Lagged
+}
+```
+
+`document.changed.history_state` 使用 `HistoryState`；`Lagged` 表示文档快照已更新、历史尚未持久化，历史恢复后只发布 `history.changed`。
 
 ```text
 history.changed {
@@ -394,13 +417,15 @@ history.changed {
 
 - `Node`：新建 Active 节点；
 - `Change`：向开放 series 追加 change；
-- `Integrate`：commit 吸收、工作区链放弃、旧提交归档导致 Active 视图变化；
+- `Integrate`：Commit 封装节点建立、工作区链放弃、旧提交归档导致 Active 视图变化；
 - `Ref`：branch、tag 或 HEAD 变化；
 - `Provenance`：溯源创建或状态变化，包括撤销产生的溯源；
 - `Identity`：身份关联创建或确认；
 - scope 为 `workspace`；client 收到后重新读取摘要、树或变更；
 - 纯观察与 Git 元数据刷新通过摘要查询体现；
 - `document.changed` 使用 document scope，表达文档状态变化。
+
+历史库暂时拒写时，`document.changed` 携带 `history_state = Lagged`；history 查询在 `Reply.warnings` 中返回 `history.lagged`，历史恢复后只发布 `history.changed`。`history.lagged` 是警告，不是错误。
 
 ### 8.2 错误
 

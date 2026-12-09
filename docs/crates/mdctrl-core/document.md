@@ -1,6 +1,6 @@
 # mdctrl-core 文档
 
-> 文档状态：草案 · 最后复核：2026-12-04
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > Document 是 core 对单篇文档的语义模型，覆盖身份、状态、版本、元数据、标签、生命周期与链接值。
 
@@ -224,7 +224,7 @@ DocumentSummary {
 }
 ```
 
-`Document::summary` 从当前 Document 生成摘要。server 的 workspace store 维护文档清单、扫描覆盖与分页顺序，`document.list` 返回摘要与 `scan_complete`、`scan_updated_at`。
+`Document::summary` 从当前 Document 生成摘要。`size` 与 `modified_at` 未知时省略；`version` 保留上一次可读版本。server 的 workspace store 维护文档清单、扫描覆盖与分页顺序，`document.list` 返回摘要与 `scan_complete`、`scan_updated_at`。
 
 列表包含 `Present`、`Unreadable` 与 `Unknown` 文档；`Deleted` 文档通过变更事件与历史表达。搜索结果与 TUI 文件树使用同一摘要，标签用于分组与过滤。
 

@@ -97,7 +97,7 @@ start_line .. min(start_line + height, total_lines)
 - view 只读取 `DocLayout.lines`，不生成额外行，不调整块高度；
 - `viewport` 保持请求值，`total_lines` 来自 `DocLayout`。
 
-`viewport.width` 与 `DocLayout.width` 不一致时，view 返回 `ViewError::WidthMismatch`。不同宽度对应不同 `DocLayout`，由 server 重新布局后再次调用 view。
+RenderView 不表达水平偏移；布局行由 layout 按宽度生成，view 只做垂直切片。`viewport.width` 与 `DocLayout.width` 不一致时，view 返回 `ViewError::WidthMismatch`。不同宽度对应不同 `DocLayout`，由 server 重新布局后再次调用 view。
 
 滚动与翻页只改变 `start_line`。主题变化由 client 处理，媒体就绪只更新媒体描述，两者都不触发布局或 view 切片。
 
@@ -166,7 +166,7 @@ RenderStyle {
 
 layout 输出的 `ResolvedStyle` 在 view 中保持为 `RenderStyle`。view 保留强调、加粗、删除线、代码与基础 token 的组合，不把组合样式压成单一颜色或单一 token。
 
-server 在协议投影时处理 `View.Span.style_token` 与样式修饰字段。组合样式与单 token 的对齐属于协议层；view 只保留 render 的样式信息。
+protocol 已采用“基础 `style_token` + `emphasis` / `strong` / `strikethrough` / `code` 修饰字段”；server 投影时保留 render 的组合样式，client 先应用 token 再应用修饰。view 只保留 render 的样式信息，不负责协议字段展开。
 
 `RenderSpan.link` 保存 `LinkId`。view 不判断链接目标是文档、资源、外部 URL 还是未解析状态；server/index 使用 `DocModel.links` 完成分类并生成 `ViewLink`。
 
@@ -245,7 +245,7 @@ server 投影时：
 - 把 `MediaId` 解析为 `ResourceId`，补充媒体状态与实际尺寸；
 - 把 `RenderDiagnostic` 映射为 `ViewDiagnostic`。
 
-`View.Span.style_token` 当前是单 token；组合样式在协议投影阶段处理。view 输出 `RenderStyle`，server 负责 token 组合规则或修饰字段的最终表达。
+protocol 的 `View.Span` 使用基础 `style_token` 与可选修饰字段；view 输出 `RenderStyle`，server 负责把 token 与修饰字段展开到协议。
 
 ## 9 缓存与错误
 

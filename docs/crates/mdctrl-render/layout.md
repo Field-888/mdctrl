@@ -1,6 +1,6 @@
 # mdctrl-render 布局
 
-> 文档状态：草案 · 最后复核：2026-12-06
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > layout 把宽度无关的 DocModel 转换成按终端宽度排布好的 DocLayout，为 view 提供可切片的布局行。
 
@@ -252,7 +252,7 @@ ResolvedStyle {
 
 layout 结合块上下文与 `DocModel` 的 `TextStyle` 生成 `ResolvedStyle`。标题层级、引用、列表标记、代码、链接与表格表头分别映射到对应样式。
 
-view 把 `ResolvedStyle` 投影为 `RenderStyle`；server 再投影为 protocol 样式 token 或修饰字段。组合样式需要 protocol 与 client 对齐；layout 保持标志组合，不把组合样式压成单一颜色。
+view 把 `ResolvedStyle` 投影为 `RenderStyle`；server 再投影为 protocol 的基础 `style_token` 与修饰字段。layout 保持标志组合，不把组合样式压成单一颜色或单一 token。
 
 `LayoutSpan.link` 保留 `LinkId`。layout 只负责链接文本的断行与源码位置，链接目标分类、`DocumentLink` 与 `ViewLink` 由 server/index 完成。
 

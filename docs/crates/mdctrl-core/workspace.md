@@ -1,6 +1,6 @@
 # mdctrl-core 工作区
 
-> 文档状态：草案 · 最后复核：2026-12-04
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > Workspace 把工作区根、状态、路径与配置收拢为 core 的基础领域值，供 server 组合，供 Document 与 History 使用。
 
@@ -82,18 +82,32 @@ Workspace 的状态覆盖发现、初始化、迁移与错误处理：
 | 状态 | 进入条件 | server 动作 |
 | --- | --- | --- |
 | `Ready` | 共享配置与本地状态都存在，schema 当前 | 正常加载 |
-| `SharedOnly` | 只有 `mdctrl.toml` | 补齐本地状态，进入 `Ready` |
-| `LocalOnly` | 只有 `.mdctrl/` | 使用内置默认配置，可补齐共享配置 |
+| `SharedOnly` | 只有 `mdctrl.toml` | 存在共享配置即视为用户已授权；启动阶段补齐本地状态，进入 `Ready` |
+| `LocalOnly` | 只有 `.mdctrl/` | 使用内置默认配置，可通过初始化入口补齐共享配置 |
 | `Migrating` | 本地 schema 较旧 | 备份并迁移，进入 `Ready` 或 `Error` |
 | `Error` | 状态损坏或 schema 较新 | 返回错误，等待修复 |
 
+```text
+WorkspaceState {
+  Ready,
+  SharedOnly,
+  LocalOnly,
+  Migrating,
+  Error
+}
+```
+
+protocol 的 `WorkspaceStatus.state` 使用同一组取值，不额外引入 `Uninitialized`。
+
 状态转换由 server 驱动：
 
-- `SharedOnly → Ready`：server 创建 `.mdctrl` 子目录、本地配置与 `meta.toml`；
-- `LocalOnly → Ready`：server 使用内置默认配置启动，`workspace.init` 可补齐共享配置；
+- `SharedOnly → Ready`：存在 `mdctrl.toml` 即视为用户已授权；server 在启动阶段创建 `.mdctrl` 子目录、本地配置与 `meta.toml`，用户知晓该行为；
+- `LocalOnly → Ready`：server 使用内置默认配置启动，共享配置可在后续初始化入口补齐；
 - `Migrating → Ready/Error`：server 备份历史与配置后执行迁移，成功后重新分类；
 - `Error → Ready`：用户修复配置或升级程序后重新加载；
 - `Ready` 在配置变更后保持 `Ready`，由 server 重新组装有效配置。
+
+`runtime.hello` 只接受已初始化工作区：未找到根标记返回 `workspace.not_found`，找到根标记但初始化未完成返回 `workspace.not_initialized`。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成；`SharedOnly` 是用户已知晓的例外。
 
 `classify` 负责初始状态判定，`Workspace` 的构造过程校验状态与标记、schema 的一致性。`Error` 保留已有状态供诊断；配置解析失败返回 `workspace.config_invalid`，运行中的 Workspace 保持原状态与旧配置。
 
@@ -129,7 +143,7 @@ workspace_id = "..."
 schema_version = 1
 ```
 
-`workspace.init` 生成 `workspace_id` 并写入 `meta.toml`，server 重启后读取同一值；新克隆、新机器或重建本地状态时生成新 ID。schema 迁移更新 `schema_version` 并保留 `workspace_id`。
+`mdctrl init` 的 server 初始化入口生成 `workspace_id` 并写入 `meta.toml`，server 重启后读取同一值；新克隆、新机器或重建本地状态时生成新 ID。schema 迁移更新 `schema_version` 并保留 `workspace_id`。
 
 `lock` 使用操作系统文件锁，server 在存活期间持续持有。进程退出或崩溃时操作系统释放锁，占用判断以锁状态为准，锁文件本身可以保留。
 
@@ -168,7 +182,7 @@ schema_version = 1
 
 ### 5.5 初始化、迁移与恢复
 
-`workspace.init` 的运行时流程由 server 文档描述。core 定义必需目录、`meta.toml` 字段、`WorkspaceSchemaVersion` 与持久化分类；server 负责创建目录、写入 `meta.toml`、建立本地配置、在缺少共享配置时创建 `mdctrl.toml`、确保 `.gitignore` 忽略 `.mdctrl/`，并在需要时迁移旧版本。
+`mdctrl init` 的运行时流程由 server 文档描述。core 定义必需目录、`meta.toml` 字段、`WorkspaceSchemaVersion` 与持久化分类；server 在会话建立前完成初始化，负责创建目录、写入 `meta.toml`、建立本地配置、在缺少共享配置时创建 `mdctrl.toml`、确保 `.gitignore` 忽略 `.mdctrl/`，并在需要时迁移旧版本。
 
 初始化保持幂等：已有目录与文件保留，缺失项补齐。schema 较旧时 server 备份历史与配置后迁移，更新 `meta.toml` 的 `schema_version`；schema 较新时返回 `workspace.schema_unsupported`，Workspace 进入 `Error`。
 
@@ -234,7 +248,7 @@ EffectiveConfig {
 
 `ConfigFingerprint` 对配置文件的原始字节计算，用于判断文件是否变化以及 `base_fingerprint` 冲突。`EffectiveConfig` 保存解析后的类型化分区与参与组装的配置层，`layers` 保留共享层与本地层的指纹顺序；内置默认由 core 提供，作为组装基础。
 
-`ConfigFingerprint` 目前作为 core 内部值类型使用；protocol 评审时再决定是否上收到 base。
+`ConfigFingerprint` 已由 protocol base 定义；core 使用统一类型，哈希算法与计算实现留在 server 内部。
 
 ### 7.3 通用规则
 
@@ -339,7 +353,7 @@ series 参数控制连续编辑压缩为 `Modified` 节点的窗口；达到任�
 | `lock` | 共享 | `{}` | 插件 id 到校验和的映射 |
 | `capabilities` | 本地 | `{}` | 插件 id 到已批准能力的映射 |
 
-`declarations` 与 `lock` 由团队维护，控制插件加载与版本；`capabilities` 记录本机批准的 `workspace.read`、`workspace.propose`、`command.invoke` 与 `network.access`。插件声明的其他请求在宿主校验时被拒绝。
+`declarations` 与 `lock` 由团队维护，控制插件加载与版本；`capabilities` 记录本机批准的 `workspace.read`、`workspace.propose`、`workspace.undo`、`command.invoke` 与 `network.access`。`workspace.undo` 默认不授予，安装时由用户显式勾选；插件声明的其他请求在宿主校验时被拒绝。
 
 #### 7.4.8 `[agent]`
 
@@ -398,6 +412,7 @@ Workspace 的错误集中在根、配置、schema、状态、可写性与路径�
 | 条件 | 错误码 |
 | --- | --- |
 | 未找到根标记 | `workspace.not_found` |
+| 找到根标记但初始化未完成 | `workspace.not_initialized` |
 | 锁被其他 server 持有 | `workspace.locked` |
 | 配置解析或类型错误 | `workspace.config_invalid` |
 | 配置写入的基准指纹不一致 | `workspace.config_conflict` |

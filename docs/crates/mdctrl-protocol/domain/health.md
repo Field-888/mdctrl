@@ -1,6 +1,6 @@
 # mdctrl-protocol 健康检查
 
-> 文档状态：草案 · 最后复核：2026-11-26
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > health 读取链接图、历史、Git 快照与文档元数据，生成结构化健康报告。
 
@@ -46,6 +46,7 @@ HealthReport {
     rules?,
     severity?
   },
+  coverage: HealthCoverage,
   summary: HealthSummary,
   findings: [HealthFinding],
   page: PageInfo,
@@ -55,8 +56,14 @@ HealthReport {
   checked_at
 }
 
+HealthCoverage {
+  complete,
+  checked_documents,
+  unchecked: [{ path?, rule?, reason }]
+}
+
 HealthSummary {
-  documents,
+  documents,        // 已检查文档数
   findings,
   truncated,
   by_severity: { error, warning, info },
@@ -68,8 +75,11 @@ HealthSummary {
 - `rules` 限制规则集合；未知规则返回 `health.rule_not_found`。
 - `severity` 取 `error`、`warning`、`info`，过滤 `findings` 的展示；`summary` 始终基于所选路径与规则集合的完整结果。
 - `page` 控制 `findings` 分页；`summary.truncated` 标记结果截断。
+- `coverage.complete` 表示本次检查是否覆盖请求范围；目录无法枚举、文档无法读取或规则无法判定时为 false。
+- `coverage.unchecked` 列出未检查的路径、规则与原因；未知目录中的文档数保持未知，不计入 `summary.documents`。
+- `severity` 只过滤 `findings`，不改变 `coverage` 与 `summary`。
 - `index_version` 标注链接图与索引数据基于哪一版索引。
-- `index_coverage` 在索引覆盖存在缺口时携带失败区域。
+- `index_coverage` 表示索引数据质量，与 `coverage` 分开；前者回答索引是否完整，后者回答本次健康检查是否完整。
 - `git_available` 表示 `stale` 是否使用 Git 提交时间。
 - `checked_at` 是本次检查时间。
 
@@ -101,10 +111,12 @@ HealthFinding {
 - `page` 使用 `PageRequest` 与 `PageInfo`；结果数量受 `MAX_RESULTS` 约束。
 - 结果截断时 `summary.truncated` 标记，`summary` 计数保持完整。
 - TUI 与 CLI 共享同一报告；CLI 将报告映射为 `--fail-on` 与退出码，退出码语义由 CLI 定义。
+- `coverage.complete = false` 时，CLI 默认按不完整检查处理，可在自身信封中映射为 `check_incomplete` 与退出码 4；`--allow-partial` 按发现问题的严重度决定 0 或 5。TUI 只在完整检查且发现总数为零时显示“未发现问题”。
 
 ## 6 版本、覆盖与失效
 
-- `HealthReport.index_version` 与 `index_coverage` 表达数据来源与覆盖质量。
+- `HealthReport.index_version` 与 `index_coverage` 表达索引数据来源与覆盖质量；`coverage` 表达本次健康检查覆盖。
+- 历史库滞后导致某条规则无法判定时，将受影响的路径与规则列入 `coverage.unchecked`，其余规则照常返回。
 - `git_available = false` 时，`stale` 使用 frontmatter 与 history 时间。
 - 索引缺失或损坏时返回 `index.unavailable`。
 - 健康结果作为派生状态按需重新计算。

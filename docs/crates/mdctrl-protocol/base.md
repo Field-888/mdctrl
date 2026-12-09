@@ -1,6 +1,6 @@
 # mdctrl-protocol 基础值模型
 
-> 文档状态：草案 · 最后复核：2026-11-27
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > base 定义 protocol 中跨原语、跨消息、跨外部端口共同使用的值、编码与兼容规则。
 
@@ -26,6 +26,9 @@ base 是 protocol 的共同值模型。它规定标识、路径、版本、时�
 | `SubscriptionId` | server | 事件订阅句柄 |
 | `ProposalId` | server | 写入提案句柄 |
 | `HunkId` | server | 写入差异块句柄 |
+| `HistoryNodeId` | server | 文档历史节点句柄 |
+| `ChangeId` | server | 文档历史 change 句柄 |
+| `ProvenanceId` | server | 写入与撤销溯源句柄 |
 | `RunId` | server | agent 运行句柄 |
 | `ResourceId` | server | 媒体资源句柄 |
 | `PluginId` | server | 插件句柄 |
@@ -76,6 +79,7 @@ base 定义路径的合法形式；server 的工作区文档访问接口执行�
 | `WorkspaceSchemaVersion` | server | 本地状态迁移 |
 | `DocumentVersion` | server | 文档版本 |
 | `DocumentFingerprint` | server | 内容身份、写入基准、`exact` 匹配 |
+| `ConfigFingerprint` | server | 配置层内容身份与 `base_fingerprint` 冲突判断 |
 | `DocumentRevision` | server | 排序与展示 |
 | `IndexVersion` | server | 搜索、健康、反链结果标注 |
 | `ViewGeneration` | client | 丢弃过期视图响应 |
@@ -83,6 +87,8 @@ base 定义路径的合法形式；server 的工作区文档访问接口执行�
 `ProtocolVersion` 由 major 与 minor 组成，均为无符号整数。major 处理语义上的破坏性变化，minor 增加兼容能力。`WireSchemaVersion` 使用无符号整数，在消息信封结构发生破坏性变化时递增。`WorkspaceSchemaVersion` 用于 `.mdctrl` 本地状态迁移。
 
 `DocumentVersion` 由 `DocumentFingerprint` 与 `DocumentRevision` 组成。`DocumentFingerprint` 是不透明字符串，表达文档内容身份；写入基准与 `exact` 匹配使用指纹。`DocumentRevision` 是 `u64` 单调序号，在 server 生命周期内用于排序与展示，server 重启后重新开始。
+
+`ConfigFingerprint` 是不透明字符串，按配置文件原始字节计算；共享层与本地层各计算一份，只做相等比较，用于判断配置层是否变化以及 `base_fingerprint` 冲突。哈希算法不进入协议，后续可以替换。
 
 `IndexVersion` 是 `u64` 单调序号，随索引提交或重建递增，用于标注搜索、健康与反链结果基于哪一版索引。视图有效性由 `DocumentVersion` 与 `ViewGeneration` 负责，索引版本服务于索引派生结果。
 
@@ -104,7 +110,7 @@ base 定义路径的合法形式；server 的工作区文档访问接口执行�
 | `PageRequest` | `offset`、`limit` | 分页请求 |
 | `PageInfo` | `truncated`、可选 `total` | 分页结果 |
 
-`SourceSpan` 的结束端指向区间后的第一个位置。`Viewport` 的 `start_line` 指 server 生成的布局行，源码位置由 `SourceSpan` 表达，宽度以终端 Cell 为单位。`PageRequest` 使用从零开始的偏移；`PageInfo.total` 在计数成本高时省略，`truncated` 表示结果被截断。
+`SourcePosition` 的行号与列号均为 1-based；列号按 Unicode 标量计数，CJK 字符与全角标点在源码列中各计 1 列。`SourceSpan` 的结束端指向区间后的第一个位置。`Viewport` 的 `start_line` 指 server 生成的布局行，源码位置由 `SourceSpan` 表达，宽度以终端 Cell 为单位。`PageRequest` 使用从零开始的偏移；`PageInfo.total` 在计数成本高时省略，`truncated` 表示结果被截断。
 
 `ByteSize` 使用 `u64` 字节数。限制类别覆盖单条消息、路径、查询串、结果数量、元数据与媒体资源：
 
@@ -151,15 +157,18 @@ Warning { code, message, details? }
 | --- | --- | --- |
 | `protocol.*` | `version_mismatch`、`unsupported_primitive`、`invalid_message`、`limit_exceeded` | 协议与消息 |
 | `runtime.*` | `session_closed`、`cancelled`、`timeout`、`job_not_found` | 会话与运行时 |
-| `workspace.*` | `not_found`、`locked`、`config_invalid`、`schema_unsupported` | 工作区 |
+| `workspace.*` | `not_found`、`not_initialized`、`locked`、`config_invalid`、`schema_unsupported` | 工作区 |
 | `path.*` | `rejected` | 路径校验 |
 | `document.*` | `not_found`、`version_mismatch` | 文档 |
+| `history.*` | `not_found`、`node_not_found`、`provenance_not_found`、`unavailable` | 文档历史 |
 | `index.*` | `unavailable`、`busy` | 索引 |
 | `permission.*` | `denied` | 权限 |
 | `plugin.*`、`provider.*`、`media.*` | `failed`、`unavailable` | 外部能力 |
 | `internal` | `internal` | 未预期错误 |
 
 `retryable` 标记瞬时错误，例如超时、忙与服务暂时失败。`message` 面向人类，使用英文；稳定判断依赖 `code`。`hint` 提供可执行的下一步；`details` 使用 `Value`。诊断堆栈进入日志，`ErrorInfo` 保持面向调用方的结构化信息。
+
+多错误通过 `details.related` 投影：第一条作为 primary `ErrorInfo`，其余条目使用与 `ErrorInfo` 同构的结构，`retryable` 按各自错误码定义。`history.lagged` 是 `Warning.code`，不进入错误族；它表示内容已更新、历史暂未持久化。
 
 `Warning` 使用同类 `code` 与 `message` 结构，`details` 承载可选上下文。`Reply` 同时用于 wire 响应与 CLI 输出；业务结论放在 `data`，警告独立于成功与失败。
 

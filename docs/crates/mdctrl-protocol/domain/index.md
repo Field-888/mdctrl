@@ -1,6 +1,6 @@
 # mdctrl-protocol 索引
 
-> 文档状态：草案 · 最后复核：2026-11-25
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > index 为搜索、链接与健康检查提供派生索引、链接图、锚点与索引状态。
 
@@ -69,6 +69,8 @@ IndexCoverage {
 }
 ```
 
+`IndexCoverage` 表示索引数据质量；工作区扫描覆盖使用 workspace 域的 `ScanSummary`。两者字段语义一致，但描述不同对象，不合并。
+
 - `index_version` 是索引生命周期内的单调版本，随提交批次或重建递增；索引缺失时为 0。
 - `state = Stale` 表示工作区变化尚未进入索引；覆盖存在缺口由 `coverage.complete` 表达。
 - `state = Error` 表示索引损坏或最近一次构建失败，原因记录在 `last_error`。
@@ -93,6 +95,7 @@ IndexCoverage {
 - failed region 内的已知文档保留旧索引并标记过期；
 - 队列非空时状态为 `Stale`；
 - 更新期间旧索引继续服务查询，结果携带当前 `IndexVersion`。
+- `document.changed` 携带 `history_state = Lagged` 时，索引仍按 workspace 快照更新，不等待历史持久化。
 
 `index.update` 在索引缺失时执行全量构建；已有索引时执行增量更新。
 

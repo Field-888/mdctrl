@@ -1,6 +1,6 @@
 # mdctrl-render 技术文档
 
-> 文档状态：草案 · 最后复核：2026-12-05
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > render 负责把 Markdown 源文本转换成可布局的文档模型与视口视图，是 mdctrl 解析与渲染管线的实现。
 
@@ -86,7 +86,7 @@ server 把 `RenderView` 投影为 protocol `View`，并补充媒体资源、最�
 
 **宽度与 CJK**：`DocModel` 在宽度确定之前建立；layout 使用 Unicode 显示宽度计算断行、缩进、表格与代码块；`RenderView` 输出 `display_width`，client 按该值布置 Cell。全角标点、组合字符、emoji 与窄终端由 layout 统一处理。
 
-**样式 token**：`DocModel` 分配标题层级、引用、列表标记、代码、链接等语义角色；layout 生成 `ResolvedStyle`，view 生成 `RenderStyle`，server 投影为 protocol 样式 token；client 主题负责 token 到终端颜色与修饰的映射。
+**样式 token**：`DocModel` 分配标题层级、引用、列表标记、代码、链接等语义角色；layout 生成 `ResolvedStyle`，view 生成 `RenderStyle`，server 投影为 protocol 基础 `style_token` 与修饰字段；client 主题负责 token 到终端颜色与修饰的映射。
 
 **媒体占位**：`DocModel` 识别公式、Mermaid 与图片节点；layout 预留 `LayoutMedia`；view 输出 `RenderMedia`；server 投影为 `MediaDescriptor`。媒体资源由 media 服务生成，就绪事件到达后 client 按资源标识替换占位区域。
 

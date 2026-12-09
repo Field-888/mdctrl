@@ -1,6 +1,6 @@
 # mdctrl-core 错误
 
-> 文档状态：草案 · 最后复核：2026-12-04
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > core 统一使用 ErrorReport 返回错误；错误契约由 protocol 定义，server 负责汇报与投影。
 
@@ -59,7 +59,7 @@ core 的公开 API 与 Bus dispatch 统一返回 `Result<T, ErrorReport>`。模�
 
 | 模块 | 错误枚举 | 典型错误 | 错误码族 |
 | --- | --- | --- | --- |
-| Workspace | `WorkspaceError` | 未找到根、锁冲突、配置无效、schema 不兼容、状态损坏、不可写 | `workspace.*`、`path.rejected` |
+| Workspace | `WorkspaceError` | 未找到根、未初始化、锁冲突、配置无效、schema 不兼容、状态损坏、不可写 | `workspace.*`、`path.rejected` |
 | Document | `DocumentError` | 文档缺失、读取失败、覆盖缺口、版本不匹配 | `document.*` |
 | History | `HistoryError` | 路径缺失、节点缺失、溯源缺失、存储不可用 | `history.*` |
 | Bus | `BusError` | 重复注册、命名空间冲突、未知命令、注册关闭 | 内部，不进入 protocol |
@@ -75,6 +75,7 @@ Bus 的注册与命名空间错误属于 server 装配问题，由 server 转为
 | 模块 | 错误码 | retryable | 上下文 |
 | --- | --- | --- | --- |
 | workspace | `workspace.not_found` | false | 起点路径或根标记缺失 |
+| workspace | `workspace.not_initialized` | false | 找到根标记但初始化未完成 |
 | workspace | `workspace.locked` | true | 锁持有者、运行模式 |
 | workspace | `workspace.config_invalid` | false | 文件、键路径、行号 |
 | workspace | `workspace.config_conflict` | true | 基准指纹与当前指纹 |
@@ -96,9 +97,9 @@ Bus 的注册与命名空间错误属于 server 装配问题，由 server 转为
 
 `workspace.locked`、`workspace.config_conflict`、`document.state_unknown` 与 `history.unavailable` 是瞬时错误，retryable 为 true；其余为 false。
 
-protocol base 需要补 `history.*` 错误族；`bus.*` 保持内部，不进入 protocol。server 把 `ErrorReport` 的第一条映射为 `ErrorInfo`，其余条目写入 `details.related` 或由 external port 以自身多错误结构呈现。
+protocol base 已定义 `history.*` 错误族；`bus.*` 保持内部，不进入 protocol。server 把 `ErrorReport` 的第一条映射为 `ErrorInfo`，其余条目写入 `details.related`，形状与 `ErrorInfo` 同构；`retryable` 按各自错误码定义。
 
-`ErrorInfo.message` 由 server 生成英文技术信息；client 按错误码组织用户文案。`hint` 由 server 或 client 提供，core 不生成。`Warning` 使用 protocol 的独立结构，不与 `ErrorReport` 混用。
+`ErrorInfo.message` 由 server 生成英文技术信息；client 按错误码组织用户文案。`hint` 由 server 或 client 提供，core 不生成。`Warning` 使用 protocol 的独立结构，不与 `ErrorReport` 混用；历史滞后使用 `history.lagged` 警告，不进入 `ErrorReport`。
 
 ## 6 汇报与 external port
 

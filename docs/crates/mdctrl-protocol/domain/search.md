@@ -1,6 +1,6 @@
 # mdctrl-protocol 搜索
 
-> 文档状态：草案 · 最后复核：2026-11-25
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > search 定义全文检索与文件名/路径查找，消费索引数据并标注 `IndexVersion`。
 
@@ -32,7 +32,7 @@ SearchQueryReply {
 ```
 
 - `query` 是纯文本，client 将其作为文本传递，词边界与查询表达式由 server 处理。
-- `path?` 将查询限制在工作区内的某个目录或路径前缀。
+- `path?` 是工作区相对目录或路径前缀，不是 glob；glob 由 client 展开，或以后使用独立字段表达。
 - `page` 使用 base 的 `PageRequest` 与 `PageInfo`。
 - `index_version` 标注结果基于哪一版索引。
 
@@ -53,7 +53,7 @@ SearchFindReply {
 ```
 
 - `pattern` 是文件名或路径片段。
-- `path?` 将查找限制在工作区内的某个目录或路径前缀。
+- `path?` 是工作区相对目录或路径前缀，不是 glob；与 `search.query` 使用同一路径语义。
 - 结果按 server 定义的顺序返回，client 按返回顺序展示。
 - 文件树与目录浏览使用 `document.list`；`search.find` 服务于快速路径查找。
 
@@ -83,8 +83,8 @@ FindHit {
 - `path` 是工作区相对文档路径。
 - `title` 来自文档元数据或首个标题。
 - `score` 是 server 排序得分；client 按返回顺序展示。
-- `snippet.source_span` 指向片段起点，`highlights` 标出命中范围。
-- 打开命中时使用 `document.view`，并按 `source_span` 定位。
+- `snippet.source_span` 指向片段起点，`highlights` 标出命中范围；源码列按 Unicode 标量计数，区间结束端为开后。
+- 打开命中时使用 `document.view`，把 `highlights` 的源码区间传给 `source_span`，由 server 返回包含命中的视口；client 不自行计算布局行。
 - `FindHit` 只提供路径、标题与可选得分。
 
 ## 5 排序、分页与限制

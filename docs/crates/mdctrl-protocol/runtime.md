@@ -1,6 +1,6 @@
 # mdctrl-protocol 运行时控制
 
-> 文档状态：草案 · 最后复核：2026-11-27
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > runtime 定义控制原语、握手、会话、请求生命周期、订阅、Job 与流控，是 client 使用 server 服务的控制面。
 
@@ -50,7 +50,11 @@ EventScope { kind, id? }
 
 ## 3 握手与会话
 
-`runtime.hello` 是第一个控制原语。握手完成前，其他请求返回 `runtime.handshake_required`。`Hello` 携带：
+`runtime.hello` 是第一个控制原语。握手完成前，其他请求返回 `runtime.handshake_required`。
+
+`runtime.hello` 只接受已初始化工作区，不创建工作区，也不自动补本地状态。未找到根标记时握手返回 `workspace.not_found`；找到根标记但初始化未完成时返回 `workspace.not_initialized`。两种错误都要求 client 先执行 `mdctrl init`，再重新握手。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不属于服务原语。`SharedOnly` 是用户已知晓的例外：存在 `mdctrl.toml` 即视为用户已授权，server 在启动阶段按默认配置补全本地状态并进入 `Ready`。
+
+`Hello` 携带：
 
 ```text
 Hello {
@@ -80,6 +84,8 @@ Welcome {
   limits: RuntimeLimits
 }
 ```
+
+`Welcome.workspace` 在正常会话中必填；没有已初始化工作区时不会进入正常会话，因此不返回 `Welcome`。
 
 版本协商以 major 与 minor 为单位。major 一致时，双方使用较低的 minor；major 不同时返回 `protocol.version_mismatch`。daemon 同时校验 `WireSchemaVersion`，embedded 使用 typed 值并沿用同一语义。
 
@@ -291,7 +297,7 @@ sequenceDiagram
 
 会话状态包括 `Handshaking`、`Active`、`Draining` 与 `Closed`。
 
-`Handshaking` 阶段只接受 `runtime.hello`；握手完成后进入 `Active`。`Active` 阶段处理请求、事件与 Job。`Draining` 阶段停止接受新请求，等待在途请求完成或取消，并向 client 发送 `runtime.session_closing`。`Closed` 阶段释放会话资源。
+`Handshaking` 阶段只接受 `runtime.hello`，并要求工作区已经初始化。未初始化时返回 `workspace.not_initialized` 或 `workspace.not_found` 后关闭会话，client 执行 `mdctrl init` 后重新连接。握手完成后进入 `Active`。`Active` 阶段处理请求、事件与 Job。`Draining` 阶段停止接受新请求，等待在途请求完成或取消，并向 client 发送 `runtime.session_closing`。`Closed` 阶段释放会话资源。
 
 client 断开时，server 取消进行中的请求与 Job，移除订阅，清空请求表与幂等表，并释放会话持有的临时资源。工作区、文档、历史与索引状态保留在 server；client 重连后重新握手、重新订阅并刷新 View。
 
@@ -324,5 +330,7 @@ client 断开时，server 取消进行中的请求与 Job，移除订阅，清�
 | `runtime.subscription_not_found` | 结束未知订阅 | false |
 | `runtime.overloaded` | in-flight 请求达到上限 | true |
 | `internal` | 未预期错误 | false |
+
+握手阶段的工作区错误使用 workspace 域的错误码：未找到根标记返回 `workspace.not_found`，找到根标记但初始化未完成返回 `workspace.not_initialized`。
 
 未知原语返回 `protocol.unsupported_primitive`；非法消息返回 `protocol.invalid_message`；超出限制返回 `protocol.limit_exceeded`。可重试错误按退避策略重试；会话关闭类错误通过重新握手恢复。诊断细节进入日志，`ErrorInfo` 保持面向调用方的结构化信息。

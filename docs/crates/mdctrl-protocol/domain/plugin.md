@@ -1,6 +1,6 @@
 # mdctrl-protocol 插件
 
-> 文档状态：草案 · 最后复核：2026-11-27
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > plugin 定义插件声明、能力、命令、状态、插件视图与写入协作。
 
@@ -10,7 +10,7 @@ plugin 是写入与扩展的派生域，负责插件声明、能力授权、命�
 
 插件贡献的命令注册为服务原语，与内置命令进入同一目录。插件写入通过 write 域提案，审批由 User 完成。进程隔离服务于故障隔离，接口权限约束插件通过宿主发出的请求；插件代码以当前用户权限运行，安装即信任。
 
-plugin 使用 [base.md](../base.md) 的 `Value`、`Timestamp`、`PageInfo` 与错误模型。插件视图由 plugin 域定义，client 在插件面板显示；文档写入与撤销由 [write.md](write.md) 负责；`[plugins]` 声明与能力记录属于 workspace 配置。
+plugin 使用 [base.md](../base.md) 的 `Value`、`Timestamp`、`PageInfo` 与错误模型；`PluginView` 的链接使用 view 域的 `ViewLink`。插件视图由 plugin 域定义，宿主转换为标准 View/Layout，client 在插件面板显示；文档写入与撤销由 [write.md](write.md) 负责；`[plugins]` 声明与能力记录属于 workspace 配置。
 
 插件进程管理、进程通信、进程监管与 manifest 安装细节见 server 与 external port 文档。
 
@@ -75,7 +75,7 @@ PluginCapability {
 - `command.invoke`：通过命令总线调用其他命令。
 - `network.access`：声明插件需要访问网络。
 
-授予能力 = manifest 申请 ∩ 用户批准。`plugin.install` 请求携带用户批准的能力集合；`plugin.list` 返回申请能力与授予能力。
+授予能力 = manifest 申请 ∩ 用户批准。`plugin.install` 请求携带用户批准的能力集合；`plugin.list` 返回申请能力与授予能力。`workspace.undo` 默认不授予，安装时由用户显式批准；撤销只作用于插件自己发起的已执行提案，另一个插件即使持有 `workspace.undo`，也不能代撤销其他插件的提案。
 
 ## 4 生命周期与状态
 
@@ -133,21 +133,42 @@ PluginCommandResult {
 
 PluginView {
   title?,
-  content            // 纯文本
+  blocks: [PluginBlock]
+}
+
+PluginBlock {
+  kind,              // Heading | Paragraph | List | Table | Code | Rule
+  level?,            // Heading
+  spans?: [PluginSpan],
+  items?: [PluginBlock],   // List
+  rows?: [[PluginSpan]],   // Table
+  text?,             // Code
+  language?          // Code
+}
+
+PluginSpan {
+  text,
+  style_token?,
+  emphasis?,
+  strong?,
+  strikethrough?,
+  code?,
+  link?: ViewLink
 }
 ```
 
 - `PluginCommandRequest` 与 `PluginCommandResult` 由 manifest 声明，wire 使用 `Value` 承载插件自定义载荷。
-- `PluginView.content` 使用纯文本；宿主清理控制字符与终端转义序列。
-- 宿主校验文本大小与格式；插件视图中的工作区路径按 workspace 规则校验。
-- client 在插件面板显示 `PluginView`；文档 View 保持文档专属。
+- `PluginView` 使用结构化有限节点集，不使用纯文本、ANSI 序列或终端 Cell；宿主把 `PluginView` 转换为标准 View/Layout，client 统一栅格化。
+- 宿主校验节点类型、深度、大小与控制字符；未知节点类型或终端转义序列被拒绝或清理。插件视图中的工作区路径按 workspace 规则校验。
+- `spans` 使用与 View 相同的 `style_token` 与修饰字段；链接使用 `ViewLink`。插件不能返回任意布局或终端控制序列。
+- client 在插件面板显示转换后的插件视图；文档 View 保持文档专属。
 - 插件命令的 `access` 由 manifest 声明；`Write` 命令通过 `workspace.propose` 修改文档。
 
 ## 6 写入与溯源
 
 - 插件通过 `workspace.propose` 提交提案，`principal` 为 `Plugin`。
 - 提案保持 `Pending`，由 User 审批。
-- 插件撤回 `Pending` 提案使用 `workspace.propose`；撤销已执行提案使用 `workspace.undo`。
+- 插件撤回 `Pending` 提案使用 `workspace.propose`；撤销已执行提案使用 `workspace.undo`，并校验 owner，只能撤销自己发起的提案。
 - `Provenance` 记录 `plugin_id`、`plugin_version`、`plugin_command`、`proposal_id` 与 `undo_of`。
 - 插件直接写文件时，变化由 workspace 作为外部变化观察并进入 history。
 
@@ -220,7 +241,7 @@ PluginDoctorReport {
 | write | 插件提案进入审批、写入与撤销；记录插件溯源 |
 | document / search / index / history / health | 插件通过 `workspace.read` 使用只读服务原语 |
 | runtime | 提供服务原语目录、事件、会话与插件管理能力 |
-| view | 宿主清理 `PluginView` 文本；client 在插件面板显示，文档 View 保持文档专属 |
+| view | 宿主校验并转换 `PluginView` 为标准 View/Layout；client 在插件面板显示，文档 View 保持文档专属 |
 | TUI / CLI | 展示插件列表、能力、状态与命令；安装与移除由 User 操作 |
 | external port | 管理插件进程、进程通信、manifest 与故障隔离 |
 

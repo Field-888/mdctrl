@@ -1,6 +1,6 @@
 # mdctrl-render 文档模型
 
-> 文档状态：草案 · 最后复核：2026-12-06
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > doc-model 把位置句柄 AST 转换成宽度无关、可直接布局的语义模型，并完成文本、元数据、大纲、链接、媒体与脚注抽取。
 
@@ -180,7 +180,7 @@ TextStyle {
 
 这样设计让 layout 直接消费文本片段，不需要递归处理嵌套强调、链接与代码。样式以标志组合，标题中的粗体链接、引用中的代码都可以表达为同一片段上的多个标志。CJK 宽度、断行与表格在 layout 中按片段处理，doc-model 保持宽度无关。
 
-组合样式与 protocol 的 `View.Span.style_token` 需要对齐。protocol 目前使用单个 `style_token`，doc-model 用 `TextStyle` 表达组合标志；server 投影时需要约定 token 组合规则，或扩展协议的样式修饰字段。这一项进入协议评审。
+doc-model 用 `TextStyle` 表达组合标志；protocol 的 `View.Span` 使用基础 `style_token` 加 `emphasis`、`strong`、`strikethrough`、`code` 修饰字段。server 投影时保留组合，不把样式压成单一 token。
 
 ## 6 元数据与抽取
 
@@ -202,7 +202,7 @@ DocMetadata {
 - `frontmatter` 使用 protocol 的 `Value`，保留原始键值；
 - `frontmatter_span` 指向 frontmatter 块，用于诊断与跳转。
 
-frontmatter 的 YAML/TOML 解析在 doc-model 内完成，输出 protocol `Value`。标签注册表、生命周期校验与工作区配置由 server 结合 `mdctrl.toml` 完成；doc-model 只负责提取与分类。
+frontmatter 的 YAML/TOML 解析在 doc-model 内完成，输出 protocol `Value`。标签注册表、生命周期校验与工作区配置由 server 结合 `mdctrl.toml` 完成；doc-model 只负责提取与分类。server 把 `TagSet` 投影为“内置在前、自定义在后”的扁平 `tags` 列表；生命周期只读取，写入通过 `write.propose`，不新增 lifecycle set 原语。
 
 将元数据放在 doc-model 的原因：标题、标签与生命周期属于文档模型，layout、index 与 server 不需要各自解析 frontmatter；core 已有 `TagSet` 与 `DocumentLifecycle`，render 复用这些类型，避免两套语义；server 掌握工作区配置，负责注册表校验与协议投影。
 
@@ -329,7 +329,7 @@ layout 内部按 `ByteSpan` 缓存规范化文本，避免同一布局过程中�
 
 `RenderView` 的 `RenderSpan` 才携带 `text` 与 `SourceSpan`。`SourceSpan` 由 layout 从 `SourceMap` 生成，使用 1-based 行号与 1-based Unicode 标量列号。CJK 源码列计 1 列，全角标点同样计 1 列；终端显示宽度由 layout 单独计算。
 
-doc-model 使用 `TextStyle` 表达强调、加粗、删除线、代码与链接组合。protocol 的 `View.Span.style_token` 目前是单个 token；server 投影需要约定 token 组合规则，或在协议中增加样式修饰字段。该问题进入协议评审，不改变 doc-model 的样式标志模型。
+doc-model 使用 `TextStyle` 表达强调、加粗、删除线、代码与链接组合。protocol 的 `View.Span` 使用基础 `style_token` 与修饰字段承载这些组合；server 负责展开，doc-model 的样式标志模型保持不变。
 
 ## 10 与 layout、index、server 的分工
 

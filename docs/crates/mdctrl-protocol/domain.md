@@ -1,6 +1,6 @@
 # mdctrl-protocol 服务原语与跨域流程
 
-> 文档状态：草案 · 最后复核：2026-11-27
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > domain 定义服务原语模型、域目录、域组依赖、跨域流程、版本、事件、权限与错误规则。
 
@@ -55,13 +55,13 @@ id, access, execution, input, output, errors, events, policy, limits, since, dep
 
 | 域 | 范围 | 主要原语 | 主要事件 | 文档 |
 | --- | --- | --- | --- | --- |
-| workspace | 根目录、初始化、状态、配置、扫描 | `workspace.init`、`workspace.status`、`workspace.config.get`、`workspace.config.set` | `workspace.config_changed`、`workspace.scan_updated` | [workspace.md](domain/workspace.md) |
+| workspace | 工作区状态、配置、扫描；初始化由 CLI/TUI 入口完成 | `workspace.status`、`workspace.config.get`、`workspace.config.set` | `workspace.config_changed`、`workspace.scan_updated` | [workspace.md](domain/workspace.md) |
 | document | 文档身份、元数据、列表、大纲、查看、链接、反链 | `document.list`、`document.metadata`、`document.outline`、`document.view`、`document.links`、`document.backlinks` | `document.changed` | [document.md](domain/document.md) |
 | view | View 载荷、布局行、样式、媒体占位、诊断 | 由 `document.view` 提供载荷 | 由上游事件触发失效 | [view.md](domain/view.md) |
 | search | 全文搜索、文件名与路径查找 | `search.query`、`search.find` | 由 `index.updated` 触发刷新 | [search.md](domain/search.md) |
 | index | 索引状态、更新、重建、链接图 | `index.status`、`index.update`、`index.rebuild` | `index.updated`、`index.failed` | [index.md](domain/index.md) |
-| history | 观察、变更、溯源、Git 元数据 | `history.summary`、`history.tree`、`history.node`、`history.changes`、`history.provenance` | `history.changed` | [history.md](domain/history.md) |
-| health | 断链、孤儿、过期、缺失元数据 | `health.check` | `health.updated` | [health.md](domain/health.md) |
+| history | 观察、变更、Git 封装、溯源 | `history.summary`、`history.tree`、`history.node`、`history.changes`、`history.provenance` | `history.changed` | [history.md](domain/history.md) |
+| health | 断链、孤儿、过期、缺失元数据、检查覆盖 | `health.check` | `health.updated` | [health.md](domain/health.md) |
 | write | 提案、差异、审批、写入、撤销 | `write.propose`、`write.get`、`write.list`、`write.approve`、`write.reject`、`write.withdraw`、`write.undo` | `proposal.changed` | [write.md](domain/write.md) |
 | media | 公式、Mermaid、图片、资源读取与降级 | `media.read` | `media.ready`、`media.failed` | [media.md](domain/media.md) |
 | agent | 分析、审阅、写作、运行与报告 | `agent.run`、`agent.get` | `agent.progress`、`runtime.job.*` | [agent.md](domain/agent.md) |
@@ -199,7 +199,7 @@ sequenceDiagram
 
 - `write.propose` 接收完整新内容，由 server 生成逐行差异；`write.approve` 支持全部或部分 hunk。
 - 审批前与写入前都做版本检查；失败时文档保持原内容，提案进入 `Conflicted`。
-- 写入使用原子替换；成功后 history 记录 change 与 `Provenance`，write 与 document 分别发布 `proposal.changed` 与 `document.changed`。
+- 写入使用原子替换；成功后 history 记录 change 与 `Provenance`，write 与 document 分别发布 `proposal.changed` 与 `document.changed`。history 暂时拒写时文档快照仍生效，`document.changed` 标记 `history_state = Lagged`。
 - index 与 health 通过文档变化重新计算；client 收到事件后刷新对应结果。
 - `write.undo` 使用同一 apply 路径；`Create` 撤销删除文件，`Update` 撤销恢复写入前内容。
 - 撤销前比较当前指纹与提案 `new_version`；失败时保留当前内容并返回 `write.undo_conflict`。
@@ -287,7 +287,7 @@ sequenceDiagram
 - 插件通过 `plugin.install` 声明 manifest、申请能力并获得用户授权；能力使用 `workspace.read`、`workspace.propose`、`workspace.undo`、`command.invoke`、`network.access`。
 - 插件命令注册为 `plugin.<plugin_id>.<command>`，进入 `runtime.catalog`；状态变化通过 `plugin.status` 通知。
 - 插件通过 `workspace.propose` 提交提案，审批由 User 完成；撤回与撤销分别使用 `workspace.propose` 与 `workspace.undo`。
-- `PluginView` 使用纯文本载体，由 client 在插件面板显示；文档 View 保持文档专属。
+- `PluginView` 使用结构化有限节点集，由宿主转换为标准 View/Layout；client 在插件面板显示，文档 View 保持文档专属。
 - 插件失败由 `plugin.failed`、`plugin.timeout` 或 `plugin.disabled` 表达，client 重新读取 `plugin.doctor` 或 `runtime.catalog`。
 
 ### 5.8 MCP
@@ -337,7 +337,7 @@ flowchart LR
 
 - 事件是失效通知，client 收到后重新查询。
 - 事件 scope 使用 runtime 定义；队列溢出通过 `runtime.resync_required` 重新同步。
-- `document.changed` 由 history 提交后发布；`proposal.changed` 由 write 发布。
+- `document.changed` 在 workspace 确认新快照后发布；history 暂时拒写时事件携带 `history_state = Lagged`，历史恢复后只发布 `history.changed`。`proposal.changed` 由 write 发布。
 
 ## 7 身份、权限与审批
 
@@ -351,6 +351,7 @@ flowchart LR
 - 人工保存使用 `write.propose` + `write.approve` 自审批。
 - Agent 与 Plugin 提案保持 `Pending`，由 User 审批；Mcp 写入暂缓。
 - 提案 owner 可撤回；已执行写入由 owner 在撤销窗口内撤销。
+- `workspace.undo` 默认不授予，插件安装时由用户显式批准；撤销只能作用于自己发起的提案，另一个插件即使持有该能力也不能代撤销。
 - 能力使用 `area.feature` 命名，例如 `workspace.read`、`workspace.propose`、`workspace.undo`、`view.incremental`、`write.diff_hunks`、`media.image`、`agent.stream`、`plugin.management`。
 
 ## 8 错误与限制
@@ -358,6 +359,7 @@ flowchart LR
 | 范围 | 主要错误 |
 | --- | --- |
 | 跨域共用 | `path.rejected`、`permission.denied`、`protocol.limit_exceeded`、`internal` |
+| 历史 | `history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable` |
 | 索引派生 | `index.unavailable` |
 | Agent | `provider.*` |
 | Plugin | `plugin.*` |
