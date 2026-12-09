@@ -1,6 +1,6 @@
 # mdctrl-core 总线
 
-> 文档状态：草案 · 最后复核：2026-12-04
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > Bus 是 core 的内部类型化分派与服务注册模型，统一承载 BusCommand、BusQuery 与 BusEvent。
 
@@ -32,7 +32,7 @@ protocol 的 `Request`、`Response`、`Event` 是 wire 信封；Bus 使用 `BusC
 | `BusQuery` | 读取状态或快照 | `QueryId` | 单处理器，只读状态 | `Result<Output, BusError>` |
 | `BusEvent` | 通知已经发生的状态变化 | `EventTopic` | 多订阅者，按注册顺序 | 无返回值 |
 
-`BusCommand`、`BusQuery` 与 `BusEvent` 都是类型化 Rust 值，不经过序列化。`BusEvent` 是进程内通知，由 server 投影为 protocol 事件，区别于 Event。
+`BusCommand`、`BusQuery` 与 `BusEvent` 都是类型化 Rust 值，不经过序列化。`BusEvent` 是进程内通知，由 server 投影为 protocol 事件，区别于 protocol 的 `Event` 消息。
 
 内部标识使用：
 
@@ -138,7 +138,7 @@ server 负责把 `BusEvent` 转换为 protocol 事件，并处理订阅、合并
 | `HandlerFailed` | 命令或查询处理器返回错误 |
 | `RegistrationClosed` | 注册表已关闭，拒绝新的注册 |
 
-`BusError` 是 Bus 的内部错误类型，由 `error.md` 统一映射为 `ErrorReport`。server 把处理器错误映射为 protocol 错误，把内部注册错误映射为启动失败或插件诊断。事件处理器失败不改变命令结果，只进入诊断。
+`BusError` 是 Bus 的内部错误类型，由 `error.md` 统一映射为 `ErrorReport`。protocol 是错误码与 wire 错误结构的唯一来源；`BusError` 不定义对外错误码。server 把处理器错误映射为 protocol 错误，把内部注册错误映射为启动失败或插件诊断。事件处理器失败不改变命令结果，只进入诊断。
 
 ## 6 生命周期
 

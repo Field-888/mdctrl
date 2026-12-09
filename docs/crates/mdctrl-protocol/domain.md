@@ -14,7 +14,7 @@ domain 是 protocol 的数据面。它规定 server 对外提供哪些业务能�
 - 阅读与检索域：view、index、search、health；
 - 写入与扩展域：write、media、agent、plugin。
 
-[base.md](base.md) 提供标识、路径、版本、时间、错误与序列化；[runtime.md](runtime.md) 提供控制原语、会话、请求生命周期、订阅与 Job；[external.md](external.md) 提供 plugin、MCP、Git、provider 与 media 的端口映射；[implementation.md](implementation.md) 提供 Rust 类型、分派与测试。各域的服务原语、载荷、错误与事件由 `domain/*.md` 定义。
+[base.md](base.md) 提供标识、路径、版本、时间、错误与序列化；[runtime.md](runtime.md) 提供控制原语、会话、请求生命周期、订阅与 Job；[external.md](external.md) 提供 plugin、MCP、Git、provider 与 media 的端口映射；implementation.md（延后）提供 Rust 类型、分派与测试。各域的服务原语、载荷、错误与事件由 `domain/*.md` 定义。
 
 provider、MCP、Git、media renderer 与插件进程通过 external port 接入或提供能力；服务域目录聚焦 server 的业务能力。跨域组合由 server 编排，client 消费原语、结果与事件。
 
@@ -222,7 +222,7 @@ sequenceDiagram
   C->>C: update region or request View
 ```
 
-- View 提供 `MediaDescriptor`，其中 `ResourceId` 标识媒体产物；`reserved` 是占位尺寸，`actual` 是实际尺寸。
+- View 提供 `MediaDescriptor`，其中 `ResourceId` 标识媒体产物；占位与实际尺寸字段由 [view.md](domain/view.md#5-媒体占位) 定义。
 - media 在后台生成并缓存；成功后发布 `media.ready`，失败后发布 `media.failed`。
 - client 通过 `media.read` 分块读取资源；资源失败或终端不支持图片协议时使用 `fallback`。
 - 图片内容、主题或目标尺寸变化时产生新的 `ResourceId`；缓存淘汰后 `media.read` 返回 `media.not_found`，client 重新请求 View。
@@ -284,7 +284,7 @@ sequenceDiagram
   C->>W: write.approve
 ```
 
-- 插件通过 `plugin.install` 声明 manifest、申请能力并获得用户授权；能力使用 `workspace.read`、`workspace.propose`、`workspace.undo`、`command.invoke`、`network.access`。
+- 插件通过 `plugin.install` 声明 manifest、申请能力并获得用户授权；能力清单与 `workspace.undo` 的默认授权见 [plugin.md](domain/plugin.md#3-manifest-与能力)。
 - 插件命令注册为 `plugin.<plugin_id>.<command>`，进入 `runtime.catalog`；状态变化通过 `plugin.status` 通知。
 - 插件通过 `workspace.propose` 提交提案，审批由 User 完成；撤回与撤销分别使用 `workspace.propose` 与 `workspace.undo`。
 - `PluginView` 使用结构化有限节点集，由宿主转换为标准 View/Layout；client 在插件面板显示，文档 View 保持文档专属。

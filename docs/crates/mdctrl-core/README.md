@@ -57,17 +57,21 @@ core 的模型分为领域模型与控制模型。领域模型描述文档与工
 
 阅读路径：
 
-- 实现 server：`workspace` → `document` → `history` → `bus` / `error` → implementation（延后）
-- 扩展 core：`document` → `history` → `bus` / `error` → implementation（延后）
-- 评审 core：`document` → `history` → `bus` / `error`
+- 实现 server：`workspace` → `document` → `history` → `bus` / `error` → implementation.md（延后）
+- 扩展 core：`workspace` → `document` → `history` → `bus` / `error` → implementation.md（延后）
+- 评审 core：`workspace` → `document` → `history` → `bus` / `error`
 
 ## 4 与 protocol、server、render 的分工
 
 | 内容 | 归属 |
 | --- | --- |
-| wire 原语、消息、序列化 | protocol |
+| wire 原语、消息、载荷与序列化 | protocol |
 | 领域状态、状态转换、控制模型 | core |
 | 运行时、服务、I/O、持久化、扫描、锁、传输 | server |
 | Markdown 解析、布局、View | render |
 
+core 文档是领域语义的权威来源；protocol 是 wire 原语、消息与载荷的唯一来源。core 文档只描述领域语义与 core → protocol 的投影关系，不复述请求、回复与事件字段。
+
 core 使用 protocol 的基础值，例如 `DocumentPath`、`WorkspaceId`、`DocumentVersion`、`ConfigFingerprint`、`HistoryNodeId`、`ChangeId`、`ProvenanceId`、`Timestamp` 与 `ErrorCode`。server 把 core 模型投影为 protocol 载荷与持久化记录；core 内部使用 `Result`，协议层的 `Reply` 由 server 组装。
+
+protocol 文档入口见 [mdctrl-protocol](../mdctrl-protocol/README.md)，render 文档入口见 [mdctrl-render](../mdctrl-render/README.md)。

@@ -6,7 +6,7 @@
 
 ## 1 定位
 
-History 是 core 对文档观察链的语义模型。它按 `DocumentPath` 维护 `HistoryTree`，把每次内容或状态变化记录为节点与 change，并用 Active、Audit 两种视图呈现当前链与完整审计链。
+History 是 core 对文档观察链的语义模型，也是 protocol history 域与 server 持久化、投影的语义来源。它按 `DocumentPath` 维护 `HistoryTree`，把每次内容或状态变化记录为节点与 change，并用 Active、Audit 两种视图呈现当前链与完整审计链。
 
 Document 保存文档当前快照，History 保存已经记录的观察链。两者使用同一个 `DocumentObservation` 更新：Document 更新当前状态，History 追加节点与 change。历史提交失败时 Document 仍可更新，server 在 History 查询中标注滞后。
 
@@ -176,15 +176,15 @@ HistoryNode 的字段：
 | `state` | Observation 节点形成后的可读状态：`Present`、`Unreadable`、`Deleted` |
 | `version` | Observation 节点内最后一次可读版本 |
 | `parent_ids` | 历史树父节点；Observation 链内指向上一 Observation，链起点指向 Commit，Commit 指向上一 Commit |
-| `started_at` | 节点或 series 的开始观察时间；Commit 节点取提交时间 |
+| `started_at` | 节点或 series 的开始观察时间；Commit 封装节点取提交时间 |
 | `ended_at` | series 或节点结束时间 |
-| `change_count` | Observation 节点包含的 change 数量；Commit 节点汇总被封装节点 |
+| `change_count` | Observation 节点包含的 change 数量；Commit 封装节点汇总被封装节点 |
 | `status` | `Active`、`Absorbed`、`Abandoned`、`Archived` |
 | `status_reason` | 状态原因：`Committed`、`Superseded`、`BranchSwitch`、`Discarded`、`Rewritten` |
-| `absorbed_by` | Observation 节点指向封装它的 Commit 节点 |
-| `absorbed_node_ids` | Commit 节点封装的历史节点 |
+| `absorbed_by` | Observation 节点指向封装它的 Commit 封装节点 |
+| `absorbed_node_ids` | Commit 封装节点封装的历史节点 |
 | `git` | 节点的 Git 锚点 |
-| `changes` | 详情查询时返回的 change 列表；Commit 节点展开被封装节点 |
+| `changes` | 详情查询时返回的 change 列表；Commit 封装节点展开被封装节点 |
 
 HistoryChange 的字段：
 
@@ -202,7 +202,7 @@ HistoryChange 的字段：
 
 change 只属于 Observation 节点。非 `Modified` 节点包含一条 change；`Modified` 节点是 series，窗口内的连续编辑追加为多条 change。series 在空闲超限、跨度超限、change 数达到上限、出现非 `Modified` 变化、观察到 commit 或 branch/HEAD 变化时结束。窗口参数来自 workspace 的 `[history]` 配置。
 
-Commit 封装节点通过 `absorbed_node_ids` 引用距离上一次 commit 以来的所有 Observation 节点，`change_count` 汇总这些节点的 change 数量；节点详情按时间顺序展开 changes。Commit 节点自身不新增 change。
+Commit 封装节点通过 `absorbed_node_ids` 引用距离上一次 commit 以来的所有 Observation 节点，`change_count` 汇总这些节点的 change 数量；节点详情按时间顺序展开 changes。Commit 封装节点自身不新增 change。
 
 Document 与 History 使用同一观察，但保存不同结果：Document 是当前快照，History 是已记录的观察链。历史提交失败时 Document 仍可更新，server 使用 protocol 的 `HistoryState`（`Synced` / `Lagged`）标注状态，并以 `history.lagged` 警告提示滞后；恢复补记不重复推进文档版本。生命周期由 Document 持有；History 记录版本、时间与 Git 锚点。
 
@@ -452,73 +452,24 @@ IdentityEvidence {
 
 ## 7 查询
 
-History 提供五类查询，protocol 负责载荷：
+History 提供五类只读查询，查询语义由 core 定义，请求、回复字段与分页由 protocol 的 [history 域](../mdctrl-protocol/domain/history.md) 定义：
 
-| 查询 | 内容 |
+| 查询 | core 语义 |
 | --- | --- |
-| `HistorySummary` | 路径、当前头、分支头、首次发现、最近观察、最近变更、最近节点与身份关联 |
-| `HistoryTreeWindow` | 按 `Active` 或 `Audit` 返回 DAG 窗口，支持 `ref`、`depth`、`limit` 与 `cursor` |
-| `HistoryNodeDetail` | 节点、changes 与被封装节点引用 |
-| `HistoryChangesPage` | 按文档或工作区返回 change 列表，支持 `since`、视图与分页 |
-| `Provenance` | 按 `ProvenanceId` 返回单次写入或撤销的溯源 |
+| `HistorySummary` | 返回路径、当前头、分支头、首次发现、最近观察、最近变更、最近节点与身份关联；已删除文档保留摘要。 |
+| `HistoryTreeWindow` | 按 `Active` 或 `Audit` 返回 DAG 窗口；`ref` 指定起点，`depth`、`limit` 与 `cursor` 控制窗口与继续加载，`truncated` 表示窗口之外仍有节点。 |
+| `HistoryNodeDetail` | 返回节点与 change；Commit 封装节点按 `absorbed_node_ids` 展开被封装节点的 change。 |
+| `HistoryChangesPage` | 按文档或工作区返回 change 列表；`since` 为包含下界，`view` 选择 Active 或 Audit，结果按 `observed_at` 降序、`ChangeId` 降序排列。 |
+| `Provenance` | 按 `ProvenanceId` 返回单次写入或撤销的溯源。 |
 
-```text
-HistorySummary {
-  path,
-  current,
-  heads,
-  first_seen_at,
-  last_observed_at,
-  last_changed_at,
-  last_node_id?,
-  identity_links,
-}
-
-HistoryTreeWindow {
-  view,              // Active | Audit
-  ref?,
-  depth?,
-  limit?,
-  nodes,
-  refs,
-  current,
-  heads,
-  truncated,
-  cursor?,
-}
-```
-
-| 类型 / 字段 | 含义 |
-| --- | --- |
-| `HistorySummary.path` | 文档路径 |
-| `HistorySummary.current` | 当前工作区 head |
-| `HistorySummary.heads` | 各分支与引用 head |
-| `HistorySummary.first_seen_at` | 首次观察时间 |
-| `HistorySummary.last_observed_at` | 最近观察时间 |
-| `HistorySummary.last_changed_at` | 最近内容或状态变化时间 |
-| `HistorySummary.last_node_id` | 最近一次观察产生的 Active 节点 |
-| `HistorySummary.identity_links` | 当前路径的身份关联 |
-| `HistoryTreeWindow.view` | `Active` 或 `Audit` |
-| `HistoryTreeWindow.ref` | 起始引用；省略时从当前头开始 |
-| `HistoryTreeWindow.depth` | DAG 窗口深度 |
-| `HistoryTreeWindow.limit` | 节点数量上限 |
-| `HistoryTreeWindow.nodes` | 当前窗口的节点，包含 Observation 与 Commit 两类 |
-| `HistoryTreeWindow.refs` | 窗口涉及的引用 |
-| `HistoryTreeWindow.current` | 当前工作区 head |
-| `HistoryTreeWindow.heads` | 各分支与引用 head |
-| `HistoryTreeWindow.truncated` | 窗口之外仍有节点 |
-| `HistoryTreeWindow.cursor` | 继续加载的游标 |
-| `HistoryNodeDetail.node` | 节点详情 |
-| `HistoryNodeDetail.changes` | Observation 节点的 change；Commit 节点展开被封装节点 |
-| `HistoryNodeDetail.absorbed_nodes` | Commit 节点封装的历史节点引用 |
-| `HistoryChangesPage.changes` | change 列表 |
-| `HistoryChangesPage.page` | 分页信息 |
-
-`HistorySummary` 已删除文档保留摘要；路径在历史中从未出现时返回 `history.not_found`。树窗口同时返回 Commit 封装节点与当前未提交 Observation 节点；Audit 视图展开被封装节点。树窗口的 `truncated` 与 `cursor` 表示窗口之外仍有节点。变更按 `observed_at` 降序、`ChangeId` 降序排列。
-
-查询只读 core 模型，server 用已持久化的数据回答；Git 快照过期时返回已有锚点并标注刷新时间，不触发 Git 调用。TUI、agent、health 与 write 使用同一组查询：health 读取最近变更与 Git 锚点，write 读取溯源，agent 装配上下文。
+- `Active` 返回 Active 的 Commit 封装节点与当前未提交的 Observation 链；`Audit` 返回全部节点与状态，并展开封装节点内部。
+- 路径在历史中从未出现时返回 `history.not_found`；节点或溯源缺失分别返回 `history.node_not_found`、`history.provenance_not_found`。
+- 查询只读 core 模型，server 用已持久化的数据回答；Git 快照过期时返回已有锚点并标注刷新时间，不触发 Git 调用。
+- TUI、agent、health 与 write 使用同一组查询：health 读取最近变更与 Git 锚点，write 读取溯源，agent 装配上下文。
 
 ## 8 错误
+
+错误码、retryable 与 wire 字段以 protocol 为准；本节只列出 core 的触发条件与映射。
 
 | 条件 | 错误码 |
 | --- | --- |
@@ -545,6 +496,14 @@ HistoryTreeWindow {
 | 历史摘要、树、变更、溯源的消费 | client、health、agent |
 
 protocol 的 history 域保留查询、回复、事件与错误载荷；DAG、Observation 节点、Commit 封装节点、series、status、溯源、身份关联与 Git 锚点由本文定义。protocol base 已定义 `HistoryNodeId`、`ChangeId` 与 `ProvenanceId`，core 直接使用统一类型。
+
+| core | protocol |
+| --- | --- |
+| `HistoryTree` | `DocHistoryTree` |
+| `HistoryNode` | `DocHistoryNode` |
+| `HistoryChange` | `HistoryChange` |
+| `GitAnchor` / `GitRef` | `GitAnchor` / `GitRef` |
+| `HistorySummary` / `HistoryTreeWindow` / `HistoryNodeDetail` / `HistoryChangesPage` / `Provenance` | `history.*` 查询载荷 |
 
 server 的 history 文档负责 SQLite schema、两阶段写入意图、Git 合并、恢复与保留策略清理；core 模型集中在语义与转换。server 在节点、change、ref、provenance 与 identity 变化后发布 `history.changed`，client 按需重新查询。
 

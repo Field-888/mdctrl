@@ -1,6 +1,6 @@
 # mdctrl-protocol 媒体
 
-> 文档状态：草案 · 最后复核：2026-11-27
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > media 定义公式、Mermaid 与图片资源的读取、状态、事件与降级。
 
@@ -63,21 +63,7 @@ MediaReadReply {
 
 ### 3.1 类型与状态
 
-`MediaDescriptor` 由 view 域定义：
-
-```text
-MediaDescriptor {
-  id,                // ResourceId
-  kind,              // Formula | Mermaid | Image
-  state,             // Pending | Ready | Failed
-  alt?,
-  reserved: MediaExtent,
-  actual?: MediaExtent,
-  fallback?: MediaFallback
-}
-```
-
-媒体类型：
+`MediaDescriptor`、`MediaExtent` 与 `MediaFallback` 由 [view.md](view.md#5-媒体占位) 定义；media 只负责资源生成、缓存、读取与降级。媒体类型：
 
 | kind | 来源 | 默认降级 |
 | --- | --- | --- |
@@ -85,21 +71,7 @@ MediaDescriptor {
 | `Mermaid` | Mermaid 代码块 | 源码 |
 | `Image` | 工作区本地图片 | `alt` 与路径 |
 
-状态：
-
-```text
-MediaState {
-  Pending,
-  Ready,
-  Failed
-}
-```
-
-- `Pending`：资源已识别，尚未生成。
-- `Ready`：资源可读取，View 可携带 `actual`。
-- `Failed`：资源生成失败，client 使用 `fallback`。
-
-状态从 `Pending` 进入 `Ready` 或 `Failed`。缓存命中时，View 可以一开始就返回 `Ready`。缓存淘汰不改变 View 中的描述符；client 读取失败后重新请求 View。
+状态取 `Pending`、`Ready` 与 `Failed`，定义见 view 域的 `MediaDescriptor`。`Pending` 表示已识别但未生成，`Ready` 表示可读取，`Failed` 表示生成失败并使用 `fallback`。缓存命中时 View 可以直接返回 `Ready`；缓存淘汰不改变 View 中的描述符，client 读取失败后重新请求 View。
 
 ### 3.2 `ResourceId`
 
@@ -118,13 +90,7 @@ View 使用 `reserved` 表达预留尺寸，使用 `actual` 表达资源实际�
 
 ### 3.3 降级内容
 
-`MediaFallback` 由 view 域定义：
-
-```text
-MediaFallback {
-  Text(String) | Source(String)
-}
-```
+`MediaFallback` 由 view 域定义；media 只规定降级选择：
 
 - `Formula` 失败时优先显示文本近似，其次显示源码。
 - `Mermaid` 失败时显示源码。

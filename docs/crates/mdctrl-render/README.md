@@ -8,7 +8,7 @@
 
 render 是 mdctrl 的解析与布局库。它接收源码、布局宽度、视口与解析选项，产出文档模型、布局行、渲染视图、抽取结果与诊断。render 以纯函数管线组织，相同输入与选项得到相同输出；运行时会话、文档读取、版本、持久化与媒体资源由 server 与 media 服务持有。
 
-render 使用 core 的 Document 语义与 protocol 的基础值、样式 token。core 定义文档身份、状态、元数据、生命周期与链接值；render 负责把这些语义解析成可布局的结构。server 在运行时组合 render 的输出，client 负责终端栅格化与主题映射。
+render 使用 core 的 Document 语义与 protocol 的基础值、`View` 值模型（样式 token 等）。core 定义文档身份、状态、元数据、标签、生命周期与链接值；render 负责解析 Markdown 并把这些语义组织成可布局结构，不重新定义领域语义或 wire 映射。server 在运行时组合 render 的输出，client 负责终端栅格化与主题映射。
 
 ## 2 渲染管线
 
@@ -63,6 +63,8 @@ server 把 `RenderView` 投影为 protocol `View`，并补充媒体资源、最�
 | 媒体资源生成与缓存 | media 服务 |
 | 终端栅格化、主题映射、Cell Grid | client |
 
+protocol 文档入口见 [mdctrl-protocol](../mdctrl-protocol/README.md)，core 文档入口见 [mdctrl-core](../mdctrl-core/README.md)。
+
 ## 5 文档地图与阅读路径
 
 | 文档 | 内容 |
@@ -71,13 +73,13 @@ server 把 `RenderView` 投影为 protocol `View`，并补充媒体资源、最�
 | [doc-model.md](doc-model.md) | 位置句柄、`DocModel` 结构、块与行内模型、抽取与构建流程 |
 | [layout.md](layout.md) | 响应式宽度、断行、表格、代码、媒体、视口与源码位置映射 |
 | [view.md](view.md) | `RenderView`、行与片段、样式与媒体、诊断与 protocol 投影 |
-| `implementation.md` | crate 布局、公共 API、parser 适配、布局缓存、性能与测试（延后） |
+| implementation.md（延后） | crate 布局、公共 API、parser 适配、布局缓存、性能与测试 |
 
 阅读路径：
 
 - 实现 parser：`parse` → `doc-model`
 - 实现 layout：`doc-model` → `layout` → `view`
-- 实现 server 投影：`view` → protocol 的 view 文档
+- 实现 server 投影：`view` → [protocol view.md](../mdctrl-protocol/domain/view.md)
 - 评审 render：`parse` → `doc-model` → `layout` → `view`
 
 ## 6 跨篇约定
@@ -86,10 +88,10 @@ server 把 `RenderView` 投影为 protocol `View`，并补充媒体资源、最�
 
 **宽度与 CJK**：`DocModel` 在宽度确定之前建立；layout 使用 Unicode 显示宽度计算断行、缩进、表格与代码块；`RenderView` 输出 `display_width`，client 按该值布置 Cell。全角标点、组合字符、emoji 与窄终端由 layout 统一处理。
 
-**样式 token**：`DocModel` 分配标题层级、引用、列表标记、代码、链接等语义角色；layout 生成 `ResolvedStyle`，view 生成 `RenderStyle`，server 投影为 protocol 基础 `style_token` 与修饰字段；client 主题负责 token 到终端颜色与修饰的映射。
+**样式 token**：`DocModel` 分配标题层级、引用、列表标记、代码、链接等语义角色；layout 生成 `ResolvedStyle`，view 生成 `RenderStyle`，server 投影为 protocol `View` 的 `style_token` 与修饰字段（见 [protocol view.md](../mdctrl-protocol/domain/view.md)）；client 主题负责 token 到终端颜色与修饰的映射。
 
 **媒体占位**：`DocModel` 识别公式、Mermaid 与图片节点；layout 预留 `LayoutMedia`；view 输出 `RenderMedia`；server 投影为 `MediaDescriptor`。媒体资源由 media 服务生成，就绪事件到达后 client 按资源标识替换占位区域。
 
-**诊断**：parse、链接解析与 layout 产生诊断；`RenderView` 汇总当前视口的行内诊断，workspace 级 findings 由 health 提供。诊断保留源码位置，供 client 标记与跳转。
+**诊断**：parse、链接引用解析与 layout 产生诊断；`RenderView` 汇总当前视口的行内诊断，workspace 级 findings 由 health 提供。诊断保留源码位置，供 client 标记与跳转。
 
 **确定性**：相同源文本、解析选项、布局宽度与视口产生相同布局与视图。布局缓存的键包含文档版本与宽度；视口切片与主题映射不触发布局，缓存由 server 管理。

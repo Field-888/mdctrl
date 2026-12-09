@@ -8,7 +8,7 @@
 
 base 是 protocol 的共同值模型。它规定标识、路径、版本、时间、范围、错误与通用值如何表示，以及这些值如何在 JSON 中编码、如何随协议演进而保持兼容。控制原语、服务原语、请求、响应与事件都使用 base 的值。
 
-概念模型由 [concepts.md](concepts.md) 定义。控制原语的目录与生命周期由 [runtime.md](runtime.md) 定义，服务原语的目录与业务语义由 [domain.md](domain.md) 与 `domain/*.md` 定义，外部端口映射由 [external.md](external.md) 定义，Rust 类型、注册表与测试由 [implementation.md](implementation.md) 定义。base 提供这些文档共同使用的值与编码规则。
+概念模型由 [concepts.md](concepts.md) 定义。控制原语的目录与生命周期由 [runtime.md](runtime.md) 定义，服务原语的目录与业务语义由 [domain.md](domain.md) 与 `domain/*.md` 定义，外部端口映射由 [external.md](external.md) 定义，Rust 类型、注册表与测试由 implementation.md（延后）定义。base 提供这些文档共同使用的值与编码规则。
 
 `Request`、`Response`、`Event` 的消息结构与请求生命周期在 runtime.md 展开；base 定义其中的标识、版本、错误与通用值。能力协商、终端能力与请求超时同样属于 runtime.md。
 
@@ -35,7 +35,7 @@ base 是 protocol 的共同值模型。它规定标识、路径、版本、时�
 
 ID 使用不透明 ASCII 字符串，长度 1..=128 字节，区分大小写，序列化为 JSON 字符串。`RequestId` 由 client 生成，在会话内唯一；其余 ID 由 server 生成。server 按会话隔离 `RequestId` 命名空间，并以 `(SessionId, RequestId)` 关联请求与响应；内部请求句柄留在实现层。client 与 plugin 按不透明值处理 ID，ID 的内部结构由所有者定义。`WorkspaceId` 是与文件系统路径解耦的句柄。
 
-每个 ID 在 Rust 中使用独立 newtype，具体类型名、serde 映射与构造校验见 implementation.md。
+每个 ID 在 Rust 中使用独立 newtype，具体类型名、serde 映射与构造校验见 implementation.md（延后）。
 
 ### 2.2 原语分类值
 
@@ -182,7 +182,7 @@ wire 使用 JSON；embedded 使用 typed 值，保持相同逻辑形状。文本
 
 时间使用第 5 节规定的 UTC 格式；浮点为有限值。对象键顺序与比较无关；消息载荷拒绝注释与尾随数据。单条消息大小受上限约束，分帧由传输层负责。
 
-protocol 类型通过 serde 暴露序列化；JSON 编解码位置与依赖见 implementation.md。
+protocol 类型通过 serde 暴露序列化；JSON 编解码位置与依赖见 implementation.md（延后）。
 
 ### 8.2 兼容
 
@@ -192,7 +192,7 @@ protocol 类型通过 serde 暴露序列化；JSON 编解码位置与依赖见 i
 
 `WireSchemaVersion` 随信封结构的破坏性变化递增；`WorkspaceSchemaVersion` 随本地状态结构变化递增。原语 ID 与错误码保持稳定；弃用项提供替代项，并保留至少一个 minor 周期。
 
-每个值类型与信封维护契约夹具。兼容测试覆盖旧版本夹具、未知字段与跨传输行为，具体测试见 implementation.md。
+每个值类型与信封维护契约夹具。兼容测试覆盖旧版本夹具、未知字段与跨传输行为，具体测试见 implementation.md（延后）。
 
 ## 9 命名约定
 

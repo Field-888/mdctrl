@@ -6,66 +6,43 @@
 
 ## 1 定位
 
-workspace 是基础状态域，负责根目录、工作区状态、配置、身份、路径契约与扫描摘要。普通会话对外提供 `workspace.status`、`workspace.config.get` 与 `workspace.config.set`，并发布 `workspace.config_changed` 与 `workspace.scan_updated`。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不作为服务原语。
+workspace 是基础状态域，定义工作区状态、配置、身份、路径契约与扫描摘要的 wire 载荷。普通会话对外提供 `workspace.status`、`workspace.config.get` 与 `workspace.config.set`，并发布 `workspace.config_changed` 与 `workspace.scan_updated`。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不作为服务原语。
 
 workspace 使用 [base.md](../base.md) 的标识、版本、时间、错误与通用值，使用 [runtime.md](../runtime.md) 的控制原语与会话语义。文档解析、索引、健康、写入、媒体、Agent 与插件由对应域负责。
 
-本地状态布局、锁与端点、扫描监听、路径解析与配置解析的细节见 server 文档。
+`.mdctrl` 布局与配置语义见 core 的 [workspace.md](../../mdctrl-core/workspace.md)；锁、扫描、端点与持久化实现见 server 文档。
 
-## 2 根目录与工作区状态
+## 2 工作区状态与初始化
 
-普通命令从起点目录向上查找最近的标记：
+工作区根发现、状态转换、`.mdctrl` 布局与配置键语义由 core 的 [workspace.md](../../mdctrl-core/workspace.md) 定义；本地状态持久化、锁、扫描与端点由 server 文档定义。protocol 只定义 wire 枚举、初始化入口与握手前置条件。
 
-- `mdctrl.toml`：团队共享配置；
-- `.mdctrl/`：本地状态与根标记。
+```text
+WorkspaceState {
+  Ready,
+  SharedOnly,
+  LocalOnly,
+  Migrating,
+  Error
+}
+```
 
-第一个包含任一标记的目录即工作区根。起点可以来自 `--workspace` 参数，也可以来自当前目录或打开文件所在目录。
+`WorkspaceState` 是 wire 枚举，取值与 core 的 `WorkspaceState` 保持一致，不额外引入 `Uninitialized`；各状态的进入条件与转换由 core 定义。
 
-`mdctrl init` 是 CLI/TUI 的显式用户动作，目标根由调用方指定，缺省为当前目录；server 在会话建立前完成初始化。显式指定根时，即使位于父工作区内部，也初始化该目录为嵌套工作区，父工作区保持原状。普通启动仍按最近的根工作。
-
-| 状态 | 条件 | 行为 |
-| --- | --- | --- |
-| `Ready` | `mdctrl.toml` 与 `.mdctrl/` 都存在 | 正常启动 |
-| `SharedOnly` | 只有 `mdctrl.toml` | 存在共享配置即视为用户已授权；server 启动阶段按默认配置补全本地状态，完成后进入 `Ready`，用户知晓该行为 |
-| `LocalOnly` | 只有 `.mdctrl/` | 使用内置默认配置启动；共享配置可后续补齐 |
-| `Migrating` | 本地 schema 较旧 | 备份后迁移 |
-| `Error` | 状态损坏或 schema 较新 | 返回明确错误 |
-
-工作区状态通过 `workspace.status` 暴露。`SharedOnly` 在 server 启动阶段补全本地状态并进入 `Ready`；`LocalOnly` 使用默认配置运行；`Migrating` 与 `Error` 通过错误码与状态字段表达。
+`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不作为服务原语；初始化流程、创建项、幂等、嵌套工作区与迁移规则见 core 与 server 文档。
 
 `runtime.hello` 只接受已初始化工作区。未找到根标记返回 `workspace.not_found`；找到根标记但初始化未完成返回 `workspace.not_initialized`。
 
-根目录可以是 Git 仓库根、仓库子目录，也可以位于 Git 仓库之外；Git 根由 history 探测。起点与根目录都做规范化，符号链接起点解析到真实目录。
-
 ## 3 工作区身份与路径
 
-`WorkspaceId` 由 server 分配，按不透明字符串精确比较；同一工作区在本机的 server 重启与 embedded/daemon 切换中保持稳定，新克隆、新机器或重建本地状态生成新 ID。它用于会话与缓存的工作区身份校验；路径与权限由 workspace 校验承担。`WorkspaceSchemaVersion` 表达工作区状态结构版本；schema 较新时返回 `workspace.schema_unsupported`。
+`WorkspaceId` 由 server 分配，按不透明字符串精确比较；其稳定性与生命周期由 core 定义。它用于会话与缓存的工作区身份校验。`WorkspaceSchemaVersion` 表达工作区状态结构版本；schema 较新时返回 `workspace.schema_unsupported`。
 
 runtime 握手的 `WorkspaceInfo` 使用 `WorkspaceId` 与 `WorkspaceSchemaVersion`。`workspace.status` 同时返回这两个值。
 
 协议使用工作区相对 `DocumentPath`；绝对路径在 server 内部解析。workspace 负责路径的最终校验，越界或指向内部状态时返回 `path.rejected`。`DocumentPath` 的合法形式由 base 定义。
 
-## 4 配置契约
+## 4 配置载荷
 
-配置分共享层与本地层：
-
-| 层 | 作用 |
-| --- | --- |
-| 共享 | 团队约定的工作区、标签、索引、健康、插件与 Agent 设置 |
-| 本地 | 本机环境、渲染器路径、provider 端点与凭据引用 |
-
-优先级从低到高：内置默认 → 共享层 → 本地层 → 启动参数。
-
-规则：
-
-- 共享层拥有团队语义：`[workspace]` 的 include/exclude、`[tags].custom` 注册表、`[health]` 规则、`[index]` 分词与权重、`[plugins]` 声明与锁。
-- 本地层覆盖环境相关键：媒体渲染器路径、provider 端点、Git 可执行文件路径、日志级别与凭据引用。
-- 凭据放在本地配置或系统凭据存储；共享层出现疑似凭据时给出警告。
-- 配置解析或类型错误返回 `workspace.config_invalid`，携带文件、行号与键路径。
-- 未知键记录警告并继续，保留向前兼容。
-- 运行中配置变化先校验；有效则发布 `workspace.config_changed`，由各域决定是否重建；无效则保留旧配置并报告。
-
-`[tags].custom` 只登记团队自定义标签；八个内置标签由 document 域固定。protocol 的配置载荷包含 `tags` 分区；未注册标签仍保留在文档 `tags` 中，由 server 给出提示。
+配置层、优先级、键含义与校验规则由 core 的 [workspace.md](../../mdctrl-core/workspace.md#7-配置模型) 定义；protocol 定义 `ConfigView`、`ConfigSetRequest`、`ConfigSetResult`、`ConfigFingerprint` 与配置错误。配置载荷的分区由 core 配置模型决定，protocol 只承载各分区的值。
 
 `workspace.config.get` 返回有效配置、来源层与每层 `ConfigFingerprint`；凭据只返回引用名。
 
@@ -87,19 +64,11 @@ runtime 握手的 `WorkspaceInfo` 使用 `WorkspaceId` 与 `WorkspaceSchemaVersi
 | `workspace.config.get` | `Read` | `Unary` | 返回有效配置、来源层与 `ConfigFingerprint` | User |
 | `workspace.config.set` | `Write` | `Unary` | 修改共享层或本地层配置 | User |
 
-`mdctrl init` 不是服务原语。CLI 与 TUI 在建立会话前调用 server 的初始化入口；server 完成根确认、`.mdctrl/` 与 `mdctrl.toml` 创建、schema 写入、锁与忽略规则。初始化保持幂等，保留已有的共享配置与本地状态，并在 Git 仓库中确保 `.mdctrl/` 被忽略。初始化结果、创建项、跳过项与迁移细节由 core 与 server 文档定义，不进入普通会话协议。
+`mdctrl init` 不是服务原语。CLI 与 TUI 在建立会话前调用 server 的初始化入口；初始化流程、创建项、幂等与迁移规则由 core 与 server 文档定义，不进入普通会话协议。
 
 `workspace.status` 返回：
 
 ```text
-WorkspaceState {
-  Ready,
-  SharedOnly,
-  LocalOnly,
-  Migrating,
-  Error
-}
-
 WorkspaceStatus {
   workspace_id,
   schema_version,
@@ -123,7 +92,7 @@ ScanSummary {
 }
 ```
 
-`ScanSummary` 表示工作区扫描覆盖，`IndexCoverage` 表示索引数据质量；两者字段语义一致，但描述不同对象，不合并为一个类型。
+`ScanSummary` 表示工作区扫描覆盖；`IndexCoverage` 由 [index.md](index.md#3-状态任务与版本) 定义，表示索引数据质量。两者字段语义一致，但描述不同对象，不合并为一个类型。
 
 `LockInfo` 描述当前工作区持有者：
 

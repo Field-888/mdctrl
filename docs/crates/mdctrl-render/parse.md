@@ -1,12 +1,12 @@
 # mdctrl-render 解析前端
 
-> 文档状态：草案 · 最后复核：2026-12-06
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > parse 把 Markdown 源码转换成位置句柄 AST，为 doc-model 提供语法结构、源码区间与解析诊断。
 
 ## 1 定位
 
-parse 是 render 管线的语法前端。它接收 Markdown 源码与解析选项，输出 `ParseOutput`：`SourceMap`、`NodeKind` AST 与解析诊断。parse 负责块与行内语法、源码位置与语法扩展；frontmatter 语义、链接分类、媒体识别、大纲、样式与布局由 doc-model 与 layout 完成。
+parse 是 render 管线的语法前端。它接收 Markdown 源码与解析选项，输出 `ParseOutput`：`SourceMap`、`NodeKind` AST 与解析诊断。parse 负责块与行内语法、源码位置与语法扩展；frontmatter 解析、媒体识别、大纲、样式与布局由 doc-model 与 layout 完成，链接分类由 server/index 完成。
 
 parse 是纯函数管线的一段。源码与选项确定时，输出确定；文件读取、文档版本、解析缓存、调度与持久化由 server 持有。`comrak` 是唯一 parser 实现，`comrak` 的 AST 与选项留在 parse 内部，doc-model 只接触 render 自己的 `NodeKind`。
 
@@ -25,7 +25,7 @@ parse 的输出足够让 doc-model 完成语义映射，同时保持语法前端
 
 ## 2 位置句柄与源码共享
 
-parse 的 AST 是一棵位置句柄树。源码只保留一份，节点保存结构、源码区间与少量属性；文本、链接目标、代码信息、frontmatter 原文、公式与 HTML 通过区间访问。render 的单一源码原则见 [README](README.md#3-单一源码与位置句柄)：parse 构建 `SourceMap`，doc-model 共享同一份源码句柄，正文由 layout 按需读取，标题、标签等语义属性由 doc-model 物化。
+parse 的 AST 是一棵位置句柄树。源码只保留一份，节点保存结构、源码区间与少量属性；文本、链接目标、代码信息、frontmatter 原文、公式与 HTML 通过区间访问。render 的单一源码原则见 [README](README.md#3-单一源码与位置句柄)：parse 构建 `SourceMap`，doc-model 共享同一份源码句柄，正文由 layout 按需读取，标题、标签、生命周期等语义属性由 doc-model 物化。
 
 ```text
 ParseOutput {
@@ -172,7 +172,7 @@ SourceMap {
 
 ### 4.2 行列单位
 
-protocol 的 `SourcePosition` 使用 1-based 行号与 1-based Unicode 标量列号，区间结束端为开端。CJK 字符在源码列中计 1 列，全角标点在源码列中同样计 1 列；终端显示宽度由 layout 单独计算。
+`SourcePosition` 的行号、列号与区间端点语义由 protocol [base.md](../mdctrl-protocol/base.md#5-时间范围与大小) 定义，render 不在内部另立坐标单位。对 render 而言，CJK 字符与全角标点在源码列中各计 1 列；终端显示宽度由 layout 单独计算。
 
 源码列与显示列不同。源码列服务于诊断、跳转、编辑与链接定位；显示列服务于终端 Cell 布局。两者在 view 中分别表达，避免把 CJK 的显示宽度混入源码坐标。
 
@@ -273,7 +273,7 @@ flowchart LR
 
 ## 6 与 doc-model、index、server 的分工
 
-parse 只产出语法结构与源码位置。doc-model 把 AST 转换成 `DocModel`，完成 frontmatter 解析、标题与大纲、链接分类、媒体识别与样式角色分配；正文文本由 layout 按需物化。
+parse 只产出语法结构与源码位置。doc-model 把 AST 转换成 `DocModel`，完成 frontmatter 解析、标题与大纲、链接目标提取、媒体识别与样式角色分配；链接分类由 server/index 完成，正文文本由 layout 按需物化。
 
 ```mermaid
 flowchart LR

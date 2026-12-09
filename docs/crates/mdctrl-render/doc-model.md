@@ -202,7 +202,7 @@ DocMetadata {
 - `frontmatter` 使用 protocol 的 `Value`，保留原始键值；
 - `frontmatter_span` 指向 frontmatter 块，用于诊断与跳转。
 
-frontmatter 的 YAML/TOML 解析在 doc-model 内完成，输出 protocol `Value`。标签注册表、生命周期校验与工作区配置由 server 结合 `mdctrl.toml` 完成；doc-model 只负责提取与分类。server 把 `TagSet` 投影为“内置在前、自定义在后”的扁平 `tags` 列表；生命周期只读取，写入通过 `write.propose`，不新增 lifecycle set 原语。
+frontmatter 的 YAML/TOML 解析在 doc-model 内完成，输出 protocol `Value`。标签注册表、生命周期校验与工作区配置由 server 结合 `mdctrl.toml` 完成；doc-model 只负责提取与分类。`DocMetadata` 是 render 内部模型，protocol 的 `DocumentMetadata` 是“摘要 + frontmatter”载荷；二者都不是 core 的 `DocumentMetadata` 领域模型。标签与生命周期语义见 core 的 [document.md](../mdctrl-core/document.md)。server 把 `TagSet` 投影为“内置在前、自定义在后”的扁平 `tags` 列表；生命周期只读取，写入通过 `write.propose`，不新增 lifecycle set 原语。
 
 将元数据放在 doc-model 的原因：标题、标签与生命周期属于文档模型，layout、index 与 server 不需要各自解析 frontmatter；core 已有 `TagSet` 与 `DocumentLifecycle`，render 复用这些类型，避免两套语义；server 掌握工作区配置，负责注册表校验与协议投影。
 
@@ -327,7 +327,7 @@ layout 通过 `SourceMap` 读取 `DocSpan.span`，使用文本 helper 解码实�
 
 layout 内部按 `ByteSpan` 缓存规范化文本，避免同一布局过程中重复处理同一片段。宽度变化时重新执行 layout，复用 doc-model 与源码，不重新解析 Markdown。行内片段、块结构与样式标志保持不变；断行、缩进、表格列宽、代码块与媒体占位在 layout 中计算。
 
-`RenderView` 的 `RenderSpan` 才携带 `text` 与 `SourceSpan`。`SourceSpan` 由 layout 从 `SourceMap` 生成，使用 1-based 行号与 1-based Unicode 标量列号。CJK 源码列计 1 列，全角标点同样计 1 列；终端显示宽度由 layout 单独计算。
+`RenderView` 的 `RenderSpan` 才携带 `text` 与 `SourceSpan`。`SourceSpan` 由 layout 从 `SourceMap` 生成；坐标单位以 [parse.md](parse.md#42-行列单位) 与 protocol base 的定义为准，终端显示宽度由 layout 单独计算。
 
 doc-model 使用 `TextStyle` 表达强调、加粗、删除线、代码与链接组合。protocol 的 `View.Span` 使用基础 `style_token` 与修饰字段承载这些组合；server 负责展开，doc-model 的样式标志模型保持不变。
 

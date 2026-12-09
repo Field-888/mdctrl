@@ -1,12 +1,12 @@
 # mdctrl-protocol 概念模型
 
-> 文档状态：草案 · 最后复核：2026-11-23
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > 建立 protocol 的概念共识与术语基础：谁在通信、通信什么、如何表达身份与状态。
 
 ## 1 目的与范围
 
-本文给出 protocol 的概念模型与术语，供 protocol 各文档以及 core、render、server、client 文档共同使用。读者先理解这里的原语、消息、身份与状态，再进入 [base.md](base.md)、[runtime.md](runtime.md)、[domain.md](domain.md)、[external.md](external.md) 与 [implementation.md](implementation.md) 的字段、流程与实现。
+本文给出 protocol 的概念模型与术语，供 protocol 各文档以及 core、render、server、client 文档共同使用。读者先理解这里的原语、消息、身份与状态，再进入 [base.md](base.md)、[runtime.md](runtime.md)、[domain.md](domain.md)、[external.md](external.md) 与 implementation.md（延后）的字段、流程与实现。
 
 protocol 的核心是原语。server 把对外能力组织成原语；client 调用原语并接收结果；external port 把外部协议映射到原语或内部数据。原语分为控制原语与服务原语。
 

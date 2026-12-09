@@ -1,6 +1,6 @@
 # mdctrl-protocol 技术文档
 
-> 文档状态：草案 · 最后复核：2026-11-23
+> 文档状态：草案 · 最后复核：2026-12-09
 
 > protocol 是 client、plugin、MCP 使用 server 服务的共同契约，规定 server 如何通过控制原语与服务原语对外提供服务，以及这些原语如何被请求、返回和订阅。
 
@@ -60,22 +60,30 @@ Reply<T> { ok, data, error, warnings }
 | [domain.md](domain.md) | 服务原语目录、跨域规则与跨域流程 |
 | `domain/*.md` | 各服务的原语、载荷、错误与事件 |
 | [external.md](external.md) | plugin、MCP、Git、provider、media 的端口映射 |
-| [implementation.md](implementation.md) | Rust 类型、注册表、分派、校验与契约测试 |
+| implementation.md（延后） | Rust 类型、注册表、分派、校验与契约测试 |
 
 阅读路径：
 
 - 实现 client：`concepts` → `runtime` → `domain` 中对应服务
-- 实现 server：`concepts` → `base` → `runtime` → `domain` → `implementation`
+- 实现 server：`concepts` → `base` → `runtime` → `domain` → `implementation`（延后）
 - 接入 plugin 或 MCP：`concepts` → `external` → `domain` 中对应服务
 - 评审协议：`concepts` → `base` → `runtime`
 
-## 5 与其他文档的衔接
+## 5 文档职责与衔接
+
+| 内容 | 归属 |
+| --- | --- |
+| 原语、消息、值模型、版本、错误码与 wire 载荷 | protocol |
+| 工作区、文档、历史的领域模型、状态转换与配置语义 | core |
+| Markdown 解析、文档模型、布局与 RenderView | render |
+| 运行时、服务、持久化、扫描、锁与投影为 wire 载荷 | server |
+| 终端栅格化、焦点、滚动、主题 | client |
 
 | 文档 | 内容 |
 | --- | --- |
 | [架构](../../architecture.md) | 系统结构、状态所有权、部署形态与关键决策 |
-| `mdctrl-protocol` | 原语、消息、值模型、版本、错误与序列化 |
+| [mdctrl-core](../mdctrl-core/README.md) | 工作区、文档与历史的领域模型、Bus、错误与领域语义来源 |
+| [mdctrl-render](../mdctrl-render/README.md) | Markdown 解析、DocModel、布局、RenderView 与 protocol View 的输入 |
 | [技术选型](../../techStack.md) | 技术选择与验证状态 |
-| crate 文档 | 内部模块、算法与公共 Rust API |
 
-架构决定系统结构与状态归属；protocol 决定原语与消息的表达；crate 文档描述实现。出现差异时，先修订 protocol，再同步 crate 文档。实现完成后，契约测试校验协议行为。
+架构决定系统结构与状态归属；protocol 决定原语与消息的 wire 表达；core 定义工作区、文档与历史的领域语义；render 负责解析、文档模型与布局；server 把领域结果与 render 输出投影为 wire 载荷并负责持久化。出现差异时，先修订 protocol，再同步 crate 文档。实现完成后，契约测试校验协议行为。

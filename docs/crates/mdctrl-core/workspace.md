@@ -8,7 +8,13 @@
 
 Workspace 是 core 的基础领域模型，表达工作区身份、根目录、当前状态、路径规则与有效配置，并提供状态分类、路径校验与配置组装的纯操作。server 在运行时持有 workspace store，调用这些操作完成根发现、初始化、迁移、扫描、监听与持久化。
 
-`workspace.md` 是 core 中 Workspace 与配置语义的权威说明。protocol 的 [workspace 域](../mdctrl-protocol/domain/workspace.md) 定义 `WorkspaceStatus`、配置载荷与对外错误码；server 的 workspace 文档描述文件系统、锁、数据库与日志实现。Document 与 History 使用本文的路径规则和配置，并在各自文档中描述消费方式。
+| 内容 | 归属 |
+| --- | --- |
+| 根语义、状态分类、路径规则、配置层与键含义 | core |
+| `WorkspaceState`、`WorkspaceStatus`、配置载荷、错误码 | protocol |
+| 文件系统、锁、扫描、监听、迁移与持久化 | server |
+
+`workspace.md` 是 core 中 Workspace 与配置语义的权威说明，也是 protocol workspace 域与 server workspace 实现的语义来源；core → protocol 的投影关系见第 9 节。protocol 的 [workspace 域](../mdctrl-protocol/domain/workspace.md) 定义 `WorkspaceStatus`、配置载荷与对外错误码；server 的 workspace 文档描述文件系统、锁、数据库与日志实现。Document 与 History 使用本文的路径规则和配置，并在各自文档中描述消费方式。
 
 `.mdctrl` 的目录结构、文件角色与持久化分类同样由本文定义；server 负责创建、迁移、加锁、写日志与数据库实现。
 
@@ -407,7 +413,7 @@ server 监听 `mdctrl.toml` 与 `.mdctrl/config/local.toml`，解析后交给 co
 
 ## 8 错误
 
-Workspace 的错误集中在根、配置、schema、状态、可写性与路径：
+Workspace 的错误集中在根、配置、schema、状态、可写性与路径。错误码、retryable 与 wire 字段以 protocol 为准；本节只列出 core 的触发条件与映射。
 
 | 条件 | 错误码 |
 | --- | --- |
@@ -436,4 +442,4 @@ Workspace 的错误集中在根、配置、schema、状态、可写性与路径�
 | 配置分层与有效配置 | 层、来源、优先级、分区语义、组装 | TOML 解析、写入、监听、域刷新 | 配置载荷 |
 | 文档清单、扫描覆盖、锁、端点 | — | workspace store | 状态摘要 |
 
-protocol 的 `WorkspaceStatus` 与配置载荷由 server 投影；`workspace.md` 描述 core 内部模型与配置含义。Document 与 History 通过 server 传入的观察值获得所需状态。
+核心投影关系：`WorkspaceState` → `WorkspaceStatus.state`；`Workspace.id`、`Workspace.schema_version` → `WorkspaceStatus.workspace_id`、`schema_version`；`EffectiveConfig` 与 `ConfigLayer.fingerprint` → `ConfigView.effective`、`ConfigFingerprint`。`workspace.md` 描述 core 内部模型与配置含义；Document 与 History 通过 server 传入的观察值获得所需状态。

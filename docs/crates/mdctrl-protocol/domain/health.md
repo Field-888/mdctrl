@@ -12,7 +12,7 @@ health 是阅读与检索的派生域，负责断链、孤儿、过期与缺失�
 | --- | --- | --- | --- | --- |
 | `health.check` | `Read` | `Unary` | 执行健康检查并返回报告 | `workspace.read` |
 
-health 使用 base 的 `DocumentPath`、`IndexVersion`、`SourceSpan`、`PageRequest` 与 `PageInfo`。健康报告中的 `IndexCoverage` 由 index 域提供。
+health 使用 base 的 `DocumentPath`、`IndexVersion`、`SourceSpan`、`PageRequest` 与 `PageInfo`。健康报告中的 `IndexCoverage` 由 [index.md](index.md#3-状态任务与版本) 提供。
 
 ## 2 规则模型
 
@@ -103,6 +103,7 @@ HealthFinding {
 - `target` 用于链接类规则；`related` 列出相关文档。
 - `message` 面向人类；稳定判断依赖 `rule` 与 `severity`。
 - 结果按严重度降序、路径升序、行号升序、`id` 升序排列。
+- 投影到 `ViewDiagnostic` 时，`rule` 作为 `code`，`severity`、`source_span` 与 `message` 保留；health findings 本身仍通过 `health.check` 查询，不塞进 View。
 
 ## 5 排序、过滤与分页
 

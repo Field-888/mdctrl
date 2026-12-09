@@ -63,25 +63,17 @@ RenderView {
 | --- | --- |
 | `document` | 当前文档路径 |
 | `version` | 当前文档版本 |
-| `viewport` | 请求的视口 |
+| `viewport` | 本次投影使用的视口；由 server 定位后传入 |
 | `total_lines` | `DocLayout` 的总行数 |
 | `lines` | 当前视口的布局行 |
 | `media` | 当前视口内的媒体描述 |
 | `diagnostics` | 当前视口相关的诊断 |
 
-`RenderView` 只包含当前视口内容。`total_lines` 来自 `DocLayout`，`viewport` 保持请求值。媒体与诊断按视口收集，避免把整篇文档的附加信息放入每次响应。
+`RenderView` 只包含当前视口内容。`total_lines` 来自 `DocLayout`，`viewport` 保持 `ViewInput.viewport`；server 负责把客户端请求定位为实际视口。媒体与诊断按视口收集，避免把整篇文档的附加信息放入每次响应。
 
 ## 3 视口切片
 
-`Viewport` 使用 0-based 布局行起点、高度与宽度：
-
-```text
-Viewport {
-  start_line,
-  height,
-  width,
-}
-```
+`Viewport` 使用 protocol base 的 `{start_line, height, width}`，字段含义以 [base.md](../mdctrl-protocol/base.md#5-时间范围与大小) 与 [protocol view.md](../mdctrl-protocol/domain/view.md#1-定位) 为准；render 不在内部重新定义坐标单位。view 只使用 `start_line` 与 `height` 切片，`width` 必须与 `DocLayout.width` 一致。
 
 view 的切片范围：
 
@@ -95,7 +87,7 @@ start_line .. min(start_line + height, total_lines)
 - `height` 为 0 时，`lines` 返回空列表；
 - `height` 超过剩余行数时，切片到文档末尾；
 - view 只读取 `DocLayout.lines`，不生成额外行，不调整块高度；
-- `viewport` 保持请求值，`total_lines` 来自 `DocLayout`。
+- `viewport` 保持 `ViewInput.viewport`，`total_lines` 来自 `DocLayout`。
 
 RenderView 不表达水平偏移；布局行由 layout 按宽度生成，view 只做垂直切片。`viewport.width` 与 `DocLayout.width` 不一致时，view 返回 `ViewError::WidthMismatch`。不同宽度对应不同 `DocLayout`，由 server 重新布局后再次调用 view。
 
@@ -166,7 +158,7 @@ RenderStyle {
 
 layout 输出的 `ResolvedStyle` 在 view 中保持为 `RenderStyle`。view 保留强调、加粗、删除线、代码与基础 token 的组合，不把组合样式压成单一颜色或单一 token。
 
-protocol 已采用“基础 `style_token` + `emphasis` / `strong` / `strikethrough` / `code` 修饰字段”；server 投影时保留 render 的组合样式，client 先应用 token 再应用修饰。view 只保留 render 的样式信息，不负责协议字段展开。
+protocol 的 [view.md](../mdctrl-protocol/domain/view.md#4-样式-token-与主题) 采用“基础 `style_token` + `emphasis` / `strong` / `strikethrough` / `code` 修饰字段”；server 投影时保留 render 的组合样式，client 先应用 token 再应用修饰。view 只保留 render 的样式信息，不负责协议字段展开。
 
 `RenderSpan.link` 保存 `LinkId`。view 不判断链接目标是文档、资源、外部 URL 还是未解析状态；server/index 使用 `DocModel.links` 完成分类并生成 `ViewLink`。
 
@@ -224,28 +216,15 @@ view 只合并与定位诊断，不改变诊断严重度与消息。server 把 `
 
 ## 8 与 protocol View 的映射
 
-| RenderView | protocol View |
-| --- | --- |
-| `RenderView` | `View` |
-| `RenderLine` | `ViewLine` |
-| `RenderSpan` | `Span` |
-| `RenderMedia` | `MediaDescriptor` |
-| `RenderDiagnostic` | `ViewDiagnostic` |
-| `RenderStyle` | `StyleToken` 与样式修饰 |
-| `LinkId` | 由 server/index 解析为 `ViewLink` |
-| `MediaId` | 由 server 映射为 `ResourceId` |
+`RenderView` 到 protocol `View` 的字段映射以 [protocol view.md](../mdctrl-protocol/domain/view.md#2-view-结构) 为准。render 侧只需保证：
 
-server 投影时：
+- `RenderLine` 保留 `block_id`、`display_width`、`source_span`、`media_id` 与片段顺序；
+- `RenderSpan` 的 `text`、`display_width`、`source_span`、`anchor` 与 `LinkId` 不被改写；
+- `RenderStyle` 保留 token 与修饰标志，由 server 展开为 `style_token` 与修饰字段；
+- `RenderMedia` 保留 `media_id`、`kind`、`reserved`、`source_span`、`alt` 与 `fallback`；
+- `RenderDiagnostic` 保留严重度、code、message 与源码位置。
 
-- 复制 `document`、`version`、`viewport` 与 `total_lines`；
-- 把 `RenderLine` 映射为 `ViewLine`，`Blank` 映射为空文本行；
-- 把 `RenderSpan` 映射为 `Span`，`text` 与 `display_width` 原样保留；
-- 把 `RenderStyle` 映射为 protocol 样式 token 或修饰字段；
-- 把 `LinkId` 解析为最终 `ViewLink`；
-- 把 `MediaId` 解析为 `ResourceId`，补充媒体状态与实际尺寸；
-- 把 `RenderDiagnostic` 映射为 `ViewDiagnostic`。
-
-protocol 的 `View.Span` 使用基础 `style_token` 与可选修饰字段；view 输出 `RenderStyle`，server 负责把 token 与修饰字段展开到协议。
+server 负责补充 `document`、`version`、`viewport`，完成 `MediaId` → `ResourceId`、`LinkId` → `ViewLink` 与诊断合并。
 
 ## 9 缓存与错误
 

@@ -50,9 +50,7 @@ plugin 同时是服务域与外部端口。[plugin.md](domain/plugin.md) 定义�
 | 调用其他命令 | 命令总线 | `command.invoke` |
 | 访问网络 | external 网络能力 | `network.access` |
 
-`workspace.undo` 默认不授予，安装时由用户显式批准；插件只能撤销自己发起的已执行提案，另一个插件即使持有该能力也不能代撤销。
-
-插件提案的 `principal` 为 `Plugin`，保持 `Pending`，由 User 审批。插件命令注册为 `plugin.<plugin_id>.<command>`，进入 `runtime.catalog`；命令结果使用 `PluginCommandResult`，其中 `data` 承载结构化数据，`view` 承载结构化 `PluginView`。宿主把 `PluginView` 转换为标准 View/Layout，client 在插件面板显示，文档 View 保持文档专属。
+`workspace.undo` 默认不授予；插件只能撤销自己发起的已执行提案，另一个插件即使持有该能力也不能代撤销。插件命令、`PluginView` 形状、宿主转换与能力校验见 [plugin.md](domain/plugin.md)；这里只保留插件请求到服务原语的映射。
 
 ### 3.2 出站调用
 

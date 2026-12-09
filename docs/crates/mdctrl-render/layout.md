@@ -160,7 +160,7 @@ layout 优先保留正文内容，装饰与间距在窄宽度下先压缩或省�
 
 layout 以字素簇为单位处理文本，使用 Unicode 显示宽度计算列宽。CJK 字符、全角标点、组合字符、emoji 与零宽连接符序列按终端显示宽度展开；零宽字符并入前一字素簇；Tab 按固定 tab stop 展开；不可打印控制字符替换为可见占位并记录诊断。
 
-源码列与显示列分开。源码列使用 1-based Unicode 标量，显示列使用终端 Cell 宽度。CJK 字符在源码列中计 1 列，在显示列中通常计 2 列；全角标点同样区分两种列宽。
+源码列与显示列分开；源码列单位以 [parse.md](parse.md#42-行列单位) 与 protocol base 的定义为准，显示列使用终端 Cell 宽度。CJK 字符与全角标点在两种列中的宽度不同，layout 只负责显示列。
 
 ### 4.2 断行、硬断与续行
 
@@ -252,7 +252,7 @@ ResolvedStyle {
 
 layout 结合块上下文与 `DocModel` 的 `TextStyle` 生成 `ResolvedStyle`。标题层级、引用、列表标记、代码、链接与表格表头分别映射到对应样式。
 
-view 把 `ResolvedStyle` 投影为 `RenderStyle`；server 再投影为 protocol 的基础 `style_token` 与修饰字段。layout 保持标志组合，不把组合样式压成单一颜色或单一 token。
+view 把 `ResolvedStyle` 投影为 `RenderStyle`；server 再投影为 protocol `View` 的 `style_token` 与修饰字段（见 [view.md](../mdctrl-protocol/domain/view.md#4-样式-token-与主题)）。layout 保持标志组合，不把组合样式压成单一颜色或单一 token。
 
 `LayoutSpan.link` 保留 `LinkId`。layout 只负责链接文本的断行与源码位置，链接目标分类、`DocumentLink` 与 `ViewLink` 由 server/index 完成。
 

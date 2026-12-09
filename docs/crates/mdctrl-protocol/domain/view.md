@@ -162,7 +162,7 @@ ViewDiagnostic {
 }
 ```
 
-- `code` 是稳定标识；来自健康规则的诊断使用对应 rule id。`message` 面向人类。
+- `code` 是稳定标识；`message` 面向人类。健康规则到诊断的映射见 [health.md](health.md#4-结果模型)。
 - 诊断可以来自链接解析、媒体失败、编码问题或健康规则。
 - 行内诊断通过 `source_span` 定位；client 在对应行显示标记。
 - 没有源码位置的文档级诊断，在视口包含文档起始行时返回；workspace 级 findings 由 `health.check` 提供，View 承载当前视口的行内诊断。

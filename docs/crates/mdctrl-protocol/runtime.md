@@ -8,7 +8,7 @@
 
 runtime 是 protocol 的控制面。它规定 client 如何建立会话、协商能力、调用控制原语、接收事件、管理 Job 与处理运行时错误。服务原语表达业务能力，控制原语管理连接与运行时；两类原语共享 [base.md](base.md) 的标识、版本、时间、错误与通用值。
 
-[concepts.md](concepts.md) 定义原语、消息、主体与状态的概念；[domain.md](domain.md) 与 `domain/*.md` 定义服务原语；[external.md](external.md) 定义外部端口映射；[implementation.md](implementation.md) 定义 Rust 类型、请求表与测试。runtime 负责这些文档之间的控制语义。
+[concepts.md](concepts.md) 定义原语、消息、主体与状态的概念；[domain.md](domain.md) 与 `domain/*.md` 定义服务原语；[external.md](external.md) 定义外部端口映射；implementation.md（延后）定义 Rust 类型、请求表与测试。runtime 负责这些文档之间的控制语义。
 
 一条连接承载一个会话。多个 client 各自拥有独立会话，`RequestId` 在会话内唯一，server 按会话隔离请求命名空间。控制原语以会话为作用域，资源归属与权限检查按会话执行。
 

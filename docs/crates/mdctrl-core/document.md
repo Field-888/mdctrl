@@ -6,9 +6,9 @@
 
 ## 1 定位
 
-Document 是 core 的基础领域模型。它把单篇文档的身份、可读性、版本、元数据、标签、生命周期与链接值收拢为可传递的值，供 server 在运行时观察和投影，供 history、index、write 与 client 使用。
+Document 是 core 的基础领域模型，也是 protocol document 域与 server 投影的语义来源。它把单篇文档的身份、可读性、版本、元数据、标签、生命周期与链接值收拢为可传递的值，供 server 在运行时观察和投影，供 history、index、write 与 client 使用。
 
-protocol 的 [document 域](../mdctrl-protocol/domain/document.md) 定义请求、回复、事件与错误载荷；server 负责文件读取、路径校验、解析调度与投影；render 负责 Markdown 解析、标题与元数据提取、链接解析、大纲与布局；index 维护链接图与反链；history 记录观察与变更；write 处理写入与审批。Document 保存语义摘要与元数据，正文由 server 读取、render 解析，布局与 View 由 render 与 protocol 承载。
+protocol 的 [document 域](../mdctrl-protocol/domain/document.md) 定义请求、回复、事件与错误载荷；server 负责文件读取、路径校验、解析调度与投影；render 负责 Markdown 解析、标题与元数据提取、链接目标提取、大纲与布局；index 维护链接图与反链；history 记录观察与变更；write 处理写入与审批。Document 保存语义摘要与元数据，正文由 server 读取、render 解析，布局与 View 由 render 与 protocol 承载。
 
 [workspace.md](workspace.md) 提供 `DocumentPath` 的路径规则、工作区配置与 `.mdctrl` 本地状态；Document 使用同一套路径规则，并通过 server 传入的观察值更新。
 
@@ -224,13 +224,13 @@ DocumentSummary {
 }
 ```
 
-`Document::summary` 从当前 Document 生成摘要。`size` 与 `modified_at` 未知时省略；`version` 保留上一次可读版本。server 的 workspace store 维护文档清单、扫描覆盖与分页顺序，`document.list` 返回摘要与 `scan_complete`、`scan_updated_at`。
+`Document::summary` 从当前 Document 生成摘要。`size` 与 `modified_at` 未知时省略；`version` 保留上一次可读版本。server 的 workspace store 维护文档清单、扫描覆盖与分页顺序；`document.list` 的请求、回复与扫描摘要字段见 protocol 的 [document 域](../mdctrl-protocol/domain/document.md)。
 
 列表包含 `Present`、`Unreadable` 与 `Unknown` 文档；`Deleted` 文档通过变更事件与历史表达。搜索结果与 TUI 文件树使用同一摘要，标签用于分组与过滤。
 
 ## 8 错误
 
-Document 的错误条件：
+Document 的错误条件。错误码、retryable 与 wire 字段以 protocol 为准；本节只列出 core 的触发条件与映射：
 
 | 条件 | 错误码 |
 | --- | --- |
@@ -255,6 +255,8 @@ Document 的错误条件：
 | 观察历史、DAG、变更与溯源 | history |
 | 链接图与反链 | index |
 | 写入基准与提案 | write |
+
+投影关系：`DocumentState`、`DocumentLifecycle`、`DocumentLink` 保持同名枚举/结构；`TagSet` 投影为“内置在前、自定义在后”的扁平 `tags`；`DocumentSummary` 投影为 protocol 摘要字段。core 的 `DocumentMetadata` 是领域模型，protocol 的 `DocumentMetadata` 是“摘要 + frontmatter”载荷，两者同名但职责不同。
 
 protocol 的 document 域保留请求、回复、事件、错误码与 View 引用；状态、元数据、标签、生命周期与链接值的语义由本文定义，server 负责投影。workspace 提供路径规则、配置与 `[tags].custom` 注册表，Document 使用同一 `DocumentPath` 与工作区配置。
 

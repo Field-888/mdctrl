@@ -6,11 +6,18 @@
 
 ## 1 定位
 
-document 是基础状态域，负责文档身份、元数据、生命周期、摘要、列表、查看请求、大纲、出链与反链。它向 CLI、TUI、plugin 与 MCP 提供只读服务原语；文档写入进入 write 域。
+document 是基础状态域，负责文档身份、元数据、摘要、列表、查看请求、大纲、出链与反链的 wire 载荷。它向 CLI、TUI、plugin 与 MCP 提供只读服务原语；文档写入进入 write 域。
 
-document 使用 [base.md](../base.md) 的标识、版本、时间、范围、错误与通用值，使用 [runtime.md](../runtime.md) 的控制原语与会话语义。View 的布局行、样式 token、媒体占位与诊断由 view 域定义；历史记录、链接图与写入分别由 history、index 与 write 域负责。
+| 内容 | 归属 |
+| --- | --- |
+| 请求、回复、事件、错误码、DTO 字段 | protocol |
+| `DocumentState`、`DocumentLifecycle`、`TagSet`、`DocumentLink` 语义 | core |
+| 文件读取、解析调度、观察生成、协议投影 | server |
+| Markdown 解析、元数据/链接提取、大纲、布局与 View | render |
+| 链接图与反链 | index |
+| 写入提案与审批 | write |
 
-文档读取、解析、布局、元数据提取、链接解析、历史存储与索引实现的细节见 server 文档。
+document 使用 [base.md](../base.md) 的标识、版本、时间、范围、错误与通用值，使用 [runtime.md](../runtime.md) 的控制原语与会话语义。View 的载荷与失效由 [view.md](view.md) 定义；领域语义以 core 的 [document.md](../../mdctrl-core/document.md) 为准。
 
 ## 2 身份与版本
 
@@ -32,7 +39,7 @@ document 使用 [base.md](../base.md) 的标识、版本、时间、范围、错
 
 ## 3 状态、摘要与元数据
 
-文档状态：
+`DocumentState` 与 `DocumentLifecycle` 的语义、状态转换、frontmatter 解析与标签分类由 core 的 [document.md](../../mdctrl-core/document.md) 定义；protocol 保留 wire 枚举与字段。
 
 ```text
 DocumentState {
@@ -41,28 +48,13 @@ DocumentState {
   Unknown,
   Deleted
 }
-```
 
-- `Present`：文档可读取；
-- `Unreadable`：权限、编码或大小限制导致读取失败；
-- `Unknown`：扫描覆盖存在缺口，当前状态未知；
-- `Deleted`：文档已确认缺失，通常出现在变更事件中。
-
-`Unknown` 表示当前状态或历史 head 的覆盖缺口；历史节点记录 `Present`、`Unreadable` 与 `Deleted` 三种状态。
-
-生命周期：
-
-```text
 DocumentLifecycle {
   state,        // Draft | Review | Confirmed | Archived | Unknown
   reviewed_at?,
   owner?
 }
-```
 
-文档摘要：
-
-```text
 DocumentSummary {
   path,
   title?,
@@ -73,24 +65,16 @@ DocumentSummary {
   lifecycle,
   tags: [String]
 }
-```
 
-文档元数据在摘要之上携带原始 frontmatter：
-
-```text
 DocumentMetadata {
   summary,
   frontmatter: Map<String, Value>
 }
 ```
 
-`title` 优先取 frontmatter，其次取首个标题。`tags` 与 `lifecycle` 从 frontmatter 解析；`frontmatter` 保留原始键值，供扩展字段与健康检查使用。`Unreadable` 与 `Unknown` 通过摘要与错误码共同表达；`Deleted` 文档通过 `document.not_found` 表达。
+protocol 的 `DocumentMetadata` 是“摘要 + frontmatter”载荷，不是 core 的 `DocumentMetadata` 模型。`DocumentSummary` 的 `version`、`size`、`modified_at` 可以缺省；未知值省略，已知值保留，客户端据此区分“0 字节”和“大小未知”。
 
-`size` 与 `modified_at` 可以缺省：已知值保留，未知值省略，客户端据此区分“0 字节”和“大小未知”。`DocumentSummary.version?` 已经是可选字段，只表示最后一次可读版本，不表示当前一定可读。`Unreadable` 与 `Unknown` 文档保留上一次可读的元数据；没有可靠值时可返回空 `tags` 与 `lifecycle = Unknown`。
-
-`tags` 投影为扁平字符串列表，内置标签在前、自定义标签在后。八个内置标签由 core 定义；自定义标签在共享层 `[tags].custom` 注册，未注册标签仍保留在列表中，由 server 给出提示。
-
-`lifecycle` 是 frontmatter 元数据，document 域保持只读；生命周期变更通过 `write.propose` 写入，不新增 lifecycle set 原语。
+`tags` 是 `TagSet` 的扁平投影，内置标签在前、自定义标签在后；标签分类、frontmatter 解析与生命周期语义见 core 的 [document.md](../../mdctrl-core/document.md)。`lifecycle` 只读，写入通过 `write.propose`，不新增 lifecycle set 原语。
 
 ## 4 文档列表
 
@@ -164,7 +148,7 @@ OutlineNode {
 }
 ```
 
-大纲按文档顺序排列，client 按 `level` 组装树。`anchor` 与链接解析使用同一套锚点规则。
+大纲按文档顺序排列，client 按 `level` 组装树。`anchor` 的生成与链接锚点解析规则见 core 的 [document.md](../../mdctrl-core/document.md#6-链接值)。
 
 出链：
 
@@ -200,7 +184,7 @@ Backlink {
 }
 ```
 
-链接解析相对文档所在目录进行；`kind` 使用 `Document`、`Resource`、`External`、`Unresolved` 四类，与 core 的 `DocumentLink` 语义一致。`resolved_path` 只用于 `Document` 与 `Resource`；`anchor` 只用于 `Document`，锚点缺失时降为 `Unresolved`。`Unresolved` 保留原始 `target`，供 health 域生成断链结果。`IndexVersion` 标注链接图版本，client 可以据此判断结果是否伴随索引更新而失效。
+`kind` 使用 `Document`、`Resource`、`External`、`Unresolved` 四类；解析顺序、分类条件与锚点规则见 core 的 [document.md](../../mdctrl-core/document.md#6-链接值)。protocol 只规定字段：`resolved_path` 用于 `Document` 与 `Resource`，`anchor` 只用于 `Document`，`Unresolved` 保留原始 `target`。`IndexVersion` 标注链接图版本。
 
 ## 7 事件与错误
 
