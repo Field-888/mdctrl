@@ -1,6 +1,6 @@
 # mdctrl-protocol 基础值模型
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > base 定义 protocol 中跨原语、跨消息、跨外部端口共同使用的值、编码与兼容规则。
 
@@ -31,9 +31,9 @@ base 是 protocol 的共同值模型。它规定标识、路径、版本、时�
 | `ProvenanceId` | server | 写入与撤销溯源句柄 |
 | `RunId` | server | agent 运行句柄 |
 | `ResourceId` | server | 媒体资源句柄 |
-| `PluginId` | server | 插件句柄 |
+| `PluginId` | plugin manifest | 插件身份，由 manifest 声明并由 server 校验注册 |
 
-ID 使用不透明 ASCII 字符串，长度 1..=128 字节，区分大小写，序列化为 JSON 字符串。`RequestId` 由 client 生成，在会话内唯一；其余 ID 由 server 生成。server 按会话隔离 `RequestId` 命名空间，并以 `(SessionId, RequestId)` 关联请求与响应；内部请求句柄留在实现层。client 与 plugin 按不透明值处理 ID，ID 的内部结构由所有者定义。`WorkspaceId` 是与文件系统路径解耦的句柄。
+ID 使用不透明 ASCII 字符串，长度 1..=128 字节，区分大小写，序列化为 JSON 字符串。`RequestId` 由 client 生成，在会话内唯一；`PluginId` 由 manifest 声明并由 server 校验；其余 ID 由 server 生成。server 按会话隔离 `RequestId` 命名空间，并以 `(SessionId, RequestId)` 关联请求与响应；内部请求句柄留在实现层。client 与 plugin 按不透明值处理 ID，ID 的内部结构由所有者定义。`WorkspaceId` 是与文件系统路径解耦的句柄。
 
 每个 ID 在 Rust 中使用独立 newtype，具体类型名、serde 映射与构造校验见 implementation.md（延后）。
 
@@ -88,7 +88,7 @@ base 定义路径的合法形式；server 的工作区文档访问接口执行�
 
 `DocumentVersion` 由 `DocumentFingerprint` 与 `DocumentRevision` 组成。`DocumentFingerprint` 是不透明字符串，表达文档内容身份；写入基准与 `exact` 匹配使用指纹。`DocumentRevision` 是 `u64` 单调序号，在 server 生命周期内用于排序与展示，server 重启后重新开始。
 
-`ConfigFingerprint` 是不透明字符串，按配置文件原始字节计算；共享层与本地层各计算一份，只做相等比较，用于判断配置层是否变化以及 `base_fingerprint` 冲突。哈希算法不进入协议，后续可以替换。
+`ConfigFingerprint` 是不透明字符串，按配置文件原始字节计算；共享层与本地层各计算一份，只做相等比较，用于判断配置层是否变化以及 `base_fingerprint` 冲突。protocol 只定义不透明字符串与相等语义；哈希算法由 server 实现，算法变化不改变 wire 语义。
 
 `IndexVersion` 是 `u64` 单调序号，随索引提交或重建递增，用于标注搜索、健康与反链结果基于哪一版索引。视图有效性由 `DocumentVersion` 与 `ViewGeneration` 负责，索引版本服务于索引派生结果。
 
@@ -109,8 +109,11 @@ base 定义路径的合法形式；server 的工作区文档访问接口执行�
 | `Viewport` | 布局行起点、高度、宽度 | 视图请求 |
 | `PageRequest` | `offset`、`limit` | 分页请求 |
 | `PageInfo` | `truncated`、可选 `total` | 分页结果 |
+| `CoverageReason` | 稳定原因值 | 扫描、索引与健康覆盖缺口 |
 
-`SourcePosition` 的行号与列号均为 1-based；列号按 Unicode 标量计数，CJK 字符与全角标点在源码列中各计 1 列。`SourceSpan` 的结束端指向区间后的第一个位置。`Viewport` 的 `start_line` 指 server 生成的布局行，源码位置由 `SourceSpan` 表达，宽度以终端 Cell 为单位。`PageRequest` 使用从零开始的偏移；`PageInfo.total` 在计数成本高时省略，`truncated` 表示结果被截断。
+`CoverageReason` 取值固定为 `PermissionDenied`、`ReadFailed`、`RuleUnavailable`、`HistoryLagged` 与 `IndexUnavailable`。server 在 `ScanSummary`、`IndexCoverage` 与 `HealthCoverage` 中使用同一组原因值，client 按稳定值展示，不依赖 message。
+
+`SourcePosition` 的行号与列号均为 1-based；列号按 Unicode 标量计数，CJK 字符与全角标点在源码列中各计 1 列。`SourceSpan` 的结束端指向区间后的第一个位置。`Viewport` 的 `start_line` 是 0-based 布局行起点，源码位置由 `SourceSpan` 表达，宽度以终端 Cell 为单位。`PageRequest` 使用从零开始的偏移；`PageInfo.total` 在计数成本高时省略，`truncated` 表示结果被截断。
 
 `ByteSize` 使用 `u64` 字节数。限制类别覆盖单条消息、路径、查询串、结果数量、元数据与媒体资源：
 
@@ -161,22 +164,27 @@ Warning { code, message, details? }
 | `path.*` | `rejected` | 路径校验 |
 | `document.*` | `not_found`、`version_mismatch` | 文档 |
 | `history.*` | `not_found`、`node_not_found`、`provenance_not_found`、`unavailable` | 文档历史 |
-| `index.*` | `unavailable`、`busy` | 索引 |
+| `write.*` | `proposal_not_found`、`stale_base`、`invalid_hunk`、`undo_conflict` | 写入 |
+| `index.*` | `unavailable`、`busy`、`failed` | 索引 |
+| `health.*` | `rule_not_found` | 健康检查 |
+| `agent.*` | `run_not_found`、`busy` | Agent |
 | `permission.*` | `denied` | 权限 |
 | `plugin.*`、`provider.*`、`media.*` | `failed`、`unavailable` | 外部能力 |
 | `internal` | `internal` | 未预期错误 |
 
 `retryable` 标记瞬时错误，例如超时、忙与服务暂时失败。`message` 面向人类，使用英文；稳定判断依赖 `code`。`hint` 提供可执行的下一步；`details` 使用 `Value`。诊断堆栈进入日志，`ErrorInfo` 保持面向调用方的结构化信息。
 
+错误码与事件 topic 属于不同命名空间。错误码使用 `domain.condition`，事件 topic 使用 `domain.event`；同一字符串可以分别出现在两个命名空间，客户端按消息类型分派，不把事件 topic 当作错误码。
+
 多错误通过 `details.related` 投影：第一条作为 primary `ErrorInfo`，其余条目使用与 `ErrorInfo` 同构的结构，`retryable` 按各自错误码定义。`history.lagged` 是 `Warning.code`，不进入错误族；它表示内容已更新、历史暂未持久化。
 
-`Warning` 使用同类 `code` 与 `message` 结构，`details` 承载可选上下文。`Reply` 同时用于 wire 响应与 CLI 输出；业务结论放在 `data`，警告独立于成功与失败。
+`Warning` 使用同类 `code` 与 `message` 结构，`details` 承载可选上下文。`Reply` 是 wire 响应契约；CLI 使用自己的输出信封，并映射 `Reply` 的 `data`、`error` 与 `warnings`。业务结论放在 `data`，警告独立于成功与失败。
 
 ## 8 序列化与兼容
 
 ### 8.1 序列化
 
-wire 使用 JSON；embedded 使用 typed 值，保持相同逻辑形状。文本采用 UTF-8，无 BOM；字段名使用 `snake_case`。枚举序列化为字符串，未知枚举值按 unknown 处理。
+wire 使用 JSON；embedded 使用 typed 值，保持相同逻辑形状。文本采用 UTF-8，无 BOM；字段名使用 `snake_case`。枚举序列化为字符串；定义 `Unknown` 的兼容枚举遇到未知值按 `Unknown` 处理，未定义 `Unknown` 的枚举返回 `protocol.invalid_message`。
 
 可选字段省略表示 None；读取时 `null` 视为 None。读取端忽略未知字段。请求中的未知原语返回 `protocol.unsupported_primitive`；未知事件 topic 忽略并按需重新同步。
 
@@ -186,7 +194,7 @@ protocol 类型通过 serde 暴露序列化；JSON 编解码位置与依赖见 i
 
 ### 8.2 兼容
 
-兼容变化包括新增可选字段、错误码、原语、事件 topic 与枚举值。读取端按 unknown 处理新值，旧客户端可以继续工作。
+兼容变化包括新增可选字段、错误码、原语、事件 topic 与枚举值。定义 `Unknown` 的兼容枚举由读取端映射为 `Unknown`；未定义 `Unknown` 的枚举拒绝未知值。旧客户端按各自枚举规则处理新值。
 
 破坏性变化包括删除或重命名字段、改变字段类型或语义、删除枚举值、改变 ID 或错误码含义。破坏性变化使用新原语 ID 或提升 `ProtocolVersion` major。
 

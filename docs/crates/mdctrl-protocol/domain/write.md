@@ -1,12 +1,12 @@
 # mdctrl-protocol 文档写入
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > write 定义编辑提案、差异、审批、写入、撤销与溯源关联。
 
 ## 1 定位
 
-write 是写入与扩展的派生域，负责文档写入。User、Agent、Plugin 与 Mcp 对文档的修改统一进入提案流程，经过差异生成、审批、版本检查与原子写入后落盘。
+write 是写入与扩展的派生域，负责文档写入。User、Agent 与 Plugin 对文档的修改统一进入提案流程，经过差异生成、审批、版本检查与原子写入后落盘。Mcp 当前只读，写入开放后进入同一流程。
 
 write 有两条写入路径：
 
@@ -15,7 +15,7 @@ write 有两条写入路径：
 
 两条路径共用同一套 apply 流程、版本检查与历史记录。人工编辑、agent 与 plugin 只是提案来源不同，落盘语义一致。
 
-write 使用 [base.md](../base.md) 的 `ProposalId`、`DocumentVersion`、`DocumentFingerprint`、`SourceSpan`、`Timestamp`、`PageRequest`、`PageInfo` 与错误模型。document 提供文档状态与写入基准；history 记录变更与 `Provenance`；workspace 提供路径校验与原子写入语义。
+write 使用 [base.md](../base.md) 的 `ProposalId`、`DocumentVersion`、`DocumentFingerprint`、`SourceSpan`、`Timestamp`、`PageRequest`、`PageInfo` 与错误模型。document 提供文档状态与写入基准；history 记录变更与 `Provenance`；server 提供路径校验与原子写入原语。
 
 提案存储、撤销缓存、内部写门与原子替换的实现见 server 文档。
 
@@ -31,7 +31,7 @@ write 使用 [base.md](../base.md) 的 `ProposalId`、`DocumentVersion`、`Docum
 | `write.withdraw` | `Write` | `Unary` | 撤回 `Pending` 提案 | owner |
 | `write.undo` | `Write` | `Unary` | 撤销时间窗口内已执行的写入 | owner + `workspace.undo` |
 
-`write.propose` 接收完整的新内容，由 server 生成差异。`write.approve` 是 User 的落盘决策；TUI 将用户保存映射为 `write.propose` 与 `write.approve` 的自审批。Agent、Plugin 与 Mcp 的提案保持 `Pending`，由 User 审批。
+`write.propose` 接收完整的新内容，由 server 生成差异。`write.approve` 是 User 的落盘决策；TUI 将用户保存映射为 `write.propose` 与 `write.approve` 的自审批。Agent 与 Plugin 的提案保持 `Pending`，由 User 审批；Mcp 写入开放后使用同一规则。
 
 `write.get` 与 `write.list` 返回按调用者计算的 `undo_available`。同一提案对不同主体可以返回不同的撤销可用状态。
 
@@ -42,17 +42,17 @@ write 使用 [base.md](../base.md) 的 `ProposalId`、`DocumentVersion`、`Docum
 ```text
 WriteProposeRequest {
   path,
-  base_version?,
+  base_fingerprint?,
   content
 }
 ```
 
 - `path` 使用 base 的 `DocumentPath`。
 - `content` 是完整的新内容，差异由 server 生成。
-- `base_version` 省略时，server 读取当前版本并记录为基准。
-- `base_version` 与当前版本不匹配时返回 `write.stale_base`，不创建提案。
+- `base_fingerprint` 使用 `DocumentFingerprint`；省略时，server 读取当前指纹并记录为基准。
+- `base_fingerprint` 与当前指纹不匹配时返回 `write.stale_base`，不创建提案。
 - 路径不存在时生成 `Create` 提案；路径存在时生成 `Update` 提案。
-- `Create` 提案的 `base_version` 为空；携带 `base_version` 时返回 `write.stale_base`。
+- `Create` 提案的 `base_fingerprint` 为空；携带 `base_fingerprint` 时返回 `write.stale_base`。
 - 提案默认进入 `Pending`，由 server 设置 `expires_at?`。
 
 `principal` 由会话绑定决定，client 不自行声明来源。
@@ -66,8 +66,8 @@ Proposal {
   kind,              // Create | Update
   status,
   principal,         // User | Agent | Plugin | Mcp
-  base_version?,
-  new_version?,
+  base_fingerprint?,
+  new_fingerprint?,
   diff: [DiffHunk],
   applied_hunks?,
   conflict?: { reason, current_version? },
@@ -120,7 +120,7 @@ ConflictReason {
 
 `Approved` 与 `Applying` 是内部过渡状态，不进入协议。`Conflicted` 是终态，重新写入需要创建新提案。
 
-`conflict.reason` 记录审批时的冲突原因：`ContentChanged` 表示当前指纹与 `base_version` 不一致，`TargetDeleted` 表示 `Update` 的目标已缺失，`TargetExists` 表示 `Create` 的目标已出现。`current_version` 只在目标仍存在且可读时返回；目标缺失或不可读时省略。
+`conflict.reason` 记录审批时的冲突原因：`ContentChanged` 表示当前指纹与 `base_fingerprint` 不一致，`TargetDeleted` 表示 `Update` 的目标已缺失，`TargetExists` 表示 `Create` 的目标已出现。`current_version` 只在目标仍存在且可读时返回；目标缺失或不可读时省略。
 
 `undo_available` 表达调用者当前是否可以撤销。owner 由 server 内部保存为稳定主体身份，不以会话为粒度。
 
@@ -149,12 +149,14 @@ DiffLine {
 
 `Proposal` 的 owner 是提案创建时绑定的稳定主体身份。`principal` 表达主体类型；owner 由 server 保存并用于权限判定。
 
-| 操作 | User 提案 | Agent / Plugin / Mcp 提案 |
+| 操作 | User 提案 | Agent / Plugin 提案 |
 | --- | --- | --- |
 | `write.withdraw` | owner（User） | owner（策略主体） |
 | `write.reject` | User | User |
 | `write.approve` | User（自审批） | User |
 | `write.undo` | owner（User） | owner（策略主体）+ `workspace.undo` |
+
+Mcp 当前只读；写入开放后使用同一组归属规则。
 
 - 审批与拒绝是 User 的决策。
 - 撤回与撤销是 owner 的权利。
@@ -177,7 +179,7 @@ WriteApproveRequest {
 - 提供 `hunks`：只应用选中的差异块；覆盖全部差异时为 `Applied`，否则为 `PartiallyApplied`，并记录 `applied_hunks`。
 - 未选中的差异随提案结束，不进入文档。
 - 审批前版本检查：
-  - 当前指纹与 `base_version` 一致：继续；
+  - 当前指纹与 `base_fingerprint` 一致：继续；
   - 不一致：状态变为 `Conflicted`，`conflict.reason = ContentChanged`，`current_version` 携带当前版本，文档保持原内容。
 - `Create` 提案在审批时目标路径已存在：状态变为 `Conflicted`，`conflict.reason = TargetExists`，不返回 `current_version`。
 - `Update` 提案在审批时目标路径缺失：状态变为 `Conflicted`，`conflict.reason = TargetDeleted`，不返回 `current_version`。
@@ -196,7 +198,7 @@ WriteApproveRequest {
 2. 在 server 内部按路径获取短暂 `WriteGate`；
 3. 使用临时文件与原子替换；
 4. `Create` 使用不覆盖已有文件的创建方式；
-5. 更新提案状态与 `new_version`。
+5. 更新提案状态与 `new_fingerprint`。
 
 写入由 server 串行执行。write 不引入协议可见的长期文档锁；外部编辑不参与内部写门，版本检查以指纹为最终依据。
 
@@ -254,7 +256,7 @@ WriteUndoRequest {
 
 ### 5.2 版本保护与内容恢复
 
-撤销前比较当前文档指纹与提案的 `new_version`：
+撤销前比较当前文档指纹与提案的 `new_fingerprint`：
 
 - 一致：允许撤销；
 - 不一致：返回 `write.undo_conflict`，保留当前内容；
@@ -278,7 +280,7 @@ UndoEntry {
   kind,
   previous_content?,
   previous_version?,
-  applied_version,
+  applied_fingerprint,
   applied_hunks?,
   created_at,
   expires_at,
@@ -286,7 +288,7 @@ UndoEntry {
 }
 ```
 
-- `applied_version` 记录提案的 `new_version`。
+- `applied_fingerprint` 记录提案的 `new_fingerprint`。
 - `principal` 记录提案发起主体；执行撤销的主体写入新的 `Provenance`。
 - 只保存在 server 内存，不写入 `.mdctrl/`、日志、事件或协议响应。
 - 以 `proposal_id` 索引，每个提案一条。
@@ -324,7 +326,7 @@ undo_of?         // Undo 时指向原 ProposalId
 - 撤销记录的 `principal` 是执行撤销的主体。
 - 撤销不重新填 `approved_by`；原审批链保留在原写入记录中。
 - 撤销产生新的 `Provenance`，不复用原写入的 `provenance_id`。
-- `base_version` 为被撤销版本，`new_version` 为撤销后版本。
+- `base_fingerprint` 为被撤销版本的指纹，`new_fingerprint` 为撤销后版本的指纹。
 - `Create` 撤销在 history 中记录 `Deleted`；`Update` 撤销记录 `Modified`。
 - 原提案与撤销记录都保留，审计可以串联完整链路。
 - 撤销缓存中的正文不进入 history、日志、事件或协议响应。
@@ -358,7 +360,7 @@ ProposalSummary {
   kind,
   status,
   principal,
-  base_version?,
+  base_fingerprint?,
   created_at,
   updated_at,
   expires_at?,
@@ -396,7 +398,7 @@ proposal.changed {
 | 错误码 | 场景 | retryable |
 | --- | --- | --- |
 | `write.proposal_not_found` | 提案 id 缺失 | false |
-| `write.stale_base` | `base_version` 与当前版本不匹配 | false |
+| `write.stale_base` | `base_fingerprint` 与当前指纹不匹配 | false |
 | `write.invalid_hunk` | 审批包含未知差异块或空选择 | false |
 | `write.invalid_state` | 对已结束提案执行审批、拒绝、撤回或撤销 | false |
 | `write.proposal_expired` | `Pending` 提案已过期 | false |
@@ -413,16 +415,16 @@ proposal.changed {
 
 | 域 | 协作方式 |
 | --- | --- |
-| workspace | 提供路径校验、配置、文档快照与原子写入语义 |
+| workspace | server 通过 workspace store 提供路径校验、配置、文档快照与原子写入原语 |
 | document | 提供 `DocumentVersion` 与文档状态；写入成功后发布 `document.changed` |
 | history | 记录变更与 `Provenance`；撤销记录使用 `operation = Undo` 与 `undo_of` |
 | index | 文档变化后由 `document.changed` 触发索引失效与更新 |
 | health | 文档变化后重新评估断链、孤儿、过期与元数据结果 |
 | view | 写入成功后 client 重新读取 `document.view` 并重新栅格化 |
 | agent | 读取上下文并提交提案；审批由 User 完成；可撤销自己的提案 |
-| plugin | 通过 `workspace.propose` 提交提案；审批由 User 完成；可撤销自己的提案 |
+| plugin | 持有 `workspace.propose` 能力时调用 `write.propose`；审批由 User 完成；可撤销自己的提案 |
 | media | 写入只处理文本引用；媒体资源生成、读取与降级由 media 域负责 |
-| Mcp | 写入按接入策略开放；开放后使用同一提案、审批与归属规则 |
+| Mcp | 当前只读；写入开放后使用同一提案、审批与归属规则 |
 | TUI / CLI | 展示差异、执行审批、拒绝、撤回与撤销；协议不定义退出码 |
 
 跨域流程见 [domain.md](../domain.md)。

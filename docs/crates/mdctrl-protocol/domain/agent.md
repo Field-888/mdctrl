@@ -1,6 +1,6 @@
 # mdctrl-protocol Agent
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > agent 定义内置 agent 的工作流、运行、上下文、报告与提案协作。
 
@@ -16,7 +16,7 @@ Agent 的模型调用、上下文预算、工具循环、报告保留与 provide
 
 | 原语 | access | execution | 作用 | policy |
 | --- | --- | --- | --- | --- |
-| `agent.run` | `Write` | `Job` | 启动一个 agent 工作流 | User |
+| `agent.run` | `Write` | `Job` | 启动一个 agent 工作流；Analyze/Review 需 `workspace.read`，Write 需 `workspace.propose` | User |
 | `agent.get` | `Read` | `Unary` | 按 `run_id` 返回运行状态与报告 | `workspace.read` + run owner |
 
 `agent.run` 使用 runtime 的 Job：返回 `Accepted { job_id }`，进度通过 `agent.progress` 与 `runtime.job.*` 推送，取消使用 `runtime.job.cancel`。`agent.progress` 携带 `run_id`；`runtime.job.status` 的结果也包含 `AgentRun`。`agent.get` 在运行期间与结束后都可读取。
@@ -121,7 +121,7 @@ Agent 的上下文来源：
 - 全文搜索与文件名查找；
 - 健康报告；
 - 历史摘要、变更与溯源；
-- Git 元数据与差异。
+- Git 提交、作者、工作区状态与锚点；内容差异由 server 内部适配器提供，不进入 wire。
 
 上下文装配规则：
 
@@ -167,7 +167,7 @@ MCP 由 external port 提供：
 
 - MCP host 将文档、搜索、健康与反链映射为只读查询；
 - 外部 agent 使用 `Principal = Mcp`；
-- MCP 写入暂缓，开放后使用 write 域的提案、审批与归属规则；
+- MCP 写入未开放，开放后使用 write 域的提案、审批与归属规则；
 - MCP 的 tools、resources、prompts 与 stdio 细节属于 external port。
 
 ## 7 事件与错误

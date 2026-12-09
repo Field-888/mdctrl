@@ -1,6 +1,6 @@
 # mdctrl-protocol 概念模型
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > 建立 protocol 的概念共识与术语基础：谁在通信、通信什么、如何表达身份与状态。
 
@@ -45,10 +45,10 @@ runtime 与 domain 共用消息模型与 base 值。控制与服务在职责上�
 
 ### 4.1 原语的共同结构
 
-原语是 server 对外提供的最小服务单元。两类原语共享一组基础字段：
+原语是 server 对外提供的最小服务单元。控制原语与服务原语共享同一套描述符字段：
 
 ```text
-id, input, output, errors, events, limits, since
+id, kind, access?, execution, input?, output?, errors?, events?, policy, limits, since, deprecated?
 ```
 
 原语 ID 使用命名空间区分：
@@ -135,7 +135,7 @@ client 与 server 之间通过三种消息交互：
 Reply<T> { ok, data, error, warnings }
 ```
 
-`ok` 表示原语执行成功；业务结论放在 `data`；`error` 携带稳定错误码；`warnings` 提供非阻断提示。wire 响应与 CLI 输出共用这一结构。
+`ok` 表示原语执行成功；业务结论放在 `data`；`error` 携带稳定错误码；`warnings` 提供非阻断提示。`Reply` 是 wire 响应契约；CLI 使用自己的输出信封，并映射 `data`、`error` 与 `warnings`。
 
 握手由控制原语 `runtime.hello` 完成。长任务由服务原语以 `Job` 方式执行：`Reply` 返回 `Accepted { job_id }`，随后通过事件报告进度与结果；`runtime.job.status` 与 `runtime.job.cancel` 负责查询与取消。订阅由控制原语管理：`runtime.subscribe` 返回 `subscription_id`，`runtime.unsubscribe` 结束订阅。
 
@@ -186,7 +186,7 @@ crate 之间使用 Rust 方法调用，返回 `Result<T, E>`。`Reply<T>` 出现
 | 代表身份 | `Principal` | session | 代表谁行动：User、Agent、Plugin、Mcp |
 | 会话 | `Session` | server | 绑定 participant、principal、能力、订阅与限制 |
 | 工作区 | `Workspace` | server | 工作区状态容器 |
-| 文档路径 | `DocumentPath` | server | 文档身份 |
+| 文档路径 | `DocumentPath` | protocol 值；core 定义词法；server 解析 | 文档身份 |
 | 原语标识 | `PrimitiveId` | protocol | 原语身份，命名空间区分控制与服务 |
 | 请求标识 | `RequestId` | client | 会话内唯一的请求标识，用于关联响应 |
 | 任务标识 | `JobId` | server | 长任务句柄 |
@@ -205,6 +205,7 @@ crate 之间使用 Rust 方法调用，返回 `Result<T, E>`。`Reply<T>` 出现
 | 工作区结构版本 | `WorkspaceSchemaVersion` | server | 本地状态迁移 |
 | 文档版本 | `DocumentVersion` | server | 由 `DocumentFingerprint` 与 `DocumentRevision` 组成 |
 | 文档指纹 | `DocumentFingerprint` | server | 内容身份、写入基准、`exact` 匹配 |
+| 配置指纹 | `ConfigFingerprint` | server | 配置层内容身份与 `base_fingerprint` 冲突判断 |
 | 文档修订 | `DocumentRevision` | server | 排序与展示 |
 | 索引版本 | `IndexVersion` | server | 搜索、健康、反链结果标注 |
 | 视图代次 | `ViewGeneration` | client | 丢弃过期视图响应 |
@@ -238,7 +239,7 @@ crate 之间使用 Rust 方法调用，返回 `Result<T, E>`。`Reply<T>` 出现
 | 原语 | `Primitive` | server 对外提供的最小服务单元，分为控制原语与服务原语。原语由描述符定义，包含 ID、输入、输出、错误、事件等。 |
 | 控制原语 | `ControlPrimitive` | runtime 中的原语，用于建立会话、订阅事件、取消请求和管理 Job。控制原语服务于连接与运行时。 |
 | 服务原语 | `ServicePrimitive` | domain 中的原语，表达 server 的业务能力。CLI、TUI、plugin 通过服务原语使用 server 的服务。 |
-| 原语描述符 | `PrimitiveDescriptor` | 描述原语的 ID、输入、输出、错误、事件、限制与引入版本。控制原语与服务原语在基础字段之上各自扩展。 |
+| 原语描述符 | `PrimitiveDescriptor` | 描述原语的 ID、类型、访问属性、执行方式、输入、输出、错误、事件、策略、限制与引入版本。控制原语与服务原语共用这一 schema。 |
 | 原语标识 | `PrimitiveId` | 原语在协议中的稳定标识，命名空间区分控制原语与服务原语。 |
 | 请求标识 | `RequestId` | client 为每次请求生成的标识，在会话内唯一；server 按会话隔离命名空间，用于关联响应。 |
 | 任务标识 | `JobId` | server 为长任务分配的标识，用于查询进度与取消。 |
@@ -251,7 +252,7 @@ crate 之间使用 Rust 方法调用，返回 `Result<T, E>`。`Reply<T>` 出现
 | 文档路径 | `DocumentPath` | 工作区相对路径，作为文档身份。它使用 UTF-8 与 `/` 分隔，排除内部状态目录。 |
 | 请求 | `Request` | client 调用原语的消息，携带 ID、原语 ID、元数据与载荷。 |
 | 响应 | `Response` | server 返回原语结果的消息，通过 `Reply` 表达成功、失败与警告。 |
-| 回复 | `Reply` | 原语处理结果，包含 `ok`、`data`、`error` 与 `warnings`。wire 响应与 CLI 输出共用这一结构。 |
+| 回复 | `Reply` | 原语处理结果，包含 `ok`、`data`、`error` 与 `warnings`。wire 响应使用这一结构；CLI 使用自有信封并映射其结果。 |
 | 事件 | `Event` | server 向 client 推送的异步通知，表达状态变化、进度与媒体就绪。 |
 | 任务 | `Job` | 长任务的服务原语执行方式。server 返回 `Accepted` 与 `job_id`，随后通过事件报告进度与结果。 |
 | 订阅 | `Subscription` | 控制原语建立的事件关注关系。client 通过 `runtime.subscribe` 订阅范围，通过 `runtime.unsubscribe` 结束。 |
@@ -261,6 +262,7 @@ crate 之间使用 Rust 方法调用，返回 `Result<T, E>`。`Reply<T>` 出现
 | 工作区结构版本 | `WorkspaceSchemaVersion` | 本地工作区状态的 schema 版本，用于迁移。 |
 | 文档版本 | `DocumentVersion` | 文档的完整版本，由 `DocumentFingerprint` 与 `DocumentRevision` 组成。 |
 | 文档指纹 | `DocumentFingerprint` | 文档内容的身份，用于写入基准与 `exact` 匹配。内容变化时指纹变化。 |
+| 配置指纹 | `ConfigFingerprint` | 配置层内容身份，按配置文件原始字节计算；protocol 只做相等比较。 |
 | 文档修订 | `DocumentRevision` | server 为文档维护的单调序号，用于排序与展示。它随 server 生命周期变化。 |
 | 索引版本 | `IndexVersion` | 索引状态的单调版本，用于标注搜索、健康与反链结果基于哪一版索引。 |
 | 视图代次 | `ViewGeneration` | client 为文档视图维护的请求代次。server 在响应中回传 `generation` 字段，client 用它丢弃过期响应。 |

@@ -1,6 +1,6 @@
 # mdctrl-render 视图
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > view 把 DocLayout 的完整布局行投影为当前视口的 RenderView，供 server 投影为 protocol View。
 
@@ -183,11 +183,12 @@ view 从当前视口的 `LayoutLine.media_id` 收集可见媒体，结合 `Layou
 - `kind` 来自 `DocModel` 的媒体节点；
 - `reserved` 来自 `LayoutMedia.columns` 与 `rows`；
 - `source_span` 来自媒体节点或布局行；
-- `alt` 与 `fallback` 来自 `DocModel` 的媒体节点，view 通过 `SourceMap` 读取对应区间并物化为文本。
+- `alt` 来自 `DocModel` 的媒体节点，view 通过 `SourceMap` 读取对应区间并物化为文本；
+- `fallback` 由 server/media 根据媒体状态与 kind 注入，view 只复制。
 
 `DocLayout` 中的媒体占位可能多于当前视口可见媒体；view 只返回 `lines` 引用到的媒体，按首次出现顺序去重。媒体描述不改变行数、块位置与源码索引。
 
-server 在投影时把 `media_id` 映射为 `ResourceId`，补充 `state`、实际尺寸与媒体状态。媒体就绪后，client 与 media 在预留区域替换内容，view 的切片结果保持不变。
+server 在投影时把 `media_id` 映射为 `ResourceId`，补充 `state`、实际尺寸与媒体状态。媒体就绪后，client 调用 `media.read` 并在预留区域替换内容，view 的切片结果保持不变。
 
 ## 7 诊断
 
@@ -224,7 +225,7 @@ view 只合并与定位诊断，不改变诊断严重度与消息。server 把 `
 - `RenderMedia` 保留 `media_id`、`kind`、`reserved`、`source_span`、`alt` 与 `fallback`；
 - `RenderDiagnostic` 保留严重度、code、message 与源码位置。
 
-server 负责补充 `document`、`version`、`viewport`，完成 `MediaId` → `ResourceId`、`LinkId` → `ViewLink` 与诊断合并。
+server 将 `document`、`version`、`viewport` 原样复制到 protocol View，并完成 `BlockId` 字符串化、`MediaId` → `ResourceId`、`LinkId` → `ViewLink` 与诊断合并。
 
 ## 9 缓存与错误
 

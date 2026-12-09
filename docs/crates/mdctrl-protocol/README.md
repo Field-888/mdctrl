@@ -1,6 +1,6 @@
 # mdctrl-protocol 技术文档
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > protocol 是 client、plugin、MCP 使用 server 服务的共同契约，规定 server 如何通过控制原语与服务原语对外提供服务，以及这些原语如何被请求、返回和订阅。
 
@@ -46,7 +46,7 @@ Event    { topic, scope, payload }
 Reply<T> { ok, data, error, warnings }
 ```
 
-`Request` 指定要调用的控制原语或服务原语；`Response` 通过 `Reply` 返回结果；`Event` 承载状态变化、进度与媒体就绪等异步通知。`Reply` 统一表达成功、失败与警告，wire 响应与 CLI 输出共用这一结构。
+`Request` 指定要调用的控制原语或服务原语；`Response` 通过 `Reply` 返回结果；`Event` 承载状态变化、进度与媒体就绪等异步通知。`Reply` 统一表达 wire 响应的成功、失败与警告；CLI 使用自有信封并映射其结果。
 
 `meta` 承载本次调用相关的运行时信息，`generation`、`timeout_ms`、`idempotency_key` 等字段在 [runtime.md](runtime.md) 展开。具体原语的载荷、错误码与事件定义在对应文档中。
 

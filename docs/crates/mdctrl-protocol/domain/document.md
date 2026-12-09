@@ -1,6 +1,6 @@
 # mdctrl-protocol 文档
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > document 定义文档身份、状态、摘要、列表、查看、大纲、链接与反链。
 
@@ -33,7 +33,7 @@ document 使用 [base.md](../base.md) 的标识、版本、时间、范围、错
 `document.view` 的请求可以携带可选 `version`：
 
 - 省略 `version`：按 latest 返回当前版本；
-- 携带 `version`：按 exact 匹配当前指纹，匹配失败返回 `document.version_mismatch`，错误详情携带当前 `DocumentVersion`。
+- 携带 `version`：按 exact 匹配当前指纹；比较只使用 `DocumentFingerprint`，`DocumentRevision` 不参与。匹配失败返回 `document.version_mismatch`，错误详情携带当前 `DocumentVersion`。
 
 `generation` 由 client 维护，放在请求元数据中，server 在响应中回传。
 
@@ -117,7 +117,7 @@ DocumentViewRequest {
 - `viewport` 使用 base 的 `Viewport`，包含布局行起点、高度与终端宽度；宽度以 Cell 为单位。
 - `version` 省略时按 latest 返回；携带时按 exact 匹配。
 - `theme_mode` 影响媒体资源与主题相关布局。
-- `source_position` 与 `source_span` 可选，用于从搜索命中、诊断或链接跳转定位；二者最多提供一个。server 使用 `SourceIndex` 找到包含该位置的布局行，调整视口起点并返回包含命中的 View。
+- `source_position` 与 `source_span` 可选，用于从搜索命中、诊断或链接跳转定位；二者最多提供一个，同时提供返回 `protocol.invalid_message`。server 使用 `SourceIndex` 找到包含该位置的布局行，调整视口起点并返回包含命中的 View。
 - 响应中的 `View.viewport.start_line` 是 server 实际选择的值，client 以响应为准，不自行计算布局行。源码列按 Unicode 标量计数，区间结束端为开后。
 
 响应返回 view 域定义的 `View`，其中包含文档路径、`DocumentVersion`、布局行、样式、媒体占位与诊断。`document.view` 成功后记录最近观察，由 history 保存观察记录；`document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 保持只读。
@@ -128,6 +128,7 @@ DocumentViewRequest {
 - 文档缺失：`document.not_found`；
 - 文档读取失败：`document.unreadable`；
 - 扫描状态未知：`document.state_unknown`；
+- 同时提供 `source_position` 与 `source_span`：`protocol.invalid_message`；
 - exact 版本匹配失败：`document.version_mismatch`，错误详情携带当前 `DocumentVersion`。
 
 ## 6 大纲、链接与反链
@@ -143,12 +144,13 @@ DocumentOutline {
 OutlineNode {
   level,
   title,
-  anchor,
+  anchor: AnchorId,
+  block_id?,
   source_span
 }
 ```
 
-大纲按文档顺序排列，client 按 `level` 组装树。`anchor` 的生成与链接锚点解析规则见 core 的 [document.md](../../mdctrl-core/document.md#6-链接值)。
+大纲按文档顺序排列，client 按 `level` 组装树。`block_id` 用于块级跳转，由 server 从 render 的 `BlockId` 投影。`anchor` 的生成规则以 render 的 [doc-model.md](../../mdctrl-render/doc-model.md#72-大纲与锚点) 为权威；core 的链接分类引用同一结果。
 
 出链：
 
@@ -162,7 +164,7 @@ DocumentLinks {
 DocumentLink {
   target,
   kind,          // Document | Resource | External | Unresolved
-  anchor?,
+  anchor?: AnchorId,
   source_span,
   resolved_path?
 }
@@ -180,11 +182,11 @@ DocumentBacklinks {
 Backlink {
   source,
   source_span,
-  anchor?
+  anchor?: AnchorId
 }
 ```
 
-`kind` 使用 `Document`、`Resource`、`External`、`Unresolved` 四类；解析顺序、分类条件与锚点规则见 core 的 [document.md](../../mdctrl-core/document.md#6-链接值)。protocol 只规定字段：`resolved_path` 用于 `Document` 与 `Resource`，`anchor` 只用于 `Document`，`Unresolved` 保留原始 `target`。`IndexVersion` 标注链接图版本。
+`kind` 使用 `Document`、`Resource`、`External`、`Unresolved` 四类；解析顺序与分类条件见 core 的 [document.md](../../mdctrl-core/document.md#6-链接值)，标题锚点生成规则见 render 的 [doc-model.md](../../mdctrl-render/doc-model.md#72-大纲与锚点)。protocol 只规定字段：`resolved_path` 用于 `Document` 与 `Resource`，`anchor` 只用于 `Document`，`Unresolved` 保留原始 `target`。`IndexVersion` 标注链接图版本。
 
 ## 7 事件与错误
 
@@ -221,7 +223,7 @@ document.changed {
 
 | 域 | 协作方式 |
 | --- | --- |
-| workspace | 提供文档清单、快照、扫描摘要与路径校验；document 生成摘要、列表与 View 请求 |
+| workspace | server 的 workspace store 提供文档清单、快照、扫描摘要与路径校验；document 生成摘要、列表与 View 请求 |
 | history | 维护文档版本、观察记录与变更溯源；document 暴露版本与 `document.changed` |
 | index | 提供链接图、反链与 `IndexVersion`；document 提供出链与反链结果 |
 | view | 定义 `View` 载荷、布局行、样式、媒体占位与诊断 |

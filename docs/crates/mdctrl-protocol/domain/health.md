@@ -1,6 +1,6 @@
 # mdctrl-protocol 健康检查
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > health 读取链接图、历史、Git 快照与文档元数据，生成结构化健康报告。
 
@@ -59,7 +59,7 @@ HealthReport {
 HealthCoverage {
   complete,
   checked_documents,
-  unchecked: [{ path?, rule?, reason }]
+  unchecked: [{ path?, rule?, reason: CoverageReason }]
 }
 
 HealthSummary {
@@ -76,7 +76,7 @@ HealthSummary {
 - `severity` 取 `error`、`warning`、`info`，过滤 `findings` 的展示；`summary` 始终基于所选路径与规则集合的完整结果。
 - `page` 控制 `findings` 分页；`summary.truncated` 标记结果截断。
 - `coverage.complete` 表示本次检查是否覆盖请求范围；目录无法枚举、文档无法读取或规则无法判定时为 false。
-- `coverage.unchecked` 列出未检查的路径、规则与原因；未知目录中的文档数保持未知，不计入 `summary.documents`。
+- `coverage.unchecked` 列出未检查的路径、规则与原因，原因使用 base 的 `CoverageReason`；未知目录中的文档数保持未知，不计入 `summary.documents`。
 - `severity` 只过滤 `findings`，不改变 `coverage` 与 `summary`。
 - `index_version` 标注链接图与索引数据基于哪一版索引。
 - `index_coverage` 表示索引数据质量，与 `coverage` 分开；前者回答索引是否完整，后者回答本次健康检查是否完整。
@@ -103,7 +103,7 @@ HealthFinding {
 - `target` 用于链接类规则；`related` 列出相关文档。
 - `message` 面向人类；稳定判断依赖 `rule` 与 `severity`。
 - 结果按严重度降序、路径升序、行号升序、`id` 升序排列。
-- 投影到 `ViewDiagnostic` 时，`rule` 作为 `code`，`severity`、`source_span` 与 `message` 保留；health findings 本身仍通过 `health.check` 查询，不塞进 View。
+- 带 `source_span` 的 finding 可以由 server 投影为当前视口的 `ViewDiagnostic`，`rule` 作为 `code`，`severity`、`source_span` 与 `message` 保留；workspace 级 findings 仍通过 `health.check` 查询，不并入 View。
 
 ## 5 排序、过滤与分页
 
@@ -112,7 +112,7 @@ HealthFinding {
 - `page` 使用 `PageRequest` 与 `PageInfo`；结果数量受 `MAX_RESULTS` 约束。
 - 结果截断时 `summary.truncated` 标记，`summary` 计数保持完整。
 - TUI 与 CLI 共享同一报告；CLI 将报告映射为 `--fail-on` 与退出码，退出码语义由 CLI 定义。
-- `coverage.complete = false` 时，CLI 默认按不完整检查处理，可在自身信封中映射为 `check_incomplete` 与退出码 4；`--allow-partial` 按发现问题的严重度决定 0 或 5。TUI 只在完整检查且发现总数为零时显示“未发现问题”。
+- `coverage.complete = false` 时，client 在自己的输出信封中标记检查不完整；TUI 只在完整检查且发现总数为零时显示“未发现问题”。具体 CLI 退出码与选项由 client 文档定义。
 
 ## 6 版本、覆盖与失效
 

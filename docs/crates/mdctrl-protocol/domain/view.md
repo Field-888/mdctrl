@@ -1,6 +1,6 @@
 # mdctrl-protocol 视图
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > view 定义 document.view 的 View 载荷、行模型、样式 token、媒体占位与诊断。
 
@@ -8,9 +8,9 @@
 
 view 是阅读与检索的派生域，入口是 document 域的 `document.view`；view 域定义 View 载荷与失效语义。server 生成布局行与显示宽度，client 按 View 行栅格化为终端 Cell。
 
-View 使用 [base.md](../base.md) 的 `DocumentPath`、`DocumentVersion`、`Viewport`、`SourceSpan`、`ResourceId` 与 `PageInfo`。文档查看请求、exact/latest 与观察语义由 [document.md](document.md) 定义；样式 token 到终端颜色的映射由 client 主题负责。
+View 使用 [base.md](../base.md) 的 `DocumentPath`、`DocumentVersion`、`Viewport`、`SourceSpan`、`AnchorId` 与 `ResourceId`。文档查看请求、exact/latest 与观察语义由 [document.md](document.md) 定义；样式 token 到终端颜色的映射由 client 主题负责。
 
-`Viewport` 使用 base 的 `{ start_line, height, width }`；`start_line` 为 0-based 布局行，`width` 以终端 Cell 为单位。`document.view` 请求以 `viewport` 表达视口。View 不表达水平偏移；布局行由 server 按宽度生成，client 不横向滚动文档内容。首版不提供增量补丁，`view.incremental` 只作为后续能力。
+`Viewport` 使用 base 的 `{ start_line, height, width }`；`start_line` 为 0-based 布局行，`width` 以终端 Cell 为单位。`document.view` 请求以 `viewport` 表达视口。View 不表达水平偏移；布局行由 server 按宽度生成，client 按 View 行栅格化。首版每次返回完整 View；`view.incremental` 作为后续能力单独定义，不参与当前协商。
 
 ## 2 View 结构
 
@@ -67,7 +67,7 @@ Span {
   code?,
   display_width,
   source_span?,
-  anchor?,
+  anchor?: AnchorId,
   link?: ViewLink
 }
 ```
@@ -85,7 +85,7 @@ Span {
 ViewLink {
   target,
   kind,              // Document | Resource | External | Unresolved
-  anchor?,
+  anchor?: AnchorId,
   resolved_path?
 }
 ```
@@ -107,8 +107,6 @@ View 使用语义 token：
 | `quote` | 引用 |
 | `table_header` | 表头 |
 | `marker` | 列表标记 |
-| `selection` | 选中区域 |
-| `border` / `border_focus` | 窗格边框与焦点 |
 | `success` / `warning` / `danger` | 状态 |
 | `diagnostic_error` / `diagnostic_warning` / `diagnostic_info` | 诊断标记 |
 
@@ -147,7 +145,7 @@ MediaFallback {
 - 资源失败时显示 `fallback` 的文本或源码。
 - `media.ready` 事件到达后，client 按 `resource_id` 匹配当前 View；命中时替换对应区域，未命中时重新请求 View。`media.failed` 到达后使用 `fallback`；资源 ID 未知时重新请求 View。
 - `media.ready` 与 `media.failed` 携带 `document_version`；client 丢弃与当前 View 不一致的事件。
-- 需要重新布局时由 server 发送新的 View。
+- 需要重新布局时，server 发布失效事件；client 重新请求 `document.view`。View 不通过事件主动推送。
 - 大资源通过 `ResourceId` 与 `media.read` 获取，View 载荷保持轻量。
 
 ## 6 诊断
@@ -163,9 +161,9 @@ ViewDiagnostic {
 ```
 
 - `code` 是稳定标识；`message` 面向人类。健康规则到诊断的映射见 [health.md](health.md#4-结果模型)。
-- 诊断可以来自链接解析、媒体失败、编码问题或健康规则。
+- 诊断可以来自链接解析、媒体失败、编码问题，或带源码位置的健康规则结果。
 - 行内诊断通过 `source_span` 定位；client 在对应行显示标记。
-- 没有源码位置的文档级诊断，在视口包含文档起始行时返回；workspace 级 findings 由 `health.check` 提供，View 承载当前视口的行内诊断。
+- 没有源码位置的文档级诊断，在视口包含文档起始行时返回。workspace 级 findings 由 `health.check` 提供；只有带 `source_span` 的健康 finding 由 server 投影为当前视口的 `ViewDiagnostic`，health findings 本身不并入 View。
 
 ## 7 失效与版本
 
@@ -183,7 +181,7 @@ View 的有效性由三个条件决定：
 - 终端宽度或主题模式变化：client 重新请求；
 - client 丢弃 `generation` 或 `viewport` 与请求不同的过期响应。
 
-View 失效由上游事件触发，client 按需重新查询。`view.incremental` 表示 client 支持基于当前 View 的增量刷新；能力缺失时重新请求完整 View。
+View 失效由上游事件触发，client 重新请求完整 View。`view.incremental` 是后续能力，当前协商不包含；启用后表示 client 支持基于当前 View 的增量刷新。
 
 ## 8 与其他域协作
 

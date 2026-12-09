@@ -1,6 +1,6 @@
 # mdctrl-protocol 索引
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > index 为搜索、链接与健康检查提供派生索引、链接图、锚点与索引状态。
 
@@ -28,7 +28,7 @@ IndexUpdateRequest {
 IndexRebuildRequest {}
 ```
 
-`index.status` 返回 `IndexStatus`。`index.update` 与 `index.rebuild` 返回 `Accepted { job_id }`，进度通过 `runtime.job.*` 事件与 `index.status` 观察。索引任务进行中再次请求返回 `index.busy`。`paths` 是可选的工作区相对文档路径列表；省略时覆盖整个工作区。
+`index.status` 返回 `IndexStatus`。`index.update` 与 `index.rebuild` 返回 `Accepted { job_id }`，进度通过 `runtime.job.*` 事件与 `index.status` 观察；Job 完成结果为 `IndexJobResult`。索引任务进行中再次请求返回 `index.busy`。`paths` 是可选的工作区相对文档路径列表；省略时覆盖整个工作区。
 
 ## 3 状态、任务与版本
 
@@ -64,8 +64,17 @@ IndexTask {
 
 IndexCoverage {
   complete,
-  failed_regions: [{ path, reason }],
+  failed_regions: [{ path, reason: CoverageReason }],
   updated_at
+}
+
+IndexJobResult {
+  state,
+  index_version,
+  updated,
+  skipped,
+  errors,
+  coverage
 }
 ```
 
@@ -90,14 +99,14 @@ IndexCoverage {
 增量更新：
 
 - 指纹与已索引指纹相同的文档跳过；
-- 变化的文档重新读取、解析并更新全文与链接图；
+- 变化的文档重新读取快照，经 render 生成 DocModel 后更新全文与链接图；
 - 删除确认后移除索引项；
 - failed region 内的已知文档保留旧索引并标记过期；
 - 队列非空时状态为 `Stale`；
 - 更新期间旧索引继续服务查询，结果携带当前 `IndexVersion`。
 - `document.changed` 携带 `history_state = Lagged` 时，索引仍按 workspace 快照更新，不等待历史持久化。
 
-`index.update` 在索引缺失时执行全量构建；已有索引时执行增量更新。查询与更新的 `path` 范围使用 search/workspace 的目录或路径前缀语义，不使用 glob。
+`index.update` 在索引缺失时执行全量构建；已有索引时执行增量更新。`IndexUpdateRequest.paths` 使用确切文档路径；`search.query/find` 与 `document.list` 使用目录或路径前缀。`index.rebuild` 覆盖整个工作区。更新由 workspace 快照与 render 生成的 DocModel 驱动，index 不直接解析 Markdown。
 
 ## 5 重建与切换
 

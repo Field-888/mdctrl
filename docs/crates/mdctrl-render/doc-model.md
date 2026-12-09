@@ -1,6 +1,6 @@
 # mdctrl-render 文档模型
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > doc-model 把位置句柄 AST 转换成宽度无关、可直接布局的语义模型，并完成文本、元数据、大纲、链接、媒体与脚注抽取。
 
@@ -15,7 +15,7 @@ doc-model 的输出供四类消费者使用：
 - media 读取公式、Mermaid 与图片节点；
 - server 读取元数据、诊断与协议投影所需的字段。
 
-doc-model 是纯函数管线的一段，输入 `ParseOutput`，输出不可变 `DocModel`。构建由 server 在 parse 完成后调用，结果按文档版本缓存；宽度、视口与主题变化只触发 layout，不重建 doc-model。
+doc-model 是纯函数管线的一段，输入 `ParseOutput`，输出不可变 `DocModel`。构建由 server 在 parse 完成后调用，结果按文档版本缓存；宽度变化触发布局，视口高度只切片，主题由 client 处理，三者都不重建 doc-model。
 
 ## 2 位置句柄与源码共享
 
@@ -72,7 +72,7 @@ MediaId(u32)
 LinkId(u32)
 ```
 
-`BlockId` 在文档版本内稳定，供 `RenderView` 的 `block_id`、选择、复制与后续编辑定位使用。`MediaId` 与 `LinkId` 只在 doc-model 内部使用，server 在投影时把 `MediaId` 映射为 `ResourceId`，把 `LinkId` 对应的链接投影为协议链接。
+`BlockId` 在文档版本内稳定，供 `RenderView` 的 `block_id`、选择、复制与后续编辑定位使用；server 投影时把 `BlockId(u32)` 转为 protocol 的字符串 `BlockId`。`MediaId` 与 `LinkId` 只在 render 内部使用，不进入 wire；server 投影时把 `MediaId` 映射为 `ResourceId`，把 `LinkId` 对应的链接投影为协议链接。
 
 ```mermaid
 flowchart TB
@@ -123,11 +123,11 @@ BlockContent {
 | `TableCell` | 行内片段 |
 | `Rule` | 无内容 |
 | `Callout { kind, title }` | 子块 |
-| `Media { media: MediaId }` | 媒体块 |
+| `Media { media: MediaId }` | 公式、Mermaid、图片等媒体块 |
 | `Html` | 原始 HTML 区间 |
 | `FootnoteDefinition { label }` | 脚注定义子块 |
 
-列表、引用、callout 与脚注定义保留嵌套结构；段落、标题与表格单元使用行内片段；代码块、数学块与 HTML 块使用 `BlockContent::Text` 保存源码区间。Mermaid 以媒体块表达，源码区间指向代码块内容。
+列表、引用、callout 与脚注定义保留嵌套结构；段落、标题与表格单元使用行内片段；代码块与 HTML 块使用 `BlockContent::Text` 保存源码区间；公式、Mermaid 与图片使用 `Media` 块与 `MediaNode`。Mermaid 的源码区间指向代码块内容。
 
 frontmatter 与链接引用定义不进入 `blocks`。frontmatter 在构建元数据时消费，链接引用定义进入定义表，由 doc-model 解析引用；脚注定义收集到 `footnotes`，由 layout 在文档末尾生成脚注区。
 
@@ -202,7 +202,7 @@ DocMetadata {
 - `frontmatter` 使用 protocol 的 `Value`，保留原始键值；
 - `frontmatter_span` 指向 frontmatter 块，用于诊断与跳转。
 
-frontmatter 的 YAML/TOML 解析在 doc-model 内完成，输出 protocol `Value`。标签注册表、生命周期校验与工作区配置由 server 结合 `mdctrl.toml` 完成；doc-model 只负责提取与分类。`DocMetadata` 是 render 内部模型，protocol 的 `DocumentMetadata` 是“摘要 + frontmatter”载荷；二者都不是 core 的 `DocumentMetadata` 领域模型。标签与生命周期语义见 core 的 [document.md](../mdctrl-core/document.md)。server 把 `TagSet` 投影为“内置在前、自定义在后”的扁平 `tags` 列表；生命周期只读取，写入通过 `write.propose`，不新增 lifecycle set 原语。
+frontmatter 的 YAML/TOML 解析在 doc-model 内完成，输出 protocol `Value`。doc-model 提取候选标题、原始标签与生命周期字段，并调用 core 提供的 `TagSet` 分类与生命周期校验函数；分类规则归 core，注册表校验与未注册标签诊断归 server。`DocMetadata` 是 render 内部模型，protocol 的 `DocumentMetadata` 是“摘要 + frontmatter”载荷；二者都不是 core 的 `DocumentMetadata` 领域模型。server 把 `TagSet` 投影为“内置在前、自定义在后”的扁平 `tags` 列表；生命周期只读取，写入通过 `write.propose`，不新增 lifecycle set 原语。
 
 将元数据放在 doc-model 的原因：标题、标签与生命周期属于文档模型，layout、index 与 server 不需要各自解析 frontmatter；core 已有 `TagSet` 与 `DocumentLifecycle`，render 复用这些类型，避免两套语义；server 掌握工作区配置，负责注册表校验与协议投影。
 
@@ -311,7 +311,7 @@ flowchart TB
 
 **引用定义预扫描**：引用定义可以出现在文档任意位置，引用可以出现在定义之前。构建先扫描 AST 中的 `LinkReferenceDefinition` 与 `FootnoteDefinition`，建立定义表。同名链接定义按首次出现生效，后续定义产生诊断；脚注定义按标签登记，重复定义产生诊断。预扫描只读取标签与区间，不物化正文。
 
-**frontmatter**：读取 `Frontmatter` 节点，解析 YAML/TOML 为 protocol `Value`，生成 `DocMetadata`。标题优先取 frontmatter，其次取首个标题；标签分类为内置与自定义；生命周期字段解析为 core `DocumentLifecycle`；非法 frontmatter 与非法生命周期产生诊断。frontmatter 不进入主块树。
+**frontmatter**：读取 `Frontmatter` 节点，解析 YAML/TOML 为 protocol `Value`，生成 `DocMetadata`。标题优先取 frontmatter，其次取首个标题；标签与生命周期通过 core 的分类/校验函数生成 `TagSet` 与 `DocumentLifecycle`；frontmatter 格式错误产生 render 诊断，生命周期非法由 core 归一化为 `Unknown`。frontmatter 不进入主块树。
 
 **块树**：按 AST 块顺序递归构建 `DocBlock`，维护 `block_stack`。进入容器块时压栈，退出时出栈；每个块分配 `BlockId`，按文档顺序递增。列表、引用、callout、表格与脚注定义保留嵌套；段落、标题与表格单元进入行内构建；代码、数学与 HTML 保存源码区间。脚注定义收集到 `footnotes`，链接引用定义不进入主块树。
 
@@ -349,9 +349,9 @@ index 与 layout 使用 doc-model 的产物，不重复解析 Markdown。media �
 
 ## 11 缓存与失效
 
-`DocModel` 缓存键包含文档版本、parser 版本与解析选项版本。`DocModel` 通过 `Arc<SourceMap>` 共享源码；parse AST 在构建完成后释放，缓存保留源码句柄、块树、行内片段与抽取结果。
+`DocModelKey` 包含文档版本、parser 版本与解析选项版本。`DocModel` 通过 `Arc<SourceMap>` 共享源码；parse AST 在构建完成后释放，缓存保留源码句柄、块树、行内片段与抽取结果。
 
-layout 缓存键在 `DocModel` 上增加宽度、视口与主题模式。宽度、视口与主题变化只重跑 layout，不重建 doc-model。工作区标签注册表变化由 server 重新校验元数据，文档内容不变时复用 `DocModel`；parser 或解析选项变化使 `ParseOutput` 与 `DocModel` 一并失效。
+`DocLayoutKey` 为 `DocModelKey + width`。宽度变化重跑 layout；视口高度只切片，主题由 client 处理，媒体就绪只替换预留区域，三者都不重跑 layout。工作区标签注册表变化由 server 重新校验元数据，文档内容不变时复用 `DocModel`；parser 或解析选项变化使 `ParseOutput` 与 `DocModel` 一并失效。
 
 缓存由 server 持有，render 保持纯函数。解析调度、文档版本、缓存淘汰与视图就绪事件属于 server 运行时。
 
@@ -370,13 +370,13 @@ DocDiagnostic {
 诊断来源：
 
 - parse 诊断透传；
-- frontmatter 解析失败；
-- 标签未注册或内置标签冲突；
-- 生命周期字段非法；
+- frontmatter 格式解析失败；
 - 标题锚点重复；
 - 脚注引用缺失；
 - 媒体节点不支持。
 
-内容问题以诊断返回，doc-model 继续生成可用模型。DocModel 构建本身只在内部约定失败时返回 fatal 错误；解析大小、节点数与深度限制由 parse 处理，doc-model 继承解析结果。
+标签未注册由 server 结合 `[tags].custom` 诊断；标签冲突与生命周期非法由 core 归一化，不产生 render 语义诊断。
 
-HTML 块与行内 HTML 保留源码区间，layout 默认按文本展示或占位，不执行脚本、不加载外部资源。诊断与文档版本绑定，旧版本诊断不覆盖新版本状态。
+内容问题以诊断返回，doc-model 继续生成可用模型。DocModel 构建只在内部不变量破坏时返回 fatal 错误，例如块栈不平衡或 `BlockId` 冲突；解析大小、节点数与深度限制由 parse 处理，doc-model 继承解析结果。
+
+HTML 块与行内 HTML 保留源码区间；layout 默认按原始文本布局，使用代码或次要样式，不支持时使用占位并产生诊断。render 不执行脚本、不加载外部资源。诊断与文档版本绑定，旧版本诊断不覆盖新版本状态。

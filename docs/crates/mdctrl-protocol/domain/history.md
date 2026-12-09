@@ -1,6 +1,6 @@
 # mdctrl-protocol 文档历史
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > history 记录文档观察、内容与状态变化、身份关联、写入与撤销溯源。
 
@@ -155,11 +155,12 @@ HistorySummary {
   last_observed_at,
   last_changed_at,
   last_node_id?,
-  identity_links: [IdentityLink]
+  identity_links: [IdentityLink],
+  git_refreshed_at?
 }
 ```
 
-`current`、`heads` 与 `last_node_id` 的语义由 core 定义。已删除文档保留摘要；路径在历史中缺失时返回 `history.not_found`。
+`current`、`heads` 与 `last_node_id` 的语义由 core 定义；`git_refreshed_at` 表示 Git 快照最近刷新时间，Git 不可用时省略。已删除文档保留摘要；路径在历史中缺失时返回 `history.not_found`。
 
 ### 5.2 树
 
@@ -179,7 +180,8 @@ HistoryTreeReply {
   current,
   heads,
   truncated,
-  cursor?
+  cursor?,
+  git_refreshed_at?
 }
 ```
 
@@ -250,8 +252,8 @@ Provenance {
   context: [ProvenanceContext],
   approved_by?,
   created_at,
-  base_version?,
-  new_version?,
+  base_fingerprint?,
+  new_fingerprint?,
   status             // Applied | Abandoned | NeedsReview
 }
 
@@ -287,6 +289,7 @@ IdentityEvidence {
 ```
 
 - 身份关联的候选、确认与证据规则由 core 定义；protocol 只定义 wire 形状。
+- `StableId` 保留为兼容枚举值；当前 server 不产生该证据，client 按未知证据忽略。启用稳定标识时另立设计。
 - `HistorySummary` 返回以当前路径为 `from` 或 `to` 的关联。
 
 ### 6.3 Git 锚点

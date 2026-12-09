@@ -1,6 +1,6 @@
 # mdctrl-protocol 服务原语与跨域流程
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > domain 定义服务原语模型、域目录、域组依赖、跨域流程、版本、事件、权限与错误规则。
 
@@ -37,11 +37,12 @@ provider、MCP、Git、media renderer 与插件进程通过 external port 接入
 服务原语使用统一的描述符字段：
 
 ```text
-id, access, execution, input, output, errors, events, policy, limits, since, deprecated?
+id, kind, access, execution, input, output, errors, events, policy, limits, since, deprecated?
 ```
 
 | 属性 | 取值 | 说明 |
 | --- | --- | --- |
+| `kind` | `Service` | 服务原语；控制原语在 runtime 使用 `Control` |
 | `access` | `Read`、`Write` | 读取可以更新最近观察等观察元数据；写入改变持久状态 |
 | `execution` | `Unary`、`Job`、`Subscription` | Job 使用 runtime 的 Job 控制；Subscription 使用 runtime 的事件订阅 |
 | `policy` | principal、能力、审批 | 声明谁可以调用原语、需要什么能力、写入是否进入审批 |
@@ -125,13 +126,13 @@ sequenceDiagram
   S->>I: read index
   I-->>S: hits + IndexVersion
   S-->>C: hits + snippets
-  C->>D: document.view(path, viewport)
-  D-->>C: View
+  C->>D: document.view(path, source_span)
+  D-->>C: View(viewport)
 ```
 
 - `search.query` 与 `search.find` 消费 index 提供的全文、文件名、链接与锚点数据。
 - 结果按 server 定义的顺序返回，client 保持该顺序；结果携带 `IndexVersion`。
-- 搜索命中通过 `document.view` 打开，client 按 `source_span` 调整视口定位。
+- 搜索命中通过 `document.view` 打开：client 传入命中的 `source_span`，server 返回包含命中的实际视口。
 - `index.updated` 到达后，client 重新查询；索引派生结果可以按 `IndexVersion` 判断是否过期。
 
 ### 5.3 健康检查
@@ -148,7 +149,7 @@ flowchart LR
 
 - `health.check` 读取 index 的链接图与覆盖、workspace 的文档元数据与 history 的最近变更。
 - 规则为 `broken-link`、`orphan`、`stale` 与 `missing-metadata`；严重度使用 `error`、`warning`、`info`。
-- 报告携带 `IndexVersion` 与可选 `IndexCoverage`；索引缺失或损坏时返回 `index.unavailable`。
+- 报告携带 `IndexVersion`、`coverage` 与可选 `IndexCoverage`：`coverage` 表示本次检查覆盖，`index_coverage` 表示索引数据质量。索引缺失或损坏时返回 `index.unavailable`。
 - `health.updated` 到达后，client 重新调用 `health.check`。
 
 ### 5.4 写入与撤销
@@ -160,16 +161,16 @@ sequenceDiagram
   participant D as document
   participant H as history
 
-  C->>W: write.propose(path, base_version, content)
+  C->>W: write.propose(path, base_fingerprint, content)
   W-->>C: Proposal + diff
   C->>W: write.approve(proposal_id, hunks?)
   W->>D: verify base fingerprint
   D-->>W: current version
   alt version matches
-    W->>D: atomic write
+    W->>D: atomic write and update snapshot
+    D-->>C: document.changed(history_state)
     W->>H: record change + provenance
     W-->>C: Applied / PartiallyApplied
-    D-->>C: document.changed
     W-->>C: proposal.changed
   else version changed
     W-->>C: Conflicted
@@ -199,10 +200,10 @@ sequenceDiagram
 
 - `write.propose` 接收完整新内容，由 server 生成逐行差异；`write.approve` 支持全部或部分 hunk。
 - 审批前与写入前都做版本检查；失败时文档保持原内容，提案进入 `Conflicted`。
-- 写入使用原子替换；成功后 history 记录 change 与 `Provenance`，write 与 document 分别发布 `proposal.changed` 与 `document.changed`。history 暂时拒写时文档快照仍生效，`document.changed` 标记 `history_state = Lagged`。
+- 写入使用原子替换；文档快照更新后立即发布 `document.changed`，携带 `history_state`。history 记录 change 与 `Provenance`；历史暂时拒写时 `history_state = Lagged`，恢复补记只发布 `history.changed`。write 发布 `proposal.changed`。
 - index 与 health 通过文档变化重新计算；client 收到事件后刷新对应结果。
 - `write.undo` 使用同一 apply 路径；`Create` 撤销删除文件，`Update` 撤销恢复写入前内容。
-- 撤销前比较当前指纹与提案 `new_version`；失败时保留当前内容并返回 `write.undo_conflict`。
+- 撤销前比较当前指纹与提案 `new_fingerprint`；失败时保留当前内容并返回 `write.undo_conflict`。
 - 撤销在时间窗口内有效，缓存只保存在 server 内存；history 记录 `operation = Undo` 与 `undo_of`。
 
 ### 5.5 媒体
@@ -254,7 +255,7 @@ sequenceDiagram
 ```
 
 - `agent.run` 使用 runtime Job，返回 `Accepted { job_id }`；进度通过 `agent.progress` 与 `runtime.job.*` 推送。
-- Agent 通过只读服务原语获取文档、搜索、健康、历史与 Git 上下文；上下文清单记录路径与版本。
+- Agent 通过只读服务原语获取文档、搜索、健康与历史；Git 上下文限定为提交、作者、工作区状态与锚点，内容差异由 server 内部适配器提供。上下文清单记录路径与版本。
 - 写入通过 `write.propose` 提交，提案保持 `Pending`，审批由 User 完成；Agent 可撤销自己的提案，需要 `workspace.undo`。
 - `agent.get` 按 `run_id` 返回运行状态与纯文本报告；报告与提案通过 `run_id`、`proposal_id` 关联。
 - provider 与 MCP 属于 external port；MCP 映射只读文档、搜索、健康与反链查询。
@@ -279,14 +280,14 @@ sequenceDiagram
   P->>X: invoke
   X-->>P: PluginCommandResult
   P-->>C: view or data
-  X->>P: workspace.propose
+  X->>P: write.propose (workspace.propose capability)
   P->>W: proposal
   C->>W: write.approve
 ```
 
 - 插件通过 `plugin.install` 声明 manifest、申请能力并获得用户授权；能力清单与 `workspace.undo` 的默认授权见 [plugin.md](domain/plugin.md#3-manifest-与能力)。
 - 插件命令注册为 `plugin.<plugin_id>.<command>`，进入 `runtime.catalog`；状态变化通过 `plugin.status` 通知。
-- 插件通过 `workspace.propose` 提交提案，审批由 User 完成；撤回与撤销分别使用 `workspace.propose` 与 `workspace.undo`。
+- 插件持有 `workspace.propose` 能力时调用 `write.propose`；撤回调用 `write.withdraw`；撤销调用 `write.undo` 并持有 `workspace.undo`。审批由 User 完成。
 - `PluginView` 使用结构化有限节点集，由宿主转换为标准 View/Layout；client 在插件面板显示，文档 View 保持文档专属。
 - 插件失败由 `plugin.failed`、`plugin.timeout` 或 `plugin.disabled` 表达，client 重新读取 `plugin.doctor` 或 `runtime.catalog`。
 
@@ -302,7 +303,7 @@ flowchart LR
 ```
 
 - MCP 映射文档、搜索、健康与反链的只读查询，外部 agent 使用 `Principal = Mcp`。
-- MCP 写入暂缓；开放后沿用 write 的提案、审批与归属规则。
+- MCP 写入未开放；开放后沿用 write 的提案、审批与归属规则。
 - MCP 的 tools、resources 与 prompts 由 external port 定义；服务原语目录保持 mdctrl 的统一命名。
 
 ## 6 版本、事件与失效
@@ -346,13 +347,13 @@ flowchart LR
 | User | 是 | 是 | 是 | 自己的提案 |
 | Agent | 只读查询 | 是 | 否 | 自己的提案，需 `workspace.undo` |
 | Plugin | 按能力 | 是，需 `workspace.propose` | 否 | 自己的提案，需 `workspace.undo` |
-| Mcp | 只读 | 暂缓 | 否 | 暂缓 |
+| Mcp | 只读 | 未开放 | 否 | 未开放 |
 
 - 人工保存使用 `write.propose` + `write.approve` 自审批。
-- Agent 与 Plugin 提案保持 `Pending`，由 User 审批；Mcp 写入暂缓。
+- Agent 与 Plugin 提案保持 `Pending`，由 User 审批；Mcp 写入未开放。
 - 提案 owner 可撤回；已执行写入由 owner 在撤销窗口内撤销。
 - `workspace.undo` 默认不授予，插件安装时由用户显式批准；撤销只能作用于自己发起的提案，另一个插件即使持有该能力也不能代撤销。
-- 能力使用 `area.feature` 命名，例如 `workspace.read`、`workspace.propose`、`workspace.undo`、`view.incremental`、`write.diff_hunks`、`media.image`、`agent.stream`、`plugin.management`。
+- 能力使用 `area.feature` 命名。server capabilities 包括 `workspace.read`、`workspace.propose`、`workspace.undo`、`agent.stream`；client capabilities 包括 `write.diff_hunks`、`media.image`、`plugin.management`。`view.incremental` 是后续能力，不参与当前协商。每个能力在对应域文档中声明所属侧。
 
 ## 8 错误与限制
 
@@ -360,8 +361,10 @@ flowchart LR
 | --- | --- |
 | 跨域共用 | `path.rejected`、`permission.denied`、`protocol.limit_exceeded`、`internal` |
 | 历史 | `history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable` |
-| 索引派生 | `index.unavailable` |
-| Agent | `provider.*` |
+| 写入 | `write.proposal_not_found`、`write.stale_base`、`write.invalid_hunk`、`write.undo_conflict` |
+| 索引派生 | `index.unavailable`、`index.failed` |
+| 健康 | `health.rule_not_found` |
+| Agent | `agent.run_not_found`、`agent.busy`、`provider.*` |
 | Plugin | `plugin.*` |
 | Media | `media.*` |
 

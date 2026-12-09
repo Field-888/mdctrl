@@ -1,6 +1,6 @@
 # mdctrl-core 技术文档
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > core 是 mdctrl 的领域基础库，提供 Workspace、Document、History 的状态模型，以及 Bus、Error 控制模型。core 由值类型、纯函数和 trait 组成；调用方持有实例。
 
@@ -70,7 +70,7 @@ core 的模型分为领域模型与控制模型。领域模型描述文档与工
 | 运行时、服务、I/O、持久化、扫描、锁、传输 | server |
 | Markdown 解析、布局、View | render |
 
-core 文档是领域语义的权威来源；protocol 是 wire 原语、消息与载荷的唯一来源。core 文档只描述领域语义与 core → protocol 的投影关系，不复述请求、回复与事件字段。
+core 文档是领域语义的权威来源；protocol 是 wire 原语、消息与载荷的唯一来源。core 文档只描述领域模型、状态转换以及 core → protocol 的投影与错误映射，不复述请求、回复与事件的 DTO 字段。
 
 core 使用 protocol 的基础值，例如 `DocumentPath`、`WorkspaceId`、`DocumentVersion`、`ConfigFingerprint`、`HistoryNodeId`、`ChangeId`、`ProvenanceId`、`Timestamp` 与 `ErrorCode`。server 把 core 模型投影为 protocol 载荷与持久化记录；core 内部使用 `Result`，协议层的 `Reply` 由 server 组装。
 

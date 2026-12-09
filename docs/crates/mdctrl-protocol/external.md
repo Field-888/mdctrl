@@ -1,6 +1,6 @@
 # mdctrl-protocol 外部端口
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > external 定义 plugin、MCP、Git、provider 与 media renderer 如何映射到服务原语、领域结果与事件。
 
@@ -31,7 +31,7 @@ flowchart LR
   S --> M["media renderer"]
 ```
 
-入站端口建立 session 时绑定 principal、能力与订阅；出站端口由 server 代表工作区执行，不向 client 暴露外部会话。外部协议版本与能力在各自端口内部协商，mdctrl 的 `ProtocolVersion`、`CapabilitySet` 与事件语义保持独立。
+入站端口建立 session 时绑定 principal、能力与订阅；出站端口由 server 代表工作区执行，不向 client 暴露外部会话。外部协议版本与能力在各自端口内部协商，mdctrl 的 `ProtocolVersion`、server/client capability 集合与事件语义保持独立。
 
 ## 3 Plugin 端口
 
@@ -43,7 +43,7 @@ plugin 同时是服务域与外部端口。[plugin.md](domain/plugin.md) 定义�
 
 | 插件请求 | 映射 | 能力 |
 | --- | --- | --- |
-| 读取文档、搜索、反链、健康、历史与媒体资源 | 对应只读服务原语 | `workspace.read` |
+| 读取文档（通过 `document.view`）、搜索、反链、健康、历史与媒体资源 | 对应只读服务原语 | `workspace.read` |
 | 提交写入提案 | `write.propose` | `workspace.propose` |
 | 撤回提案 | `write.withdraw` | `workspace.propose` |
 | 撤销已执行写入 | `write.undo` | `workspace.undo` |
@@ -67,22 +67,22 @@ MCP 是外部 agent 的入站端口。MCP host 把外部 agent 的 tools、resou
 | 全文搜索与路径查找 | `search.query`、`search.find` |
 | 健康检查 | `health.check` |
 | 出链与反链 | `document.links`、`document.backlinks` |
-| 文档资源 | MCP resource 映射到文档路径，读取时进入 `document.view` |
+| 文档资源 | MCP resource 映射到文档路径，读取时进入 `document.view` 并返回完整视口 View；不承诺原始 Markdown 字节 |
 
-MCP 的 tools、resources 与 prompts 属于 MCP 协议；mdctrl 只定义它们到服务原语的映射。资源 URI 的具体形式由 MCP 端口定义，文档内容仍以 `DocumentPath` 表示。MCP 当前保持只读，写入暂缓；开放后沿用 write 的提案、审批与归属规则。
+MCP 的 tools、resources 与 prompts 属于 MCP 协议；mdctrl 只定义它们到服务原语的映射。资源 URI 的具体形式由 MCP 端口定义，文档内容仍以 `DocumentPath` 表示。MCP 当前保持只读，写入未开放；开放后沿用 write 的提案、审批与归属规则。
 
 MCP 错误转换为 MCP 错误响应，mdctrl 错误码保留在详情中。历史与 Git 信息按接入策略开放；默认只读范围聚焦文档、搜索、健康与反链。
 
 ## 5 Git 端口
 
-Git 是出站只读适配器，为 history 提供提交、分支、工作区状态与差异元数据。Git 元数据进入 [history.md](domain/history.md)，由 history 承载。
+Git 是出站只读适配器，为 history 提供提交、分支与工作区状态。Git 元数据进入 [history.md](domain/history.md)，由 history 承载；内容差异由 server 内部适配器提供给 agent 运行上下文，不进入 wire。
 
 | Git 数据 | 映射 |
 | --- | --- |
 | HEAD、branch、tag、detached HEAD | `GitRef` 与 `GitAnchor` |
 | commit、父提交、作者、提交时间 | `GitAnchor` 与 `DocHistoryNode` |
 | 工作区状态 | `worktree_state` |
-| 文档差异 | history 与 agent 上下文 |
+| 文档差异 | server 内部 Git 适配器与 agent 运行上下文；不进入 wire |
 
 Git 缺失时，history 继续记录本地变化；health 使用 frontmatter 与 history 时间。Git 不可用通过 `git_available` 与缺失的 Git 字段表达，历史存储失败使用 `history.unavailable`。提交、分支切换、合并与推送由用户或外部工具完成；mdctrl 读取元数据并记录观察。
 
@@ -111,17 +111,17 @@ Media renderer 是 media 的出站端口，负责公式、Mermaid 与 SVG 的位
 | 失败与降级 | `media.failed` 与 `MediaFallback` |
 | 渲染参数 | 资源身份与缓存键 |
 
-server 侧位图化；client 只负责终端图片协议编码与显示。终端能力、主题与目标尺寸进入资源身份，不同参数产生新的 `ResourceId`。renderer 缺失、超时或资源过大时进入 `Failed`，View 使用 `fallback`。本地图片经 workspace 校验；远程图片在 View 中显示 `alt` 与链接。
+位图化实现由 server 文档定义；client 只负责终端图片协议编码与显示。终端能力、主题与目标尺寸进入资源身份，不同参数产生新的 `ResourceId`。资源级失败进入 `Failed`，服务/渲染器/缓存暂时不可用返回 `media.unavailable`；两种情况都使用 View 的 `fallback`。本地图片经 workspace 校验；远程图片在 View 中显示 `alt` 与链接。
 
 ## 8 通用规则
 
 ### 8.1 身份与会话
 
-入站端口在建立会话时绑定 principal、能力与订阅：plugin 使用 `Plugin`，MCP 使用 `Mcp`。出站端口由 server 代表当前工作区调用，不新增 principal。插件写入进入 write 域，审批由 User 完成；MCP 写入暂缓，开放后进入同一路径。
+入站端口在建立会话时绑定 principal、能力与订阅：plugin 使用 `Plugin`，MCP 使用 `Mcp`。出站端口由 server 代表当前工作区调用，不新增 principal。插件写入进入 write 域，审批由 User 完成；MCP 写入未开放，开放后进入同一路径。
 
 ### 8.2 版本与能力
 
-外部协议版本与能力独立于 mdctrl 协议。plugin manifest 声明插件协议范围与能力，MCP 端口协商 MCP 能力，Git 适配器探测 Git 可用性，provider 按配置的接口工作，media renderer 按终端与主题参数生成资源。mdctrl 的 `ProtocolVersion`、`CapabilitySet`、`DocumentVersion` 与 `IndexVersion` 由 protocol 与对应域维护。
+外部协议版本与能力独立于 mdctrl 协议。plugin manifest 声明插件协议范围与能力，MCP 端口协商 MCP 能力，Git 适配器探测 Git 可用性，provider 按配置的接口工作，media renderer 按终端与主题参数生成资源。mdctrl 的 `ProtocolVersion`、server/client capability 集合、`DocumentVersion` 与 `IndexVersion` 由 protocol 与对应域维护。
 
 ### 8.3 错误
 

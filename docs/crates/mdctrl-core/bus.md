@@ -1,6 +1,6 @@
 # mdctrl-core 总线
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > Bus 是 core 的内部类型化分派与服务注册模型，统一承载 BusCommand、BusQuery 与 BusEvent。
 
@@ -66,12 +66,12 @@ Service {
 - `QueryHandler<Q>` 读取状态或快照，处理 `BusQuery`；
 - `EventHandler<E>` 订阅 `BusEvent`，不返回值。
 
-`Service.register` 与 handler traits 是 core 面向 server 的内部实现契约，返回 `BusError`；Bus dispatch 对外统一返回 `ErrorReport`。
+`Service.register` 与 handler traits 是 core 面向 server 的内部实现契约，返回 `BusError`；Bus dispatch 对 server 调用方统一返回 `ErrorReport`。这是 core 公开 API `Result<T, ErrorReport>` 的明确例外。
 
 注册规则：
 
 - 同一 `CommandId`、`QueryId` 只允许一个主处理器；
-- `BusEvent` 允许多个订阅者；
+- 同一 `EventTopic` 允许多个订阅者；同一服务对同一 topic 重复注册返回 `DuplicateEvent`；
 - `ServiceId` 与命名空间唯一；
 - 重复注册返回 `BusError`；
 - 注册与分派由 server 串行协调。
@@ -132,7 +132,7 @@ server 负责把 `BusEvent` 转换为 protocol 事件，并处理订阅、合并
 | 条件 | 含义 |
 | --- | --- |
 | `DuplicateCommand` / `DuplicateQuery` | 同一标识重复注册 |
-| `DuplicateEvent` | 事件订阅冲突或不允许的重复注册 |
+| `DuplicateEvent` | 同一服务对同一 `EventTopic` 重复注册 |
 | `NamespaceConflict` | Service 或插件命名空间冲突 |
 | `UnknownCommand` / `UnknownQuery` | 标识未注册 |
 | `HandlerFailed` | 命令或查询处理器返回错误 |

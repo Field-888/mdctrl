@@ -1,6 +1,6 @@
 # mdctrl-render 解析前端
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > parse 把 Markdown 源码转换成位置句柄 AST，为 doc-model 提供语法结构、源码区间与解析诊断。
 
@@ -21,7 +21,7 @@ flowchart LR
   DocModel --> Media["media"]
 ```
 
-parse 的输出足够让 doc-model 完成语义映射，同时保持语法前端轻量。`ParseOutput` 在解析后保持不可变，可以被 doc-model 与缓存共享。
+parse 的输出足够让 doc-model 完成语义映射，同时保持语法前端轻量。`ParseOutput` 在解析后保持不可变，供 doc-model 构建使用；DocModel 构建完成后释放 AST，缓存保留 `SourceMap` 与诊断。
 
 ## 2 位置句柄与源码共享
 
@@ -66,7 +66,7 @@ flowchart TB
   Node --> Content["Text / Link / Code / Frontmatter<br/>通过 ByteSpan 读取"]
 ```
 
-`ParseOutput` 拥有源码、节点与诊断；`SourceMap` 与 `Ast` 在解析完成后保持不可变。缓存可以共享 `Arc<str>` 与节点数组，避免复制整篇文档。
+`ParseOutput` 拥有源码、节点与诊断；`SourceMap` 与 `Ast` 在解析完成后保持不可变。doc-model 构建期间可以共享 `Arc<str>` 与节点数组；构建完成后释放 AST，缓存只保留 `SourceMap` 与诊断。
 
 节点约定：
 
@@ -143,7 +143,7 @@ LinkTarget {
 
 每个节点的 `span` 覆盖它在源码中的语法范围。容器节点的 span 从起始标记延伸到结束标记，子节点 span 位于容器范围之内。软换行、硬换行等合成节点使用零宽区间，位置落在换行处。
 
-`Text` 节点只保存区间；实体、转义与换行归一化由文本 helper 处理。`Code`、`Link`、`Image`、`Math` 与 `Html` 同样保存区间，具体内容由 doc-model 或后续阶段读取。
+`Text` 节点只保存区间；实体、转义与换行归一化由文本 helper 处理。`Code`、`Link`、`Image`、`Math` 与 `Html` 同样保存区间；链接目标与媒体区间由 doc-model 读取，正文由 layout 读取。
 
 ## 4 源码位置与文本规范化
 
@@ -190,7 +190,7 @@ parse 提供无状态文本 helper，doc-model 在抽取标题与大纲时调用
 | 代码 info string | 解码转义，保留语言标识 |
 | frontmatter | 保留原文，由 doc-model 解析 YAML/TOML |
 | 数学公式 | 保留原文，作为媒体源码 |
-| HTML | 保留原文，由后续阶段决定展示方式 |
+| HTML | 保留原文；doc-model 选择展示模式，layout 生成对应文本 |
 
 文本 helper 返回物化文本；当归一化改变长度时，同时提供源码位置映射，供搜索高亮、诊断与编辑定位使用。正文由 layout 按需物化；标题、大纲、锚点等语义文本由 doc-model 在抽取时物化。
 
@@ -247,7 +247,7 @@ parse 不渲染引用定义，也不把定义表压进行内节点；定义与�
 
 `HtmlBlock` 与 `HtmlInline` 保存原始 HTML 区间。parse 不执行脚本，不加载外部资源，也不把 HTML 转换成文本。展示策略由 doc-model 与 layout 决定：可以按原文显示、转义显示或作为诊断内容处理。
 
-HTML 与普通文本、代码、公式在 AST 中保持区分。源码区间与文本 helper 保留原始内容，后续阶段可以在不重新解析的情况下选择展示方式。
+HTML 与普通文本、代码、公式在 AST 中保持区分。源码区间与文本 helper 保留原始内容；doc-model 选择展示模式，layout 在不重新解析的情况下生成对应文本。
 
 ### 5.5 comrak 适配
 
@@ -269,7 +269,7 @@ flowchart LR
 - 未覆盖的语法转为文本节点与诊断；
 - 解析完成后释放 `comrak` AST，只保留 `ParseOutput`。
 
-`comrak` 无法满足项目需求时，再替换 parse 内部实现；`NodeKind`、`SourceMap`、`ParseOutput` 与 doc-model 保持不变。
+`comrak` 无法满足项目语法或稳定性要求时，由 render owner 提出替换 parser 适配层；`NodeKind`、`SourceMap`、`ParseOutput` 与 doc-model 保持不变。
 
 ## 6 与 doc-model、index、server 的分工
 
@@ -281,8 +281,8 @@ flowchart LR
   DocModel --> Layout["layout"]
   DocModel --> Index["index"]
   DocModel --> Media["media"]
-  Server["server"] --> Cache["ParseScheduler / Cache"]
-  Cache --> ParseOutput
+  Server["server"] --> Cache["调度器 / 缓存"]
+  Cache --> SourceMap["SourceMap + 诊断"]
   Cache --> DocModel
 ```
 
@@ -297,98 +297,21 @@ flowchart LR
 | 解析缓存与调度 | — | — | 共享 `DocModel` | 复用 `DocModel` | `ParseScheduler` 与缓存 |
 | 协议载荷 | — | — | — | — | 投影 View 与诊断 |
 
-index 与 layout 使用 doc-model 的产物，不重复解析 Markdown。server 持有 `ParseScheduler`、`ParseOutput` 与 `DocModel` 缓存；client 只通过 protocol 接收 View。
+index 与 layout 使用 doc-model 的产物，不重复解析 Markdown。server 持有调度器、`SourceMap`/诊断缓存与 `DocModel` 缓存；AST 在 DocModel 构建后释放。client 只通过 protocol 接收 View。
 
-## 7 解析调度与消抖
+## 7 解析契约与调度边界
 
-parse 整篇执行，不按 View 请求重新解析，也不按每次编辑按键解析。保存或写入更新文档版本，parse 由调度器在合适时机执行。
+parse 整篇执行：一次调用处理整篇 Markdown，不按 View 请求或按键重新解析。输入为源码与解析选项，输出为不可变 `ParseOutput`。
 
-### 7.1 触发源
+- 打开文档、保存/写入、外部保存、配置或 parser 版本变化时，server 决定何时重新解析。
+- 宽度、视口、主题变化只触发 layout，不进入 parse。
+- parse 不持有缓存、不调度线程；解析结果由 server 调度与缓存。
+- 同一文档只保留一个 pending 版本；后到版本覆盖先前版本。内容指纹相同不触发解析。
+- 解析结果携带文档版本；server 完成时与当前版本比较，过期结果丢弃。
+- 解析失败保留上一份可用结果与诊断；内容问题走诊断，fatal `ParseError` 走错误。
+- 首版整篇解析；按块局部解析作为后续优化，保留全文解析回退路径。
 
-- 打开文档：没有缓存时立即预解析；有缓存时直接使用。
-- 保存或写入提交：更新文档版本，进入待解析状态。
-- 外部编辑器保存：监听事件进入待解析状态。
-- 配置、parser 版本或解析选项变化：失效缓存并重新调度。
-- 宽度、视口、主题变化：只触发 layout，不进入 parse 调度。
-- agent 写入：携带 run 上下文时可按 run 结束调度；没有上下文时按普通保存处理。
-
-### 7.2 状态机
-
-```mermaid
-stateDiagram-v2
-  [*] --> Idle
-  Idle --> Dirty: 版本变化
-  Dirty --> Dirty: 新版本到达
-  Dirty --> Scheduled: 静默期结束或达到最大等待
-  Scheduled --> Parsing: 开始解析
-  Parsing --> Ready: 当前版本结果提交
-  Parsing --> Dirty: 结果过期且仍有 pending
-  Ready --> Dirty: 新版本到达
-```
-
-| 状态 | 事件 | 动作 |
-| --- | --- | --- |
-| `Idle` | 文档版本变化 | 记录 pending 版本，进入 `Dirty`，启动静默计时 |
-| `Dirty` | 新版本到达 | 更新 pending 为最新版本，重置静默计时 |
-| `Dirty` | 静默期结束或达到最大等待 | 进入 `Scheduled`，排入解析队列 |
-| `Scheduled` | 开始解析 | 进入 `Parsing`，记录解析版本 |
-| `Parsing` | 新版本到达 | 更新 pending，当前结果标记为过期 |
-| `Parsing` | 解析完成且版本为当前版本 | 写入缓存，进入 `Ready` |
-| `Parsing` | 解析完成但版本已过期 | 丢弃结果，按 pending 重新调度 |
-| `Ready` | 新版本到达 | 回到 `Dirty`，开启下一轮 |
-
-每个文档独立维护状态。全局调度器限制并发解析数量，可见文档优先；隐藏文档使用更长静默期，或延迟到再次打开时解析。首次打开且没有缓存时直接解析，不进入静默等待。
-
-### 7.3 消抖窗口与合并
-
-新版本到达时重置静默计时；静默期结束后进入调度。从首次变更起计算最大等待，持续变更达到最大等待时也调度一次，避免长期不解析。同一文档两次解析启动之间保留最小间隔，避免解析占满 CPU。
-
-同一文档只保留一个 pending 版本；后到版本覆盖先前版本。内容指纹相同的保存直接清除 pending，不触发解析。可见文档优先进入队列，隐藏文档排后或按需解析。
-
-```mermaid
-sequenceDiagram
-  participant D as 文档
-  participant S as 调度器
-  participant P as parse
-  D->>S: 版本 v1
-  D->>S: 版本 v2
-  D->>S: 版本 v3
-  Note over S: 静默期内只保留 v3
-  S->>P: parse(v3)
-  D->>S: 版本 v4
-  P-->>S: v3 结果
-  S-->>S: v3 已过期，丢弃
-  S->>P: parse(v4)
-  P-->>S: v4 结果
-  S-->>D: ready / invalidate
-```
-
-### 7.4 缓存与结果接纳
-
-`ParseKey` 包含文档版本、parser 版本与解析选项版本。缓存保存当前版本的 `ParseOutput` 与 `DocModel`，保留上一版本用于过渡。
-
-解析结果携带文档版本。完成时与当前版本比较：
-
-- 版本相同：写入缓存；
-- 版本不同：丢弃结果，不覆盖当前缓存。
-
-`comrak` 解析不可中途取消。新版本到达时让当前解析完成并丢弃结果，再调度最新版本。解析成功后提交缓存；解析失败保留上一份缓存与诊断。
-
-### 7.5 View 与失效
-
-View 请求优先使用当前版本缓存。没有当前版本时返回上一版本，并标记为 stale。解析完成并提交后，server 发布视图失效或就绪事件，client 重新请求 View。
-
-首次打开且没有可用缓存时，View 等待解析完成或显示准备状态。宽度、视口与主题变化复用 `DocModel`，只重跑 layout。
-
-### 7.6 失败与恢复
-
-解析失败保留上一份可用缓存，记录诊断，等待下一次文档变化或显式刷新。连续失败按退避间隔重试，避免失败循环占满调度器。
-
-诊断与文档版本绑定，旧版本诊断不覆盖新版本状态。文档关闭或长时间不可见时，清理 pending 状态与临时结果。
-
-### 7.7 首版范围
-
-首版整篇解析，采用消抖、合并、latest-wins 与 stale-while-revalidate。顶层块级局部解析作为后续优化；接入时保留全文解析作为回退路径。
+调度状态机、消抖窗口、缓存键、并发限制与视图就绪事件由 server 文档定义。
 
 ## 8 诊断与限制
 
@@ -410,6 +333,6 @@ ParseDiagnostic {
 | 输入诊断 | 超长行、超深嵌套、节点超限 | 诊断或 fatal `ParseError` |
 | frontmatter 诊断 | 非法格式、缺失结束标记 | 保留原文，doc-model 解析失败 |
 
-fatal `ParseError` 覆盖输入超过大小限制、节点或深度超限与 parser 内部失败。解析限制包括最大字节数、最大节点数与最大嵌套深度；具体阈值由实现决定，诊断携带类别与位置。
+fatal `ParseError` 覆盖输入超过大小限制、节点或深度超限与 parser 内部失败。解析限制包括最大字节数、最大节点数与最大嵌套深度；具体阈值由 server 配置公布，render 定义类别并携带位置。
 
-HTML 由后续阶段决定转义、文本化或展示；parse 保留原文与源码区间，不执行脚本，不加载外部资源。诊断与版本绑定，过期的解析诊断不覆盖新版本状态。
+HTML 的展示模式由 doc-model 选择，layout 生成对应文本；parse 保留原文与源码区间，不执行脚本，不加载外部资源。诊断与版本绑定，过期的解析诊断不覆盖新版本状态。

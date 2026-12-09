@@ -1,6 +1,6 @@
 # mdctrl-core 文档历史
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > History 记录文档从首次观察到当前状态的完整链条，包含节点、变更、系列、溯源、身份关联与 Git 锚点。
 
@@ -341,11 +341,18 @@ server 读取 HEAD、refs、相关提交与工作区状态，形成快照。core
 - `GitRef.node_id` 指向该引用对应的 Commit 封装节点；`HistoryHead.node_id` 与 `current` 在提交后指向 Commit 封装节点，未提交时指向当前 Observation 节点。
 - 工作区链是当前分支自上一个 commit 以来的连续 Observation 节点；`worktree_state = Dirty` 时链锚定 HEAD，commit 后整条链被 Commit 封装节点封装，状态转为 `Clean`。
 
+**初始导入**：对每个改变该文件的 commit，建立一条 `role = Observation`、`kind = Modified`、`source = Git` 的节点，节点内包含一条 change；随后建立对应的 Commit 封装节点，`absorbed_node_ids` 指向该 Observation，`change_count = 1`。Git 提交是文件内容的原子快照，同一个 commit 对同一文件的多次变更合并为一条 Observation/change。
+
+- 首次导入已有历史时，第一个引入文件的 commit 使用 `kind = Created`，后续改变文件的 commit 使用 `kind = Modified`，删除文件的 commit 使用 `kind = Deleted`；
+- 本地已观察到两次保存后再提交同一内容：提交前有两条 Observation、两条 change；Commit 封装节点吸收这两条 change，`change_count = 2`；
+- 提交未改变文件：不建立 Commit 封装节点；
+- 初始导入可以设置遍历上限；超过上限时保留已导入部分并标记窗口截断。
+
 ### 5.4 场景
 
 | 场景 | 输入 | 树变化 |
 | --- | --- | --- |
-| 初始导入 | 相关 commits 与 refs | 由 Git 观察建立 Observation 节点，再按 commit 建立封装节点 |
+| 初始导入 | 相关 commits 与 refs | 按 5.3 的初始导入规则建立 Observation 节点与 Commit 封装节点 |
 | commit 改变文件 | 新 commit | 建立 Commit 封装节点，封装上一次 commit 以来的所有 Observation 节点，更新 refs 与 current |
 | commit 未改变文件 | 新 commit | 不建立封装节点，更新 refs 与 current |
 | merge | 多父 commit | 建立带多个 `parent_ids` 的 Commit 封装节点，参与链 `Absorbed`，其余 `Abandoned/Superseded` |
@@ -383,8 +390,8 @@ Provenance {
   context: [ProvenanceContext],
   approved_by?,
   created_at,
-  base_version?,
-  new_version?,
+  base_fingerprint?,
+  new_fingerprint?,
   status,            // Applied | Abandoned | NeedsReview
 }
 
@@ -408,7 +415,7 @@ ProvenanceContext {
 | `Provenance.context` | 参与写入的路径与版本 |
 | `Provenance.approved_by` | 审批会话 |
 | `Provenance.created_at` | 溯源创建时间 |
-| `Provenance.base_version` / `new_version` | 写入前后版本 |
+| `Provenance.base_fingerprint` / `new_fingerprint` | 写入前后内容指纹 |
 | `Provenance.status` | `Applied`、`Abandoned` 或 `NeedsReview` |
 | `ProvenanceContext.path` | 参与写入的文档路径 |
 | `ProvenanceContext.version` | 参与写入的文档版本 |
@@ -448,7 +455,7 @@ IdentityEvidence {
 | `UserConfirmed` | 用户确认 |
 | `FsRename` | 文件系统重命名事件 |
 
-身份关联以路径为单位。相同指纹只形成候选；多个同内容文件同时出现时保留多个候选，不自动选择。`ServerRename`、`UserConfirmed`、`FsRename` 与稳定标识可以形成确认关联；`StableId` 作为预留证据，当前文档身份仍以路径为准。确认关联把两段历史串联起来，旧树保持原样。`HistorySummary` 返回以当前路径为 `from` 或 `to` 的关联。
+身份关联以路径为单位。相同指纹只形成候选；多个同内容文件同时出现时保留多个候选，不自动选择。`ServerRename`、`UserConfirmed` 与 `FsRename` 可以形成确认关联。`StableId` 保留为兼容枚举值；当前 server 不产生该证据，client 按未知证据忽略，启用稳定标识时另立设计。确认关联把两段历史串联起来，旧树保持原样。`HistorySummary` 返回以当前路径为 `from` 或 `to` 的关联。
 
 ## 7 查询
 
@@ -464,7 +471,7 @@ History 提供五类只读查询，查询语义由 core 定义，请求、回复
 
 - `Active` 返回 Active 的 Commit 封装节点与当前未提交的 Observation 链；`Audit` 返回全部节点与状态，并展开封装节点内部。
 - 路径在历史中从未出现时返回 `history.not_found`；节点或溯源缺失分别返回 `history.node_not_found`、`history.provenance_not_found`。
-- 查询只读 core 模型，server 用已持久化的数据回答；Git 快照过期时返回已有锚点并标注刷新时间，不触发 Git 调用。
+- 查询只读 core 模型，server 用已持久化的数据回答；`HistorySummary` 与 `HistoryTreeReply` 返回可选 `git_refreshed_at` 标注 Git 快照刷新时间，Git 不可用时省略。Git 快照过期时返回已有锚点，不触发 Git 调用。
 - TUI、agent、health 与 write 使用同一组查询：health 读取最近变更与 Git 锚点，write 读取溯源，agent 装配上下文。
 
 ## 8 错误
@@ -478,10 +485,9 @@ History 提供五类只读查询，查询语义由 core 定义，请求、回复
 | 溯源 id 缺失 | `history.provenance_not_found` |
 | 历史存储暂时不可用 | `history.unavailable` |
 | 路径越界或指向内部状态 | `path.rejected` |
-| principal 缺少能力 | `permission.denied` |
-| 未预期错误 | `internal` |
+| 未预期内部错误 | `internal` |
 
-扫描覆盖缺口用 `HistoryHead.state = Unknown` 表达，不作为错误。`error.md` 汇总 `HistoryError`、错误码映射与 `ErrorReport`，错误契约以 protocol 为准。
+`permission.denied` 由 server 的 policy 产生，不进入 core 的 `HistoryError`。扫描覆盖缺口用 `HistoryHead.state = Unknown` 表达，不作为错误。`error.md` 汇总 `HistoryError`、错误码映射与 `ErrorReport`，错误契约以 protocol 为准。
 
 ## 9 与 protocol、server、document、write、index 的分工
 

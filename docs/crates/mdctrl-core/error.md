@@ -1,6 +1,6 @@
 # mdctrl-core 错误
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > core 统一使用 ErrorReport 返回错误；错误契约由 protocol 定义，server 负责汇报与投影。
 
@@ -70,34 +70,32 @@ Bus 的注册与命名空间错误属于 server 装配问题，由 server 转为
 
 ## 5 错误码与映射
 
-下表是 core 错误到 protocol 错误码的映射参考；错误码、retryable 与 wire 字段以 protocol 为准。
+下表是 core 错误到 protocol 错误码的映射参考；错误码、retryable 与 wire 字段以 protocol 为准。本表只记录触发条件与上下文，不维护 retryable 副本。
 
-| 模块 | 错误码 | retryable | 上下文 |
-| --- | --- | --- | --- |
-| workspace | `workspace.not_found` | false | 起点路径或根标记缺失 |
-| workspace | `workspace.not_initialized` | false | 找到根标记但初始化未完成 |
-| workspace | `workspace.locked` | true | 锁持有者、运行模式 |
-| workspace | `workspace.config_invalid` | false | 文件、键路径、行号 |
-| workspace | `workspace.config_conflict` | true | 基准指纹与当前指纹 |
-| workspace | `workspace.config_forbidden` | false | 层与键路径 |
-| workspace | `workspace.schema_unsupported` | false | 本地版本与支持版本 |
-| workspace | `workspace.schema_migration_failed` | false | 源版本、目标版本、source |
-| workspace | `workspace.state_invalid` | false | 状态损坏原因 |
-| workspace | `workspace.not_writable` | false | 路径或状态区域 |
-| workspace | `path.rejected` | false | 路径与拒绝原因 |
-| document | `document.not_found` | false | 文档路径 |
-| document | `document.unreadable` | false | 文档路径、读取失败原因 |
-| document | `document.state_unknown` | true | 文档路径、覆盖缺口 |
-| document | `document.version_mismatch` | false | 当前版本与期望版本 |
-| history | `history.not_found` | false | 文档路径 |
-| history | `history.node_not_found` | false | 节点 id |
-| history | `history.provenance_not_found` | false | 溯源 id |
-| history | `history.unavailable` | true | 存储失败来源 |
-| internal | `internal` | false | 未预期错误来源 |
+| 模块 | 错误码 | 上下文 |
+| --- | --- | --- |
+| workspace | `workspace.not_found` | 起点路径或根标记缺失 |
+| workspace | `workspace.not_initialized` | 找到根标记但初始化未完成 |
+| workspace | `workspace.locked` | 锁持有者、运行模式与端点 |
+| workspace | `workspace.config_invalid` | 文件、键路径、行号 |
+| workspace | `workspace.config_conflict` | 基准指纹与当前指纹 |
+| workspace | `workspace.config_forbidden` | 层与键路径 |
+| workspace | `workspace.schema_unsupported` | 本地版本与支持版本 |
+| workspace | `workspace.schema_migration_failed` | 源版本、目标版本、source |
+| workspace | `workspace.state_invalid` | 状态损坏原因 |
+| workspace | `workspace.not_writable` | 路径或状态区域 |
+| workspace | `path.rejected` | 路径与拒绝原因 |
+| document | `document.not_found` | 文档路径 |
+| document | `document.unreadable` | 文档路径、读取失败原因 |
+| document | `document.state_unknown` | 文档路径、覆盖缺口 |
+| document | `document.version_mismatch` | 当前版本与期望版本 |
+| history | `history.not_found` | 文档路径 |
+| history | `history.node_not_found` | 节点 id |
+| history | `history.provenance_not_found` | 溯源 id |
+| history | `history.unavailable` | 存储失败来源 |
+| internal | `internal` | 未预期错误来源 |
 
-`workspace.locked`、`workspace.config_conflict`、`document.state_unknown` 与 `history.unavailable` 是瞬时错误，retryable 为 true；其余为 false。
-
-protocol base 已定义 `history.*` 错误族；`bus.*` 保持内部，不进入 protocol。server 把 `ErrorReport` 的第一条映射为 `ErrorInfo`，其余条目写入 `details.related`，形状与 `ErrorInfo` 同构；`retryable` 按各自错误码定义。
+protocol base 已定义 `history.*`、`write.*`、`health.*` 与 `agent.*` 错误族；`bus.*` 保持内部，不进入 protocol。server 把 `ErrorReport` 的第一条映射为 `ErrorInfo`，其余条目写入 `details.related`，形状与 `ErrorInfo` 同构；`retryable` 按各自错误码定义。
 
 `ErrorInfo.message` 由 server 生成英文技术信息；client 按错误码组织用户文案。`hint` 由 server 或 client 提供，core 不生成。`Warning` 使用 protocol 的独立结构，不与 `ErrorReport` 混用；历史滞后使用 `history.lagged` 警告，不进入 `ErrorReport`。
 

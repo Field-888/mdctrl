@@ -1,12 +1,12 @@
 # mdctrl-core 文档
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > Document 是 core 对单篇文档的语义模型，覆盖身份、状态、版本、元数据、标签、生命周期与链接值。
 
 ## 1 定位
 
-Document 是 core 的基础领域模型，也是 protocol document 域与 server 投影的语义来源。它把单篇文档的身份、可读性、版本、元数据、标签、生命周期与链接值收拢为可传递的值，供 server 在运行时观察和投影，供 history、index、write 与 client 使用。
+Document 是 core 的基础领域模型，也是 protocol document 域与 server 投影的语义来源。它把单篇文档的身份、可读性、版本、元数据、标签、生命周期与链接值收拢为可传递的值，供 server 在运行时观察和投影，并供 history、index、write 使用；client 通过 protocol 接收投影结果。
 
 protocol 的 [document 域](../mdctrl-protocol/domain/document.md) 定义请求、回复、事件与错误载荷；server 负责文件读取、路径校验、解析调度与投影；render 负责 Markdown 解析、标题与元数据提取、链接目标提取、大纲与布局；index 维护链接图与反链；history 记录观察与变更；write 处理写入与审批。Document 保存语义摘要与元数据，正文由 server 读取、render 解析，布局与 View 由 render 与 protocol 承载。
 
@@ -84,7 +84,7 @@ DocumentLifecycle {
 }
 ```
 
-生命周期是写在 frontmatter 中的文档元数据。`state`、`reviewed_at` 与 `owner` 由 User、Agent 或 Plugin 在写入时给定；core 校验取值并保存，`Draft`、`Review`、`Confirmed`、`Archived`、`Unknown` 之间的变化由写入方选择。`reviewed_at` 与 `owner` 按写入方提供的值保存。
+生命周期是写在 frontmatter 中的文档元数据。`state`、`reviewed_at` 与 `owner` 由 User、Agent 或 Plugin 在写入时给定；render 解析原始 frontmatter 并报告格式诊断，core 校验枚举取值并归一化，`Draft`、`Review`、`Confirmed`、`Archived`、`Unknown` 之间的变化由写入方选择。`reviewed_at` 与 `owner` 按写入方提供的值保存。
 
 生命周期随文档内容一起写入：`write.propose` 提交新内容，审批通过后由 server 落盘并生成新的 `DocumentObservation`，Document 在 `observe` 时读取新的生命周期。读取路径是 `document.metadata`，写入路径是 `write` 域；document 域保持只读，生命周期变更沿用同一套版本检查、审批与历史。health 读取 `Archived` 等状态用于检查，状态变化由写入方产生。
 
@@ -116,7 +116,7 @@ DocumentObservation {
 
 `DocumentVersion` 来自 protocol base，由 `DocumentFingerprint` 与 `DocumentRevision` 组成。指纹表达内容身份，用于 `exact` 请求与写入基准；修订号由 server 分配，用于排序与展示。Document 只保存最近一次可读版本；精确匹配比较指纹，修订号不跨 server 重启。
 
-server 在读取文件后计算指纹、分配修订号并解析元数据，形成 `DocumentObservation`。history 使用同一观察生成节点与 change；write 使用当前 `DocumentVersion` 作为提案基准。写入成功后，server 生成新的观察，Document 同时更新生命周期与标签。
+server 在读取文件后计算指纹、分配修订号，render 解析 frontmatter 与元数据，server 形成 `DocumentObservation`。history 使用同一观察生成节点与 change；write 使用当前 `DocumentFingerprint` 作为提案基准。写入成功后，server 生成新的观察，Document 同时更新生命周期与标签。
 
 ## 5 元数据与标签
 
@@ -131,13 +131,13 @@ DocumentMetadata {
 }
 ```
 
-`title` 优先取 frontmatter 的标题字段，其次取首个标题；提取由 render 与 server 完成，core 保存解析后的标题。`frontmatter` 保留原始键值，使用 protocol base 的 `Value`，扩展字段与健康规则直接读取。
+`title` 优先取 frontmatter 的标题字段，其次取首个标题；render 解析 frontmatter 并提取候选标题，core 保存归一化后的标题。`frontmatter` 保留原始键值，使用 protocol base 的 `Value`，扩展字段与健康规则直接读取。
 
 元数据与文档内容同步：`Present` 观察携带完整元数据；读取失败或覆盖缺口时保留上一版元数据。frontmatter 缺失时标题为空、标签为空、生命周期为 `Unknown`，这些情况属于正常文档状态。
 
 ### 5.2 标签
 
-标签描述用户项目内文档的身份，用于 User、Agent 等快速定位。标签来自 frontmatter 的 `tags` 字段，由 User、Agent 或 Plugin 在写入时显式设置；标签与生命周期一样由写入方决定，core 依据标签名分类，不根据路径、标题或内容自动推断。
+标签描述用户项目内文档的身份，用于 User、Agent 等快速定位。标签来自 frontmatter 的 `tags` 字段，由 User、Agent 或 Plugin 在写入时显式设置；render 提取原始标签字符串，core 依据内置列表与自定义规则分类，不根据路径、标题或内容自动推断，server 应用 `[tags].custom` 注册表并记录诊断。
 
 ```text
 TagSet {
@@ -203,7 +203,7 @@ DocumentLink {
 - 纯锚点链接 `#section` 视为指向当前文档；锚点存在时为 `Document`，否则为 `Unresolved`；
 - wiki 链接按同一规则解析，成功为 `Document`，失败为 `Unresolved`。
 
-`anchor` 只用于 `Document`；`resolved_path` 用于 `Document` 与 `Resource`；`Unresolved` 保留原始 `target`，供 health 生成断链结果。
+`anchor` 只用于 `Document`；`resolved_path` 用于 `Document` 与 `Resource`；`Unresolved` 保留原始 `target`，供 health 生成断链结果。标题锚点的生成规则以 render 的 [doc-model.md](../mdctrl-render/doc-model.md#72-大纲与锚点) 为权威；core 只判断锚点是否存在并完成链接分类。
 
 index 只把 `Document` 类型的链接作为文档图与反链的边；`Resource` 与 `External` 记录为出链，`Unresolved` 进入健康检查。View 中的 `ViewLink` 使用同一组 kind 与目标信息，不另建分类。大纲由 render 生成，不属于 Document 的当前状态。
 
@@ -239,10 +239,9 @@ Document 的错误条件。错误码、retryable 与 wire 字段以 protocol 为
 | 扫描覆盖缺口 | `document.state_unknown` |
 | `exact` 请求的版本未命中当前指纹 | `document.version_mismatch` |
 | 路径越界或指向内部状态 | `path.rejected` |
-| principal 缺少能力 | `permission.denied` |
-| 未预期错误 | `internal` |
+| 未预期内部错误 | `internal` |
 
-元数据缺失、生命周期非法或标签未注册不产生错误：生命周期转为 `Unknown`，标签保留在 `custom` 并给出提示。`document.md` 说明这些条件的触发位置；`error.md` 汇总 `DocumentError`、错误码映射与 `ErrorReport`，错误契约以 protocol 为准。
+元数据缺失、生命周期非法或标签未注册不产生错误：生命周期转为 `Unknown`，标签保留在 `custom` 并给出提示。`permission.denied` 由 server 的 policy 产生，不进入 core 的 `DocumentError`。`document.md` 说明这些条件的触发位置；`error.md` 汇总 `DocumentError`、错误码映射与 `ErrorReport`，错误契约以 protocol 为准。
 
 ## 9 与 protocol、server、render、history、index、write 的分工
 

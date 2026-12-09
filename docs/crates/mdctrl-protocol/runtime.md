@@ -1,6 +1,6 @@
 # mdctrl-protocol 运行时控制
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > runtime 定义控制原语、握手、会话、请求生命周期、订阅、Job 与流控，是 client 使用 server 服务的控制面。
 
@@ -52,7 +52,16 @@ EventScope { kind, id? }
 
 `runtime.hello` 是第一个控制原语。握手完成前，其他请求返回 `runtime.handshake_required`。
 
-`runtime.hello` 只接受已初始化工作区，不创建工作区，也不自动补本地状态。未找到根标记时握手返回 `workspace.not_found`；找到根标记但初始化未完成时返回 `workspace.not_initialized`。两种错误都要求 client 先执行 `mdctrl init`，再重新握手。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不属于服务原语。`SharedOnly` 是用户已知晓的例外：存在 `mdctrl.toml` 即视为用户已授权，server 在启动阶段按默认配置补全本地状态并进入 `Ready`。
+`runtime.hello` 只接受可服务的工作区，不创建工作区。握手结果按 `WorkspaceState` 区分：
+
+- `Ready`：返回 `Welcome`；
+- `SharedOnly`：server 在开始接受握手前创建 `.mdctrl`、本地配置与 `meta.toml`，保留 `mdctrl.toml`，进入 `Ready` 后返回 `Welcome`；
+- `LocalOnly`：server 使用内置默认配置接受握手，`WorkspaceStatus.state = LocalOnly`；用户可在退出后执行 `mdctrl init` 补齐共享配置；
+- `Migrating`：server 在开始接受握手前完成备份与迁移，成功进入 `Ready`，失败返回 `workspace.schema_migration_failed` 并关闭会话；
+- `Error`：schema 较新返回 `workspace.schema_unsupported`，状态损坏返回 `workspace.state_invalid`，随后关闭会话；
+- 未找到根标记返回 `workspace.not_found`；根标记存在但本地状态不完整返回 `workspace.not_initialized`。
+
+`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不属于服务原语。`SharedOnly` 的补全由启动流程确定性执行，不修改 `mdctrl.toml`。
 
 `Hello` 携带：
 
@@ -63,8 +72,9 @@ Hello {
   client: ClientInfo,
   required_primitives: [PrimitiveId],
   optional_primitives: [PrimitiveId],
-  required_capabilities: [CapabilityId],
-  optional_capabilities: [CapabilityId],
+  required_server_capabilities: [CapabilityId],
+  optional_server_capabilities: [CapabilityId],
+  client_capabilities: [CapabilityId],
   terminal: TerminalProfile
 }
 ```
@@ -80,7 +90,8 @@ Welcome {
   workspace: WorkspaceInfo,
   principal: Principal,
   primitives: [PrimitiveId],
-  capabilities: [CapabilityId],
+  server_capabilities: [CapabilityId],
+  client_capabilities: [CapabilityId],
   limits: RuntimeLimits
 }
 ```
@@ -91,9 +102,14 @@ Welcome {
 
 原语协商以 `PrimitiveSet` 为单位。client 声明 required 与 optional 原语；server 返回支持集合。required 原语缺失时返回 `protocol.unsupported_primitive`，并列出缺失项。optional 原语缺失时 client 使用降级路径。
 
-能力协商以 `CapabilitySet` 为单位，表达原语内部的可选行为，例如 `workspace.propose`、`workspace.undo`、`view.incremental`、`media.image`、`write.diff_hunks`、`agent.stream` 与 `plugin.management`。`CapabilityId` 使用 `area.feature` 命名；`PrimitiveSet` 与 `CapabilitySet` 分别表示原语与能力集合。required 能力缺失时返回 `protocol.unsupported_capability`；optional 能力缺失时 client 选择兼容行为。
+能力协商分两组：
 
-`ClientInfo` 包含 `kind`、`name` 与 `version`。`ServerInfo` 包含 `name` 与 `version`。`WorkspaceInfo` 包含 `workspace_id`、`workspace_schema_version` 与展示名，工作区路径留在 server 内部。
+- server capabilities 表示 server 在原语内部提供的可选行为，例如 `workspace.propose`、`workspace.undo`、`agent.stream`；
+- client capabilities 表示 client 支持的可选行为，例如 `media.image`、`write.diff_hunks`、`plugin.management`。
+
+`Hello` 声明 server capabilities 的 required/optional 集合与 client capabilities 集合；`Welcome` 返回 server 支持集合与已确认的 client 能力集合。`CapabilityId` 使用 `area.feature` 命名，每个能力在对应域文档中声明所属侧。required server capability 缺失时返回 `protocol.unsupported_capability`；optional server capability 或 client capability 缺失时，双方使用降级路径。
+
+`ClientInfo` 包含 `kind`、`name` 与 `version`。`ServerInfo` 包含 `name` 与 `version`。`WorkspaceInfo` 包含 `workspace_id`、`schema_version` 与展示名，工作区路径留在 server 内部。
 
 `TerminalProfile` 描述 client 终端：
 
@@ -141,7 +157,7 @@ TerminalProfile {
 | `runtime.job.status` | 查询 Job 状态 | `JobStatusRequest` | `JobInfo` |
 | `runtime.job.cancel` | 取消 Job | `JobCancelRequest` | `JobInfo` |
 
-`ServerStatus` 包含 `protocol_version`、`server`、`uptime_ms`、`session_count`、`limits` 与 `capabilities`。`Catalog` 包含 `primitives` 与 `capabilities`；`PrimitiveDescriptor` 提供 `id`、`kind`、`access?`、`execution`、`since` 与可选 `deprecated`。
+`ServerStatus` 包含 `protocol_version`、`server`、`uptime_ms`、`session_count`、`limits` 与 `server_capabilities`。`Catalog` 包含 `primitives` 与 `server_capabilities`；`PrimitiveDescriptor` 使用统一 schema：`id`、`kind`、`access?`、`execution`、`input?`、`output?`、`errors?`、`events?`、`policy`、`limits`、`since` 与可选 `deprecated`。
 
 `Subscribe` 携带 scope 列表与可选 topic 过滤：
 
@@ -255,7 +271,7 @@ JobInfo {
 }
 ```
 
-`primitive` 标识发起 Job 的服务原语；`result` 的类型由该原语定义。runtime 负责状态、进度与结果投递，结果载荷按原语输出类型解释；大结果通过 `ResourceId` 或服务查询获取。
+`primitive` 标识发起 Job 的服务原语；`result` 的类型由该原语定义，例如 `index.update` 与 `index.rebuild` 使用 `IndexJobResult`。runtime 负责状态、进度与结果投递，结果载荷按原语输出类型解释；大结果通过 `ResourceId` 或服务查询获取。
 
 Job 事件使用 `job` scope：
 
@@ -297,7 +313,7 @@ sequenceDiagram
 
 会话状态包括 `Handshaking`、`Active`、`Draining` 与 `Closed`。
 
-`Handshaking` 阶段只接受 `runtime.hello`，并要求工作区已经初始化。未初始化时返回 `workspace.not_initialized` 或 `workspace.not_found` 后关闭会话，client 执行 `mdctrl init` 后重新连接。握手完成后进入 `Active`。`Active` 阶段处理请求、事件与 Job。`Draining` 阶段停止接受新请求，等待在途请求完成或取消，并向 client 发送 `runtime.session_closing`。`Closed` 阶段释放会话资源。
+`Handshaking` 阶段只接受 `runtime.hello`，并要求工作区处于可服务状态。`Ready` 与 `LocalOnly` 直接进入 `Active`；`SharedOnly` 与 `Migrating` 由 server 在握手前完成补全或迁移；`Error`、`workspace.not_found` 与 `workspace.not_initialized` 返回对应错误后关闭会话，client 修复或执行 `mdctrl init` 后重新连接。握手完成后进入 `Active`。`Active` 阶段处理请求、事件与 Job。`Draining` 阶段停止接受新请求，等待在途请求完成或取消，并向 client 发送 `runtime.session_closing`。`Closed` 阶段释放会话资源。
 
 client 断开时，server 取消进行中的请求与 Job，移除订阅，清空请求表与幂等表，并释放会话持有的临时资源。工作区、文档、历史与索引状态保留在 server；client 重连后重新握手、重新订阅并刷新 View。
 

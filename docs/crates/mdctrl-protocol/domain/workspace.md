@@ -1,16 +1,16 @@
 # mdctrl-protocol 工作区
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > workspace 定义工作区状态、配置契约、服务原语、事件与错误。
 
 ## 1 定位
 
-workspace 是基础状态域，定义工作区状态、配置、身份、路径契约与扫描摘要的 wire 载荷。普通会话对外提供 `workspace.status`、`workspace.config.get` 与 `workspace.config.set`，并发布 `workspace.config_changed` 与 `workspace.scan_updated`。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不作为服务原语。
+workspace 是基础状态域，定义工作区状态、配置、身份、路径契约与扫描摘要的 wire 载荷。普通会话对外提供 `workspace.status`、`workspace.config.get` 与 `workspace.config.set`，并发布 `workspace.config_changed` 与 `workspace.scan_updated`。
 
 workspace 使用 [base.md](../base.md) 的标识、版本、时间、错误与通用值，使用 [runtime.md](../runtime.md) 的控制原语与会话语义。文档解析、索引、健康、写入、媒体、Agent 与插件由对应域负责。
 
-`.mdctrl` 布局与配置语义见 core 的 [workspace.md](../../mdctrl-core/workspace.md)；锁、扫描、端点与持久化实现见 server 文档。
+`.mdctrl` 布局与配置语义见 core 的 [workspace.md](../../mdctrl-core/workspace.md)；锁、扫描、端点与持久化实现见 server 文档。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不作为服务原语。
 
 ## 2 工作区状态与初始化
 
@@ -28,9 +28,7 @@ WorkspaceState {
 
 `WorkspaceState` 是 wire 枚举，取值与 core 的 `WorkspaceState` 保持一致，不额外引入 `Uninitialized`；各状态的进入条件与转换由 core 定义。
 
-`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成，不作为服务原语；初始化流程、创建项、幂等、嵌套工作区与迁移规则见 core 与 server 文档。
-
-`runtime.hello` 只接受已初始化工作区。未找到根标记返回 `workspace.not_found`；找到根标记但初始化未完成返回 `workspace.not_initialized`。
+`mdctrl init` 的初始化流程、创建项、幂等、嵌套工作区与迁移规则见 core 与 server 文档。`runtime.hello` 按 `WorkspaceState` 返回对应结果：`Ready` 与 `LocalOnly` 进入会话；`SharedOnly` 与 `Migrating` 在握手前完成补全或迁移；`Error`、`workspace.not_found` 与 `workspace.not_initialized` 返回错误并关闭会话。
 
 ## 3 工作区身份与路径
 
@@ -38,7 +36,7 @@ WorkspaceState {
 
 runtime 握手的 `WorkspaceInfo` 使用 `WorkspaceId` 与 `WorkspaceSchemaVersion`。`workspace.status` 同时返回这两个值。
 
-协议使用工作区相对 `DocumentPath`；绝对路径在 server 内部解析。workspace 负责路径的最终校验，越界或指向内部状态时返回 `path.rejected`。`DocumentPath` 的合法形式由 base 定义。
+协议使用工作区相对 `DocumentPath`；绝对路径在 server 内部解析。路径的词法规则由 core 定义，server 负责文件系统规范化、符号链接解析与最终校验；越界或指向内部状态时返回 `path.rejected`。`DocumentPath` 的合法形式由 base 定义。
 
 ## 4 配置载荷
 
@@ -51,9 +49,10 @@ runtime 握手的 `WorkspaceInfo` 使用 `WorkspaceId` 与 `WorkspaceSchemaVersi
 - `layer` 显式指定 `Shared` 或 `Local`。
 - `changes` 使用 `Set` 与 `Unset` 表达单个键的修改；数组与表按整体替换。
 - `dry_run` 完成解析、校验与差异生成，返回结果并保留文件。
-- `base_fingerprint` 使用 `ConfigFingerprint`，用于乐观并发；省略时按当前文件写入，与当前文件指纹不同时返回 `workspace.config_conflict`。
+- `base_fingerprint` 使用 `ConfigFingerprint`，用于乐观并发；提供时与当前文件指纹比较，不同返回 `workspace.config_conflict`；省略时按当前文件写入。
 - 本地层写入团队语义键返回 `workspace.config_forbidden`；共享层写入凭据返回 `workspace.config_forbidden`。
 - 写入采用全量校验与原子替换；写后重新加载失败时恢复原内容并返回错误。
+- `plugin.install` 与 `plugin.remove` 修改 `mdctrl.toml` 时复用本条写入路径、指纹冲突检查与 `workspace.config_changed` 事件。
 - 成功后发布 `workspace.config_changed`，client 重新读取配置。
 
 ## 5 服务原语
@@ -63,8 +62,6 @@ runtime 握手的 `WorkspaceInfo` 使用 `WorkspaceId` 与 `WorkspaceSchemaVersi
 | `workspace.status` | `Read` | `Unary` | 返回工作区状态、配置摘要、扫描摘要与锁信息 | `workspace.read` |
 | `workspace.config.get` | `Read` | `Unary` | 返回有效配置、来源层与 `ConfigFingerprint` | User |
 | `workspace.config.set` | `Write` | `Unary` | 修改共享层或本地层配置 | User |
-
-`mdctrl init` 不是服务原语。CLI 与 TUI 在建立会话前调用 server 的初始化入口；初始化流程、创建项、幂等与迁移规则由 core 与 server 文档定义，不进入普通会话协议。
 
 `workspace.status` 返回：
 
@@ -87,12 +84,12 @@ ScanSummary {
   state,              // Scanning | Ready | Incomplete | Error
   complete,
   documents,
-  failed_regions: [{ path, reason }],
+  failed_regions: [{ path, reason: CoverageReason }],
   updated_at
 }
 ```
 
-`ScanSummary` 表示工作区扫描覆盖；`IndexCoverage` 由 [index.md](index.md#3-状态任务与版本) 定义，表示索引数据质量。两者字段语义一致，但描述不同对象，不合并为一个类型。
+`ScanSummary` 表示工作区扫描覆盖；`IndexCoverage` 由 [index.md](index.md#3-状态任务与版本) 定义，表示索引数据质量。两者使用同一组 `CoverageReason`，但描述不同对象，不合并为一个类型。
 
 `LockInfo` 描述当前工作区持有者：
 
@@ -168,7 +165,6 @@ workspace.scan_updated     { complete, documents, failed_regions, updated_at }
 | `workspace.state_invalid` | 工作区状态损坏 | false |
 | `workspace.not_writable` | 工作区状态或配置写入失败 | false |
 | `path.rejected` | 路径越界或指向内部状态 | false |
-| `document.not_found` | 文档缺失 | false |
 | `permission.denied` | principal 缺少能力 | false |
 | `internal` | 未预期错误 | false |
 
@@ -176,9 +172,9 @@ workspace.scan_updated     { complete, documents, failed_regions, updated_at }
 
 ## 7 相关域
 
-- workspace 向 document、history、index、health 提供文档清单、扫描摘要、变化流与路径校验。
-- write 使用 workspace 的路径校验与原子写语义；提案、差异、审批与版本检查由 write 域定义。
-- media 通过 workspace 校验并读取本地图片；media 负责资源生成、缓存、读取与降级，workspace 提供本地变化监听。
-- agent 与 plugin 通过服务原语访问文档；路径由 workspace 校验。provider 与插件配置由 workspace 与 external port 管理。
+- server 的 workspace store 向 document、history、index、health 提供文档清单、扫描摘要、变化流与路径校验。
+- server 为 write 提供路径校验与原子写原语；提案、差异、审批与版本检查由 write 域定义。
+- media 通过 server 的受控资源访问读取本地图片；media 负责资源生成、缓存、读取与降级，workspace store 提供本地变化监听。
+- agent 与 plugin 通过服务原语访问文档；路径由 server 校验。provider 与插件配置由 workspace 与 external port 管理。
 - Git 根与元数据由 history 提供；workspace 扫描排除 `.git/`。
 - 跨域流程见 [domain.md](../domain.md)。

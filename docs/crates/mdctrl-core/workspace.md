@@ -1,6 +1,6 @@
 # mdctrl-core 工作区
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > Workspace 把工作区根、状态、路径与配置收拢为 core 的基础领域值，供 server 组合，供 Document 与 History 使用。
 
@@ -55,7 +55,7 @@ Workspace 的约定：
 - `state` 与根标记、schema 版本保持一致；
 - `config` 由合法配置层组装，来源指纹可追溯。
 
-core 提供三类纯操作：`classify(markers, schema_version)` 判定工作区状态，`validate_document_path(path)` 执行路径的词法校验，`assemble_config(layers)` 组装有效配置。Workspace 的构造过程同时校验上述约定，违反约定时以 `ErrorReport` 返回。
+core 提供三类纯操作：`classify(markers, schema_version)` 判定工作区状态，`validate_document_path(path)` 执行路径的词法校验，`assemble_config(layers)` 组装有效配置。`classify` 覆盖标记组合与 schema 版本比较；状态损坏由 Workspace 构造/加载返回 `Error`。Workspace 的构造过程同时校验上述约定，违反约定时以 `ErrorReport` 返回。
 
 workspace store 由 server 持有，负责文档清单、扫描覆盖、文件监听、锁与端点。core 的 Workspace 是值模型，Document 与 History 通过 server 传入的观察值获得状态。
 
@@ -77,9 +77,13 @@ server 从起点目录向上查找最近的含标记目录。起点可以来自 
 core 根据标记组合与 schema 版本执行纯分类：
 
 - 两个标记都存在且 schema 当前：`Ready`；
+- 两个标记都存在且 schema 较旧：`Migrating`；
+- 两个标记都存在且 schema 较新：`Error`；
 - 只有 `mdctrl.toml`：`SharedOnly`；
 - 只有 `.mdctrl/`：`LocalOnly`；
 - 无标记：server 返回 `workspace.not_found`。
+
+状态文件损坏由 Workspace 加载阶段判定为 `Error`，不属于 `classify` 的纯标记分类。
 
 ## 4 状态
 
@@ -88,10 +92,10 @@ Workspace 的状态覆盖发现、初始化、迁移与错误处理：
 | 状态 | 进入条件 | server 动作 |
 | --- | --- | --- |
 | `Ready` | 共享配置与本地状态都存在，schema 当前 | 正常加载 |
-| `SharedOnly` | 只有 `mdctrl.toml` | 存在共享配置即视为用户已授权；启动阶段补齐本地状态，进入 `Ready` |
+| `SharedOnly` | 只有 `mdctrl.toml` | 启动流程创建 `.mdctrl`、本地配置与 `meta.toml`，保留 `mdctrl.toml`，进入 `Ready` |
 | `LocalOnly` | 只有 `.mdctrl/` | 使用内置默认配置，可通过初始化入口补齐共享配置 |
 | `Migrating` | 本地 schema 较旧 | 备份并迁移，进入 `Ready` 或 `Error` |
-| `Error` | 状态损坏或 schema 较新 | 返回错误，等待修复 |
+| `Error` | 状态损坏或 schema 较新 | 返回错误；用户修复配置或升级程序后重新加载 |
 
 ```text
 WorkspaceState {
@@ -107,13 +111,13 @@ protocol 的 `WorkspaceStatus.state` 使用同一组取值，不额外引入 `Un
 
 状态转换由 server 驱动：
 
-- `SharedOnly → Ready`：存在 `mdctrl.toml` 即视为用户已授权；server 在启动阶段创建 `.mdctrl` 子目录、本地配置与 `meta.toml`，用户知晓该行为；
-- `LocalOnly → Ready`：server 使用内置默认配置启动，共享配置可在后续初始化入口补齐；
+- `SharedOnly → Ready`：server 在开始接受握手前创建 `.mdctrl` 子目录、本地配置与 `meta.toml`，保留 `mdctrl.toml`；
+- `LocalOnly → Ready`：server 使用内置默认配置启动；用户可在退出后执行 `mdctrl init` 补齐共享配置；
 - `Migrating → Ready/Error`：server 备份历史与配置后执行迁移，成功后重新分类；
 - `Error → Ready`：用户修复配置或升级程序后重新加载；
 - `Ready` 在配置变更后保持 `Ready`，由 server 重新组装有效配置。
 
-`runtime.hello` 只接受已初始化工作区：未找到根标记返回 `workspace.not_found`，找到根标记但初始化未完成返回 `workspace.not_initialized`。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成；`SharedOnly` 是用户已知晓的例外。
+`runtime.hello` 按 `WorkspaceState` 返回结果：`Ready` 与 `LocalOnly` 进入会话；`SharedOnly` 与 `Migrating` 在握手前完成补全或迁移；`Error`、`workspace.not_found` 与 `workspace.not_initialized` 返回错误并关闭会话。`mdctrl init` 是 CLI/TUI 的显式初始化入口，由 server 在会话建立前完成。
 
 `classify` 负责初始状态判定，`Workspace` 的构造过程校验状态与标记、schema 的一致性。`Error` 保留已有状态供诊断；配置解析失败返回 `workspace.config_invalid`，运行中的 Workspace 保持原状态与旧配置。
 
@@ -151,21 +155,9 @@ schema_version = 1
 
 `mdctrl init` 的 server 初始化入口生成 `workspace_id` 并写入 `meta.toml`，server 重启后读取同一值；新克隆、新机器或重建本地状态时生成新 ID。schema 迁移更新 `schema_version` 并保留 `workspace_id`。
 
-`lock` 使用操作系统文件锁，server 在存活期间持续持有。进程退出或崩溃时操作系统释放锁，占用判断以锁状态为准，锁文件本身可以保留。
+`lock` 是工作区锁文件的角色；锁的获取、持有、释放与占用判断由 server 文档定义，core 只登记该文件在 `.mdctrl` 布局中的位置。
 
-`server.json` 记录当前 server 的运行时信息，用于诊断与 daemon 端点发现：
-
-```json
-{
-  "pid": 1234,
-  "mode": "embedded",
-  "started_at": "2026-12-03T10:00:00Z",
-  "protocol_version": "0.1",
-  "endpoint": null
-}
-```
-
-`mode` 取 `embedded` 或 `daemon`；`endpoint` 在 daemon 模式下记录本地端点，embedded 模式为 `null`。连接方在握手阶段校验工作区身份，`server.json` 的内容不构成授权依据。server 启动时写入该文件，关闭时删除。
+`server.json` 是 server 运行时文件，用于诊断与 daemon 端点发现；字段、写入与删除时机由 server 文档定义，core 只登记该文件角色。连接方在握手阶段校验工作区身份，`server.json` 的内容不构成授权依据。
 
 ### 5.3 配置存储
 
@@ -260,11 +252,11 @@ EffectiveConfig {
 
 - 分区与键名使用小写 `snake_case`；规则 id、插件 id 等标识保持其原有写法。
 - 值类型覆盖布尔、整数、字符串、数组、表、glob、时长与字节大小；时长以毫秒或天为单位，按分区声明。
-- 未知键记录警告并保留，供后续版本读取；类型错误或非法值返回 `workspace.config_invalid`。
+- 未知键记录警告并保留；当前版本忽略未知键，类型错误或非法值返回 `workspace.config_invalid`。
 - glob 相对工作区根解析，使用 `/` 分隔，拒绝 `..` 与绝对路径。
 - 共享层保存团队语义，本地层保存环境差异；本地层覆盖团队语义键时返回 `workspace.config_forbidden`。
 - 共享层出现疑似凭据时给出警告；配置写入把凭据写入共享层时返回 `workspace.config_forbidden`。凭据以引用名保存在本地层，实际值放在本地配置或系统凭据存储。
-- 配置写入使用全量校验与原子替换；`base_fingerprint` 与当前文件指纹不一致时返回 `workspace.config_conflict`。
+- 配置写入使用全量校验与原子替换；提供 `base_fingerprint` 时与当前文件指纹比较，不一致返回 `workspace.config_conflict`；省略时按当前文件写入。
 - 配置加载失败时保留旧的有效配置并报告错误；启动阶段失败时返回 `workspace.config_invalid`。
 
 ### 7.4 配置分区
@@ -285,7 +277,7 @@ EffectiveConfig {
 | --- | --- | --- | --- |
 | `custom` | 共享 | `[]` | 团队注册的自定义标签 |
 
-内置标签由 document 模型的 `TagSet` 固定；`custom` 只登记团队自定义标签。未注册标签仍保留在文档元数据中，由 server 给出提示。Workspace 维护注册表、校验与配置变更通知。
+内置标签由 core document 模型的 `TagSet` 固定；`custom` 只登记团队自定义标签。core 定义内置与自定义标签的分类语义；server 结合 `[tags].custom` 维护注册表、校验并记录未注册标签诊断。未注册标签仍保留在文档元数据中。
 
 #### 7.4.3 `[history]`
 
@@ -404,12 +396,12 @@ server 监听 `mdctrl.toml` 与 `.mdctrl/config/local.toml`，解析后交给 co
 - `[health]` 的规则与参数变化触发重新检查；
 - `[media]` 的渲染器路径、超时与缓存限制变化触发工具探测与缓存失效；
 - `[plugins]` 的声明、锁与能力变化触发插件重载或权限确认；
-- `[agent]` 的 provider、上下文与工作流设置影响后续运行；
+- `[agent]` 的 provider、上下文与工作流设置影响下一次运行；
 - `[git]` 的可执行文件与刷新间隔变化触发重新探测；
 - `[logging]` 的级别与格式变化触发日志器重配置；
 - `[tags]` 的注册表变化触发标签校验与导航刷新。
 
-配置变更成功后，server 发布 `workspace.config_changed`，载荷包含层、分区与变更键。加载失败时保留旧配置并报告错误，运行中的 Workspace 继续使用旧的有效配置。
+配置变更成功后，server 发布 `workspace.config_changed`；事件载荷由 protocol 定义。加载失败时保留旧配置并报告错误，运行中的 Workspace 继续使用旧的有效配置。
 
 ## 8 错误
 
@@ -419,7 +411,7 @@ Workspace 的错误集中在根、配置、schema、状态、可写性与路径�
 | --- | --- |
 | 未找到根标记 | `workspace.not_found` |
 | 找到根标记但初始化未完成 | `workspace.not_initialized` |
-| 锁被其他 server 持有 | `workspace.locked` |
+| 锁被其他 server 持有且没有可连接端点 | `workspace.locked` |
 | 配置解析或类型错误 | `workspace.config_invalid` |
 | 配置写入的基准指纹不一致 | `workspace.config_conflict` |
 | 配置层写入不允许的键 | `workspace.config_forbidden` |
@@ -428,6 +420,7 @@ Workspace 的错误集中在根、配置、schema、状态、可写性与路径�
 | 工作区状态损坏 | `workspace.state_invalid` |
 | 工作区或配置不可写 | `workspace.not_writable` |
 | 路径越界或指向内部状态 | `path.rejected` |
+| 未预期内部错误 | `internal` |
 
 `workspace.md` 说明这些条件的触发位置；`error.md` 汇总 `WorkspaceError`、错误码映射与 `ErrorReport`。错误契约以 protocol 为准，错误消息使用英文，面向用户的文案由 client 按错误码组织。
 

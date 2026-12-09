@@ -1,6 +1,6 @@
 # mdctrl-protocol 媒体
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > media 定义公式、Mermaid 与图片资源的读取、状态、事件与降级。
 
@@ -115,8 +115,8 @@ View 装配时查询媒体资源：
 - 公式与 Mermaid 的源码变化由 `document.changed` 驱动新的 View。
 - 本地图片内容变化时文档版本不变；media 维护图片路径到引用文档的依赖，内容指纹变化后生成新的 `ResourceId`，并通知引用文档重新请求 View。
 - 图片删除后对应位置显示缺失提示与 `fallback`；图片恢复后按新指纹命中或生成新资源。
-- 公式或 Mermaid 语法错误、渲染超时、外部工具缺失或资源过大时进入 `Failed`，使用 `fallback`。
-- 生成任务不可用时进入 `Failed`，client 使用 `fallback`，阅读不被阻塞；后续 View 可以重新触发生成。
+- 公式或 Mermaid 语法错误、资源过大或渲染器返回明确失败时进入 `Failed`，使用 `fallback`。
+- 渲染器缺失、服务或缓存暂时不可用、生成队列不可用时返回 `media.unavailable`（retryable）；View 使用 `fallback`，阅读不被阻塞，恢复后重新触发生成。
 - 缓存淘汰后 `media.read` 返回 `media.not_found`；client 重新请求 View 获取当前 `ResourceId`。
 
 ## 5 事件与失效

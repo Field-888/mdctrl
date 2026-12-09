@@ -1,12 +1,12 @@
 # mdctrl-render 布局
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > layout 把宽度无关的 DocModel 转换成按终端宽度排布好的 DocLayout，为 view 提供可切片的布局行。
 
 ## 1 定位
 
-layout 是 render 管线中引入终端宽度的阶段。输入 `DocModel`、共享的 `Arc<SourceMap>` 与布局宽度，输出 `DocLayout`。layout 负责断行、缩进、块间距、表格列宽、代码换行、媒体占位与源码位置映射。
+layout 是 render 管线中引入终端宽度的阶段。输入 `DocModel`、共享的 `Arc<SourceMap>`、布局宽度与 `MediaMetrics`，输出 `DocLayout`。`MediaMetrics` 由 server/media 提供，包含图片固有像素尺寸与媒体类型；缺失时 layout 使用固定占位。layout 负责断行、缩进、块间距、表格列宽、代码换行、媒体占位与源码位置映射。
 
 layout 是纯函数阶段，不持有文档版本、协议字段与终端颜色。宽度确定时，同一 `DocModel` 产生同一 `DocLayout`；宽度变化产生新的布局。view 从 `DocLayout` 中取当前视口，client 把 view 栅格化为终端 Cell。
 
@@ -99,7 +99,7 @@ LayoutMedia {
 }
 ```
 
-`LayoutMedia` 表达媒体预留区域。`columns` 与 `rows` 是终端 Cell 尺寸；`media_id` 与 doc-model 的媒体节点对应；`source_span` 指向公式、Mermaid 或图片的源码区间。媒体资源就绪后，view 输出媒体描述，client 与 media 在预留区域内替换内容，不重新布局。
+`LayoutMedia` 表达媒体预留区域。`columns` 与 `rows` 是终端 Cell 尺寸；`media_id` 与 doc-model 的媒体节点对应；`source_span` 指向公式、Mermaid 或图片的源码区间。媒体资源就绪后，view 输出媒体描述，client 调用 `media.read` 后在预留区域内替换内容，不重新布局。
 
 ### 2.4 SourceIndex
 
@@ -107,7 +107,12 @@ LayoutMedia {
 SourceIndex {
   line_starts: [SourcePosition],
   line_spans: [SourceSpan],
-  span_lines: [SourceSpan],
+  span_lines: [LineRange],
+}
+
+LineRange {
+  start,
+  end,
 }
 ```
 
@@ -115,7 +120,7 @@ SourceIndex {
 
 - `line_for_source(position) -> line`：返回包含源码位置的布局行；
 - `source_range_for_line(line) -> SourceSpan`：返回布局行覆盖的源码范围；
-- `lines_for_source(span) -> line range`：返回源码区间覆盖的布局行范围。
+- `lines_for_source(span) -> LineRange`：返回源码区间覆盖的布局行范围。
 
 `SourceIndex` 由 layout 在断行时同步构建，续行、硬断、缩进与表格堆叠都写入对应源码位置。view 与 server 使用同一索引完成搜索定位、诊断、跳转与编辑定位。
 
@@ -226,11 +231,11 @@ layout 以字素簇为单位处理文本，使用 Unicode 显示宽度计算列�
 媒体块与行内媒体由 doc-model 的 `MediaNode` 生成 `LayoutMedia`。layout 按媒体类型与可用宽度预留行列：
 
 - 公式与 Mermaid 使用固定预留高度，按宽度缩放；
-- 图片按可用宽度与原始比例预留；
-- 资源无法缩放或终端不支持媒体时，回退到替代文本或源码；
+- 图片按可用宽度与 `MediaMetrics` 提供的原始比例预留；
+- 资源无法缩放或终端不支持媒体时，使用 view/media 提供的 `MediaFallback`；
 - 回退内容按普通文本换行，仍保留原始源码位置。
 
-媒体区域与 `BlockId`、`MediaId`、源码位置绑定。资源就绪后，view/media 在预留区域内替换内容，不重新布局。
+媒体区域与 `BlockId`、`MediaId`、源码位置绑定。资源就绪后，client 调用 `media.read` 并在预留区域内替换内容，不重新布局。
 
 ### 5.7 分隔线、脚注与 HTML
 
@@ -273,11 +278,11 @@ view 把 `ResolvedStyle` 投影为 `RenderStyle`；server 再投影为 protocol 
 
 `LayoutMedia` 在布局阶段确定行列。公式、Mermaid 与图片使用不同预留策略，媒体资源未就绪时使用占位。资源按可用宽度缩放；原始比例与预留区域不一致时按预留区域缩放或裁剪。
 
-媒体无法生成、终端不支持媒体或资源过大时，layout 使用替代文本或源码回退。回退内容按普通文本换行，并保留媒体源码位置。
+媒体无法生成、终端不支持媒体或资源过大时，layout 使用 view/media 提供的 `MediaFallback`。回退内容按普通文本换行，并保留媒体源码位置。
 
 ### 8.2 就绪替换与诊断
 
-媒体资源就绪后，client 与 media 按 `MediaId`/`ResourceId` 在预留区域替换内容，不重新执行 layout。资源替换不改变行数、块位置与源码索引。
+媒体资源就绪后，client 调用 `media.read` 获取资源，并按 `MediaId`/`ResourceId` 在预留区域替换内容，不重新执行 layout。资源替换不改变行数、块位置与源码索引。
 
 布局诊断覆盖：
 
@@ -318,7 +323,7 @@ layout 诊断与 `DocModel` 诊断在 view 中合并。诊断覆盖：
 
 ```text
 DocLayoutKey {
-  doc_model_version,
+  doc_model_key,     // 文档版本 + parser 版本 + 解析选项版本
   width,
 }
 ```

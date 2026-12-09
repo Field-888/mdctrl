@@ -1,6 +1,6 @@
 # mdctrl-protocol 插件
 
-> 文档状态：草案 · 最后复核：2026-12-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > plugin 定义插件声明、能力、命令、状态、插件视图与写入协作。
 
@@ -59,6 +59,8 @@ PluginContribution {
 }
 ```
 
+`PluginId` 来自 `PluginManifest.id`，由插件作者声明；server 校验其格式、唯一性与保留名冲突后注册。
+
 ```text
 PluginCapability {
   workspace.read,
@@ -69,7 +71,7 @@ PluginCapability {
 }
 ```
 
-- `workspace.read`：读取文档、搜索、反链、健康、历史与媒体资源等只读查询。
+- `workspace.read`：通过 `document.view` 读取文档视图，并读取搜索、反链、健康、历史与媒体资源等只读查询。
 - `workspace.propose`：提交写入提案。
 - `workspace.undo`：撤销自己发起的已执行提案。
 - `command.invoke`：通过命令总线调用其他命令。
@@ -148,7 +150,7 @@ PluginBlock {
 
 PluginSpan {
   text,
-  style_token?,
+  style_token?,       // 缺省 text
   emphasis?,
   strong?,
   strikethrough?,
@@ -160,15 +162,15 @@ PluginSpan {
 - `PluginCommandRequest` 与 `PluginCommandResult` 由 manifest 声明，wire 使用 `Value` 承载插件自定义载荷。
 - `PluginView` 使用结构化有限节点集，不使用纯文本、ANSI 序列或终端 Cell；宿主把 `PluginView` 转换为标准 View/Layout，client 统一栅格化。
 - 宿主校验节点类型、深度、大小与控制字符；未知节点类型或终端转义序列被拒绝或清理。插件视图中的工作区路径按 workspace 规则校验。
-- `spans` 使用与 View 相同的 `style_token` 与修饰字段；链接使用 `ViewLink`。插件不能返回任意布局或终端控制序列。
+- `spans` 使用与 View 相同的 `style_token` 与修饰字段；`style_token` 省略时宿主填 `text`。链接使用 `ViewLink`。插件不能返回任意布局或终端控制序列。
 - client 在插件面板显示转换后的插件视图；文档 View 保持文档专属。
-- 插件命令的 `access` 由 manifest 声明；`Write` 命令通过 `workspace.propose` 修改文档。
+- 插件命令的 `access` 由 manifest 声明；`Write` 命令持有 `workspace.propose` 能力并调用 `write.propose` 修改文档。
 
 ## 6 写入与溯源
 
-- 插件通过 `workspace.propose` 提交提案，`principal` 为 `Plugin`。
+- 插件持有 `workspace.propose` 能力时调用 `write.propose` 提交提案，`principal` 为 `Plugin`。
 - 提案保持 `Pending`，由 User 审批。
-- 插件撤回 `Pending` 提案使用 `workspace.propose`；撤销已执行提案使用 `workspace.undo`，并校验 owner，只能撤销自己发起的提案。
+- 插件撤回 `Pending` 提案调用 `write.withdraw`；撤销已执行提案调用 `write.undo` 并持有 `workspace.undo`，校验 owner，只能撤销自己发起的提案。
 - `Provenance` 记录 `plugin_id`、`plugin_version`、`plugin_command`、`proposal_id` 与 `undo_of`。
 - 插件直接写文件时，变化由 workspace 作为外部变化观察并进入 history。
 
@@ -214,7 +216,7 @@ PluginDoctorReport {
 }
 ```
 
-`plugin.install` 校验 manifest、版本、来源与校验和，更新 `mdctrl.toml` 的插件声明与锁；`plugin.remove` 停止进程并移除声明与锁。插件声明属于共享配置，由 User 显式操作。
+`plugin.install` 校验 manifest、版本、来源与校验和，并通过 `workspace.config.set` 的写入路径更新 `mdctrl.toml` 的插件声明与锁：校验、原子替换、`base_fingerprint` 冲突检查与 `workspace.config_changed` 事件均由该路径执行。`plugin.remove` 停止进程并通过同一路径移除声明与锁。插件声明属于共享配置，由 User 显式操作。
 
 ## 8 错误
 
@@ -229,6 +231,7 @@ PluginDoctorReport {
 | `plugin.invalid_message` | 插件返回非法消息或非法视图 | false |
 | `plugin.install_failed` | 安装失败 | false |
 | `plugin.remove_failed` | 移除失败 | false |
+| `path.rejected` | 插件视图或路径越界 | false |
 | `permission.denied` | 能力不足或调用者无权 | false |
 | `protocol.limit_exceeded` | 消息、视图或输出超出限制 | false |
 | `internal` | 未预期错误 | false |
