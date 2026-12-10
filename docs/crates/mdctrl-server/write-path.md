@@ -84,7 +84,7 @@ sequenceDiagram
 
 ## 撤销与审计
 
-Update 成功时 write 将**写前完整字节**及实际应用的指纹存入进程内 UndoEntry，按提案索引；Create 只记录实际创建指纹等撤销元数据。上限按总字节数计算，FIFO 淘汰，单项过大直接跳过。期限自写成起算，不延长；关闭即丢失，日志、事件、历史与响应均不携带旧正文。`write.get/list` 按调用者的归属、能力、状态、期限和缓存计算 `undo_available`。[撤销规则](../mdctrl-protocol/domain/write.md#5-撤销)
+Update 成功时 write 将**写前完整字节**及实际应用的指纹存入进程内 UndoEntry，按提案索引；Create 只记录实际创建指纹等撤销元数据。上限按总字节数计算，FIFO 淘汰，单项过大直接跳过。期限自写成起算，不延长；提案有效期、撤销窗口与缓存上限的取值见[运行时限制与默认值](README.md#写入)。关闭即丢失，日志、事件、历史与响应均不携带旧正文。`write.get/list` 按调用者的归属、能力、状态、期限和缓存计算 `undo_available`。[撤销规则](../mdctrl-protocol/domain/write.md#5-撤销)
 
 1. `write.undo` 先校验稳定 owner、策略主体的显式 `workspace.undo` 和 Applied／PartiallyApplied 状态。User 不能代插件撤销。到期返回 `write.undo_expired`，被淘汰或重启丢失返回 `write.undo_unavailable`。
 2. 走同一短门、持久意图、最终复核和结果核对流程。当前指纹必须等于实际 `new_fingerprint`，缺失或变化返回 `write.undo_conflict`。Update 恢复完整旧字节；Create 仅在保护条件成立时删除。局部采纳的撤销也恢复整个写前版本。

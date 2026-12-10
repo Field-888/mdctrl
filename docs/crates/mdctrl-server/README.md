@@ -95,6 +95,48 @@ sequenceDiagram
 
 日志在本地 `.mdctrl/logs/`，不带密钥、提示词、正文、完整环境或外部绝对路径；文件、轮转与脱敏规则见 [日志](logging.md)。[core 错误汇报](../mdctrl-core/error.md#6-汇报与-external-port) · [Reply 与 Warning](../mdctrl-protocol/base.md#7-结果错误与警告)
 
+## 运行时限制与默认值
+
+protocol 定义限制的类别与语义，server 在 `Welcome.limits` 与 `runtime.status` 中公布生效值，client 按公布值裁剪请求。下表是本版本的取值；embedded 与 daemon 使用同一组值。由 core 配置键控制的项（provider 超时、媒体渲染并发与缓存、上下文预算等）以 core 的默认值为准，不在此重复。[限制类别](../mdctrl-protocol/base.md#5-时间范围与大小) · [流控](../mdctrl-protocol/runtime.md#8-流控与重新同步)
+
+### 会话与消息
+
+| 项 | 值 | 超出时 |
+| --- | --- | --- |
+| `MAX_MESSAGE_BYTES` / `max_message_bytes` | 4 MiB | 请求返回 `protocol.limit_exceeded`。View 序列化后超出同样返回该错误，client 减小视口高度重试。 |
+| `max_view_lines` | 500 布局行 | `viewport.height` 超出返回 `protocol.limit_exceeded` |
+| `max_inflight_requests` | 每会话 64 | `runtime.overloaded` |
+| `max_event_queue` | 每会话 1024 条 | 按类别合并；仍溢出则清空积压并发送 `runtime.resync_required` |
+| `MAX_RESULTS` / `max_results` | 每页 1000 条 | 请求的 `limit` 超出时按上限截断，`PageInfo.truncated` 标明；省略 `limit` 时默认 50 |
+| `MAX_PATH_BYTES` | 4096 字节 | `path.rejected` |
+| `MAX_QUERY_CHARS` | 256 个 Unicode 标量 | `protocol.limit_exceeded` |
+| `MAX_METADATA_BYTES` | 64 KiB | frontmatter 按非法处理：元数据为空、生命周期 `Unknown`，附诊断，正文照常解析与显示 |
+| `MAX_RESOURCE_BYTES` | 16 MiB | 生成的媒体资源超出时该资源为 `Failed`，View 使用 fallback。输入图片另受 core `[media].image.*` 限制。 |
+| 握手超时 | 连接建立后 10 s | `runtime.handshake_timeout`，关闭连接 |
+| 默认 `timeout_ms` | 30 s；请求可指定，上限 300 s | `runtime.timeout`。Job 只计到返回 Accepted。 |
+| 幂等记录 | 每会话 256 条，按完成时间淘汰最旧记录 | 被淘汰的键按新请求执行 |
+| 进度事件 | 每个 Job 每秒最多 4 条，只保留最新进度 | 合并 |
+
+### 任务与资源
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| 终态 Job 记录 | 每会话保留最近 64 个 | 淘汰后 `runtime.job.status` 返回未知 Job |
+| Agent 运行 | 每会话同时 1 个 | 第二个返回 `agent.busy` |
+| Agent 终态报告 | 每会话最近 16 份，合计不超过 8 MiB | 淘汰后 `agent.run_not_found` |
+| `media.read` 默认块 | 1 MiB 原始字节 | IPC 的 base64 开销后仍低于消息上限；client 指定 `max_bytes` 时取两者较小值 |
+| 索引任务 | 同时 1 个 | 第二个返回 `index.busy` |
+
+### 写入
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| 提案有效期 `expires_at` | 创建后 24 h | 到期转 `Expired`；TUI 保存的自审批在创建后立即审批，不受影响 |
+| 撤销窗口 `undo_deadline` | 写入成功后 10 min | 不延长，到期返回 `write.undo_expired` |
+| `undo_cache_bytes` | 64 MiB | protocol 规定由 `[write]` 配置提供，本值为默认值。单条超过该值不进入缓存。 |
+
+以上数值调整时同步修改本节；增减限制类别属于协议变更。
+
 ## 阶段与集成验证
 
 MVP1 对接工作区、基础历史、布局、索引与 embedded 阅读；MVP2 加健康、Git、有限媒体、Agent 分析审阅与只读 MCP；MVP3 接入编辑审批、撤销与 Agent 写作；MVP4 加插件；MVP5 验证性能和恢复。daemon 是可选部署形态，其实现排期由阶段计划决定。核心分派和渲染同步，网络、流式与 Agent/MCP I/O 在边界内调度。此设计不固定新增 Rust 公共入口、异步运行时或第三方依赖。[阶段计划](../../devPlan.md#4-五个-mvp)
