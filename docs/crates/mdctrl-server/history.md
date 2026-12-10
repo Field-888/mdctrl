@@ -1,273 +1,133 @@
 # 文档历史
 
-> 文档状态：草案 · 最后复核：2026-11-22
+> 文档状态：已确认 · 最后复核：2026-12-10
 
-> 文档历史记录“server 观察到了什么、何时、因何变化”；正文在工作区，版本信息在 Git，历史把两者在本地串起来。
+## 每个路径的持久记录
 
-**相关文档**：[server 总览](README.md) · [工作区](workspace.md) · [Git](git.md) · [写入路径](write-path.md) · [索引](index.md) · [架构 6.3](../../architecture.md#63-文档历史) · [技术选型 7](../../techStack.md#7-存储与文档历史)
+正文在工作区。`.mdctrl/history/history.db` 保存观察事实：同一 `DocumentPath` 的首次发现、最近观察、最近改变、最后可读版本，以及这条路径的历史树。文件时间只作参考，离线修改在下次对账时才被观察到，不能倒推出实际保存时刻。库内时间为 UTC 毫秒整数，对外投影为 RFC 3339 UTC 毫秒字符串。生命周期与标签属于 Document，索引库可以独立重建。[core 的聚合与标识](../mdctrl-core/history.md#2-history-聚合与标识)
 
-**目录**
+| 需要一起读取的记录 | 关系与写入约束 |
+| --- | --- |
+| 路径摘要、current、各分支 heads、refs | current 表示工作区所处节点，各引用记录对应提交及最近的文件节点。删除后仍保留路径行。 |
+| 节点、父边、changes | 父边连接文件的历史节点。每个 change 有唯一 ChangeId，只属于一个 Observation 节点。记录观察时间、来源、前后版本与溯源引用。 |
+| Modified series | 一个 Modified 节点下按观察顺序追加 changes，记录起止时间、数量与最后可读版本。恢复时以库中尚开放的 series 为准。 |
+| Commit 封装与吸收关系 | 每个路径、commit 只建一个封装，记录 GitAnchor、父节点和被吸收节点。封装无自己的正文状态或 change。 |
+| IdentityLink | 两个路径及证据。相同指纹只给 Candidate，多个模板同内容保留全部候选。可靠配对的 FsRename、已知 ServerRename 或 UserConfirmed 才能确认；当前不产生 StableId。两棵树各自保留。 |
+| 写入意图、最终 Provenance | 意图区分准备、结果已决与待核对，保存操作标识、基准和预期、主体、证据位置。确认落位的最终溯源与 change 关联。结算分别用 `Provenance.status` 的 Applied、Abandoned、NeedsReview 表达已写、放弃和归属不确定；内部“准备”阶段不投影成另一种溯源状态。只有 server 写入或撤销具有这种来源。 |
 
-- [1 职责与非职责](#1-职责与非职责)
-- [2 与正文、Git、缓存的关系](#2-与正文git缓存的关系)
-- [3 数据模型](#3-数据模型)
-  - [3.1 文档身份](#31-文档身份)
-  - [3.2 内容指纹](#32-内容指纹)
-  - [3.3 时间](#33-时间)
-  - [3.4 变更来源](#34-变更来源)
-  - [3.5 存储结构](#35-存储结构)
-- [4 更新流程](#4-更新流程)
-- [5 查询](#5-查询)
-- [6 Git 元数据合并](#6-git-元数据合并)
-- [7 持久化与可重建缓存](#7-持久化与可重建缓存)
-- [8 异常流程](#8-异常流程)
-- [9 模块接口](#9-模块接口)
-- [10 关键取舍](#10-关键取舍)
-- [11 验证方法](#11-验证方法)
-- [12 待确认事项](#12-待确认事项)
+表结构见下节，查询必须能按路径、节点、提交和操作标识唯一寻址。History 的树、change 与溯源记录不含完整正文、diff、提示词或撤销缓存。write 为已进入落位流程的提案保留只读差异档案，与写入意图同存本库中由 write 独占读写的表，不在 `.mdctrl` 中新增文件；History 只经操作标识与 ProposalId 关联它，history 查询不返回差异。写前临时文件或平台保留的被替换文件由 write 管理，history 只引用其证据。
 
-## 1 职责与非职责
+## history.db 表结构
 
-职责：
+### 存储约定
 
-- 记录每篇文档的路径、内容指纹、首次发现、最近观察、最近变更（`基线`，[架构 6.3](../../architecture.md#63-文档历史)）；
-- 记录每次变更的来源、观察时间与变更前后指纹；
-- 保存写入的溯源信息（来源、模型、时间等，[架构 11](../../architecture.md#11-agent-与-mcp)）；
-- 合并 Git 元数据，形成统一的文档历史视图；
-- 为 view（生命周期提示）、health（过期规则）、agent（上下文）提供查询。
+- 一个写连接由 history 单写入者持有，写事务使用 `BEGIN IMMEDIATE`；write 的意图与档案也经这个写入者提交。查询使用独立的只读连接，每个查询在一个读事务内完成。
+- 打开时设置 `foreign_keys = ON`、`synchronous = FULL`。日志模式默认 WAL；工作区位于网络文件系统或 WSL 访问的 Windows 盘（`/mnt/<盘符>/`）时使用 DELETE。全部表声明为 `STRICT`。
+- `PRAGMA user_version` 记录库的 schema 版本，取值与 `meta.toml` 的 `schema_version` 相同。库版本较旧时按 Migrating 继续迁移；库版本较新时报告 `workspace.state_invalid`。
+- 时间列为 INTEGER（UTC 毫秒）。路径列保存 `DocumentPath` 原文，按字节比较。枚举列保存 core 与 protocol 的变体名原文（如 `Modified`、`Absorbed`），用 CHECK 限定取值。
+- 文档版本拆成 `fingerprint`、`revision`、`launch_seq` 三列。跨重启比较只用指纹；`revision` 原样投影，只在同一 `launch_seq` 内有排序意义。
+- JSON 列保存 serde_json 序列化的协议值或字符串数组，只作整体读写，不参与查询条件。
 
-非职责：
+### 标识的生成
 
-- 不保存文档正文（`基线`：“文档历史保存元数据，正文以工作区文件为准”）；
-- 不读取 Git：由 [git 模块](git.md)获取后交给 history 合并；
-- 不决定写入是否发生：由[写入路径](write-path.md)决定，history 只记录结果；
-- 历史模型的领域类型由 `mdctrl-core` 定义（foundation，Issue #2，`ylgd0915` 参与），本文描述 server 侧的存储与流程。
-
-当前状态：未实现。存储选型为 SQLite（`基线`，[技术选型 7.1](../../techStack.md#71-存储选择)）；文档历史 schema 为“待微型验证”（[技术选型 7.3](../../techStack.md#73-验证状态)）。
-
-## 2 与正文、Git、缓存的关系
-
-| 信息 | 事实来源 | history 的角色 |
+| 标识 | 格式 | 来源 |
 | --- | --- | --- |
-| 文档正文 | 工作区文件 | 不保存，只保存指纹 |
-| 路径与当前指纹 | 工作区文件 | 记录最近一次观察到的值 |
-| 首次发现、最近观察、最近变更 | history | 唯一来源，删除后无法恢复 |
-| 变更来源与溯源 | history | 唯一来源 |
-| 提交、作者、提交时间 | Git | 保存派生快照，可随时从 Git 重新获取 |
-| 工作区状态与差异 | Git 可用时为 Git；否则为 history 的前后指纹 | Git 缺失时只能给出“指纹变了”，无法给出内容差异 |
-| 生命周期元数据 | frontmatter + history | 保存 frontmatter 解析结果的快照，供过期规则使用 |
-| 索引、健康结果 | 派生 | 不在 history 中 |
+| `HistoryNodeId` | `hn{epoch}-{seq}` | `nodes.seq` |
+| `ChangeId` | `hc{epoch}-{seq}` | `changes.seq` |
+| `ProvenanceId` | `hp{epoch}-{seq}` | `provenance.seq` |
+| 写入操作标识（内部） | `wo{epoch}-{seq}` | `write_ops.seq` |
+| `ProposalId` | `wp{epoch}-{launch_seq}-{n}` | `n` 为本次启动内存中的递增序号 |
 
-关键点：Git 缺失时，history 只能记录“变更前后指纹”，**不能重建内容差异**；只有经由 server 写入的变更，在写入那一刻同时持有旧内容与新内容，可以生成 diff（diff 属于[写入路径](write-path.md)的产物，是否持久保存见 HIS-5）。
+- `seq` 由 `INTEGER PRIMARY KEY AUTOINCREMENT` 生成，行被保留策略删除后也不会复用。`ChangeId` 降序即 `seq` 降序。
+- `epoch` 是本库创建时的 UTC 毫秒，保存在 `history_meta`。隔离损坏库后新建的库使用新的 `epoch`，旧标识查询时返回对应的 not_found，不会指向新记录。
+- 持锁启动并完成恢复后，`launch_seq` 在 `history_meta` 中加一并提交，因此 `ProposalId` 跨重启唯一，差异档案可以用它做主键。这一步写入失败时，本次启动的 `ProposalId` 改用 `wp{epoch}-x{启动 UTC 毫秒}-{n}`；该前缀与已持久化的启动序号互不重叠。
 
-## 3 数据模型
+### 表与约束
 
-本节字段与结构均为 `建议`，未被基线确认，不构成公共契约。
-
-### 3.1 文档身份
-
-- 以规范化的工作区相对路径作为文档身份键；
-- **默认不迁移历史**：路径 A 消失、路径 B 出现时，分别记录 A 的删除与 B 的新建；B 的首次发现时间为观察到它的时间，A 的历史保留在 A 名下；
-- **相同指纹只是可能关联的证据**：去抖窗口内“A 消失、B 出现且指纹相同”也可能是两个无关操作（删除一个模板、复制出另一个同内容文件；多个文件内容相同）。这种情况只在 `identity_links` 中记录一条“候选关联”（A、B、证据、时间），查询时作为“可能由 A 重命名而来（未确认）”的提示，不改写任何历史；
-- **确认身份延续需要额外依据**，至少满足其一（`建议`）：
-  - 重命名由 server 自己执行（如未来的重命名提案，见 WR-5），server 确知前后路径；
-  - core 文档身份模型中的稳定标识（如 frontmatter id）在 A、B 上一致（依赖 HIS-1）；
-  - 用户显式确认；
-  - 文件系统重命名事件成对出现且指向同一文件身份（如 inode / 文件索引）——平台差异大，作为证据前需要验证（`待验证`）；
-- Git 报告的重命名基于内容相似度判断，同样只作为候选证据，不单独确认；
-- 确认后不搬移或改写 A 的记录，而是记录“B 延续自 A”的关联，使查询可以把两段历史串起来，也可以撤销；
-- 多个候选同时成立（多个同指纹文件被删除或被创建）时，不选择任何一个，只保留候选列表；不确定就保留不确定性。
-
-### 3.2 内容指纹
-
-- 对文件原始字节计算哈希，不做换行或编码归一化：版本检查需要精确判断“磁盘上的内容是否与基准一致”；
-- 哈希算法待定。标准库没有稳定的密码学哈希实现，选择算法意味着新增依赖，需要说明用途、许可证与体积并获得人工确认（HIS-2）；
-- 指纹同时作为写入路径的版本检查依据（见 [write-path.md](write-path.md#6-版本检查与冲突)），以及索引增量更新的跳过依据（见 [index.md](index.md#4-增量更新与刷新流程)）。
-
-### 3.3 时间
-
-| 字段 | 含义 | 注意 |
+| 表 | 主要列 | 约束与索引 |
 | --- | --- | --- |
-| `first_seen_at` | server 第一次观察到该路径 | 不等于文件创建时间 |
-| `last_observed_at` | 最近一次确认指纹 | 频繁更新，见 §4 的合并策略 |
-| `last_changed_at` | 最近一次观察到指纹变化 | 是“观察到变化的时间”，不是“变化发生的时间” |
-| `observed_at`（变更记录） | 该次变化被观察到的时间 | 启动对账时，变化实际发生在上次观察与本次之间 |
-| 文件修改时间 | 文件系统提供 | 只作参考，可被工具改写，不作为事实 |
+| `history_meta` | `key` 主键、`value` | 键：`workspace_id`、`id_epoch`、`launch_seq`、`git_head_ref`、`git_head_commit`、`git_refreshed_at`。打开时 `workspace_id` 与 `meta.toml` 不一致报告 `workspace.state_invalid`。 |
+| `paths` | `seq`、`path`、`first_seen_at`、`last_observed_at`、`last_changed_at`、`last_node`、`current_node`、`current_state`、最后可读版本三列、`open_series` | `path` 唯一。`current_state` 取 `Present`、`Unreadable`、`Deleted`、`Unknown`。`open_series` 指向该路径唯一开放的 Modified 节点，无开放 series 时为空。删除文档不删行。 |
+| `path_refs` | `path`、`ref_name`、`ref_kind`、`commit`、`node`、`state`、版本三列 | 主键 (`path`, `ref_name`)。一行同时投影为 `GitRef` 与对应的 `HistoryHead`；`ref_kind` 取 `Branch`、`Tag`、`Detached`。 |
+| `git_refs` | `name` 主键、`kind`、`commit` | 工作区级引用集合，重启后与新采集结果比较，发现离线期间的 commit、amend 与引用移动。 |
+| `nodes` | `seq`、`path`、`role`、`kind`、`state`、版本三列、`started_at`、`ended_at`、`last_change_at`、`change_count`、`status`、`status_reason`、`absorbed_by`、Git 锚点列、`import_commit` | Commit 封装节点的 `kind`、`state` 与版本为空且 `git_commit` 非空。`status` 与 `status_reason` 按 core 配对：Active 无原因，Absorbed 配 Committed，Abandoned 配 Superseded、BranchSwitch 或 Discarded，Archived 配 Rewritten。部分唯一索引：(`path`, `git_commit`) WHERE `role = 'Commit'`；(`path`, `import_commit`) WHERE `import_commit` 非空。索引 (`path`, `status`, `started_at`)、(`absorbed_by`)。 |
+| `node_parents` | `child`、`parent`、`ord` | 主键 (`child`, `parent`)；`parent` 外键 ON DELETE RESTRICT，保证只能从叶子开始删除。索引 (`parent`)。 |
+| `changes` | `seq`、`node`、`path`、`kind`、`observed_at`、版本三列、`size`、`source`、`provenance` | `node` 只引用 Observation 节点；`provenance` 唯一且可空。索引 (`path`, `observed_at` DESC, `seq` DESC)、(`observed_at` DESC, `seq` DESC)、(`node`)。 |
+| `applied_inputs` | `input_key` 主键、`kind`、`applied_at` | 补记队列中每份观察的去重标记，与树变动同事务写入。键带 `launch_seq`；启动时删除旧启动的条目。 |
+| `identity_links` | `seq`、`from_path`、`to_path`、`kind`、`evidence`（JSON）、`created_at`、`confirmed_at` | (`from_path`, `to_path`) 唯一；索引 (`to_path`)，摘要按两端查询。 |
+| `write_ops` | `seq`、`proposal_id`、`operation`、`path`、`target_kind`、`phase`、`outcome`、`base_fingerprint`、`expected_fingerprint`、`selected_hunks`（JSON）、`temp_name`、`temp_identity`、`parent_identity`、`temp_flushed`、`replaced_evidence`（JSON）、溯源上下文列、`created_at`、`updated_at`、`settled_at`、`evidence_cleared_at` | (`proposal_id`, `operation`) 唯一，每个提案最多一次 Write 和一次 Undo。`phase` 取 `Registered`、`Prepared`、`MaybePlaced`、`Settled`；`outcome` 在 Settled 时取 `Applied`、`Abandoned` 或 `NeedsReview`。`temp_name` 只存文件名，位置由目标父目录决定。部分索引 WHERE `phase <> 'Settled' OR outcome = 'NeedsReview'`，供启动恢复扫描。 |
+| `provenance` | `seq`、`write_op`、`operation`、`node`、`principal`、provider 与 model、plugin 三列、`proposal_id`、`undo_of`、`run_id`、`context`（JSON）、`approved_by`、`created_at`、`base_fingerprint`、`new_fingerprint`、`status` | `write_op` 唯一且非空，与结算同事务创建。`node` 外键 ON DELETE SET NULL，节点被保留策略删除后溯源仍可查询。索引 (`proposal_id`)、(`undo_of`)。 |
+| `write_archives` | `proposal_id` 主键、`path`、`kind`、`principal`、`owner_id`、`base_fingerprint`、`new_fingerprint`、`status`、`applied_hunks`、`conflict`、`undone_at`、撤销后版本三列、`diff`（JSON，协议 `DiffHunk` 数组）、`created_at`、`updated_at`、`expires_at`、`provenance` | 只由 write 读写。状态列与 `write_ops` 结算、撤销结果同事务更新。索引 (`updated_at` DESC, `proposal_id` DESC) 供 `write.list` 分页。 |
 
-时间统一以 UTC 存储，序列化为 RFC 3339（与 PR #5 CLI 草案一致）。系统时钟回拨时不修正历史，只保证单条记录内部的一致性。
+`write_ops` 的各阶段对应写入篇的步骤：登记意图写入 `Registered`；独占创建并刷新临时文件后记下文件身份，转 `Prepared`；最终复核前转 `MaybePlaced`；结算时在一个事务内写入 `outcome`、`provenance`、`changes` 与档案状态并转 `Settled`。证据清理排在提交之后，完成时记 `evidence_cleared_at`。[恢复判定](write-path.md#两个差异块只采纳一个)
 
-### 3.4 变更来源
+### 打开、恢复与清理
 
-| 来源（候选） | 含义 | 溯源 |
-| --- | --- | --- |
-| `initial_scan` | 首次初始化时发现 | 无 |
-| `reconcile` | 启动对账发现离线期间的变化 | 无，或匹配未完成的写入意图 |
-| `watch` | 运行期间监听到外部变化（编辑器、Git、其他工具） | 无；可附加 Git 上下文（如“分支切换期间”） |
-| `server_write` | 经写入路径落盘 | 必有：操作者类型、标识、提案 id 等 |
+1. 持锁后打开库：执行 `PRAGMA quick_check`，核对 `user_version` 与 `workspace_id`，再将 `launch_seq` 加一。
+2. 删除旧启动的 `applied_inputs`，删除没有对应 Write 操作的 `write_archives`（档案写入后、意图登记前中断的遗留），再按写入篇判定 `phase <> 'Settled'` 的操作。
+3. 迁移前用 SQLite 在线备份写出 `history/history.db.backup-{schema}-{UTC 时间}`，保留最近 3 份。`quick_check` 失败时将库及其日志文件改名为 `history.db.corrupt-{UTC 时间}`，优先恢复通过检查的最新备份；没有可用备份时新建库，取新的 `epoch`，并报告历史缺失。这些副本只与 `history.db` 同目录存放，不新增目录。
+4. 保留策略只删除 `status` 为 Abandoned 或 Archived 的节点（含被 Archived 封装吸收的节点）及其 changes，且须同时满足：不被 `paths` 或 `path_refs` 引用、没有仍保留的子节点、不关联未结算或 NeedsReview 的写入操作。每批在一个事务内从叶子开始删除。
+5. `retention.max_age_days` 大于 0 时，已结算且结果不是 NeedsReview、超过期限的 `write_archives` 一并删除；之后 `write.get` 返回 `write.proposal_not_found`。溯源不随档案删除。
 
-`server_write` 的溯源细分为人工编辑、agent、插件、MCP（未来），字段见 [write-path.md](write-path.md#8-溯源)。
+## 观察事务
 
-### 3.5 存储结构
+workspace 将同一份观察交给 Document 和 History。[初扫期间连续保存](workspace.md#初扫期间连续保存)说明何时形成可发布的观察。history 的单写入者按路径顺序读出最后持久 head、开放的 series 和操作标识，再执行 core 转换。
 
-`基线`：历史与索引使用独立数据库文件，索引可以重建，历史持久保存（[技术选型 7.2](../../techStack.md#72-文档历史)）。
+| 输入与上一次有效观察的关系 | 本次提交 |
+| --- | --- |
+| 首次可读、指纹改变 | 首次建立 Created，改变追加 Modified change。更新摘要、当前节点与 head。 |
+| 持续可读且指纹相同 | 合并最近观察时间，可按间隔或关闭时写回。成功的 `document.view` 也形成一次观察；刷新摘要、大纲、出链等只读查询不记访问。 |
+| 连续编辑 | 在配置的 idle、span、max_changes 边界内追加到同一 series。达到任一边界、遇非 Modified 变化、commit 或分支/HEAD 变化时封闭 series。 |
+| 已知存在但读失败／确认消失 | 进入 Unreadable／Deleted 时各建一次对应节点和 change，重复同状态不追加。再次可读建立 Restored，即使字节和最后可读版本相同。 |
+| 目录无法枚举 | current head 置 Unknown，保留最后已证实节点、change 与版本。重新覆盖时对照最后确知状态判断真实变化，不能因未知区间虚构删除或恢复。 |
 
-建议位置：`.mdctrl/history/history.db`。建议的表：
+例如 A.md 消失、B.md 和 C.md 同时出现且都与 A 同指纹。单靠字节匹配应建立两条候选关系；候选不会改变任一路径的首次发现时间。可靠的同一文件身份与成对的重命名事件可确认其中一条，Git 的相似度提示本身只作候选。摘要能从任一端查到关联，不搬移旧节点。
 
-| 表 | 主要列 | 性质 |
-| --- | --- | --- |
-| `meta` | schema 版本、创建时间、程序版本 | 持久 |
-| `documents` | 路径、当前指纹、大小、首次发现、最近观察、最近变更、状态（存在 / 不可访问 / 已删除） | 持久 |
-| `changes` | 变更 id、路径、观察时间、类型（新建 / 修改 / 删除）、前后指纹、来源、溯源 id | 持久，追加写 |
-| `identity_links` | 前路径、后路径、类型（候选 / 已确认）、证据（相同指纹、server 重命名、稳定标识、用户确认等）、时间 | 持久 |
-| `provenance` | 溯源 id、操作者类型与标识、工作流、provider、模型、提案 id、审批会话、时间、基准指纹、预期新指纹、状态（意图 / 已提交 / 已放弃 / 待核对） | 持久 |
-| `lifecycle` | 路径、frontmatter 中生命周期字段的解析快照、解析时间 | 派生，可由重新解析恢复 |
-| `git_snapshot` | 路径、最近提交、作者、提交时间、工作区状态、刷新时间 | 派生，可由 Git 恢复 |
-
-`lifecycle` 与 `git_snapshot` 是派生数据，放在历史库是为了让查询一次取全；它们可以清空重建，不参与备份必要性判断（HIS-3）。
-
-## 4 更新流程
+一次 SQLite 事务写入受影响的节点、父边、change、series 计数与边界、路径摘要和 head。多父内容合入可产生 Merged 观察，其 change 仍归 Observation；后续的多父 Commit 不再产生一次内容变化。若有已确认的 server 写入，同事务关联其意图、创建唯一的溯源并结束意图；由重命名观察建立的身份关联与两端记录一致后才发布。回滚保留上次完整的树，读事务不会看到缺 change 的新 head。提交后发 `history.changed`（Node、Change、Identity 或 Provenance 等原因）；只刷新观察时间无需事件。Document 按自身快照发布 `document.changed`，不同 scope 的投递顺序不能用于重建事务。
 
 ```mermaid
 sequenceDiagram
   participant W as workspace
-  participant H as history
-  participant WP as 写入路径
-  participant K as kernel 事件
-  W->>H: 观察(path, fingerprint, source)
-  H->>H: 与 documents 中的指纹比较
-  alt 指纹相同
-    H->>H: 更新 last_observed_at（合并写）
-  else 指纹不同或新路径
-    H->>H: 事务：写 changes，更新 documents
-    alt 事务成功
-      H->>K: 文档已变化，通知历史更新
-    else 事务失败
-      H->>K: 文档已变化，附历史滞后提示
-    end
+  participant D as Document
+  participant H as history 单写入者
+  W->>D: 接受当前观察并准备快照
+  W->>H: 同一观察及已知操作标识
+  H->>H: 转换树并尝试提交事务
+  alt 历史已提交
+    H-->>W: Synced
+    H-->>W: 已提交的历史变化可独立通知
+  else 历史拒写
+    H-->>W: Lagged，保留补记输入
   end
-  WP->>H: 预检查通过后：登记意图(path, base, expected)
-  break 意图未能持久登记
-    H-->>WP: 写入失败，保留原文件
-  end
-  WP->>W: 临时文件、最终复核、替换、提交后核对
-  alt 已提交（含提交后被外部修改）
-    WP->>H: 意图转为已提交，记录变更与溯源
-  else 未写入
-    WP->>H: 意图转为已放弃
-  else 无法确认
-    WP->>H: 意图转为待核对，保留证据
-  end
-  opt workspace 确认磁盘版本已变化
-    H->>K: 发布新版本，注明历史是否已持久化
-  end
+  W->>D: 发布已确认变化及 history_state
 ```
 
-规则（`建议`）：
+## 历史滞后与重启
 
-- **观察合并**：只更新 `last_observed_at` 的操作在内存中合并，按时间间隔或关闭时批量提交，避免每次打开文档都写盘；
-- **变更事务**：`changes` 追加与 `documents` 更新在同一事务中提交；
-- **外部变化**：workspace 确认可读的磁盘内容已改变后更新快照与文档版本。正常路径先提交历史，再通知索引和阅读会话；观察事务失败时仍发送该版本的“文档已变化”，附历史滞后提示。历史查询只返回已提交记录并标明缺口。单纯补记历史只通知历史更新，不重复推进文档版本。
-- **恢复**：历史库恢复可写后，先核对未完成意图，再按启动对账规则比较磁盘与最后持久指纹。相同指纹不重复记账，无法还原的中间版本保留为观察缺口。无法扫描的范围继续标为待对账；进程重启走同一流程。
-- **写入意图**：写入路径在预检查通过后、写临时文件之前登记“意图”（目标路径、基准指纹、预期新指纹、溯源），结束时按 [write-path 7](write-path.md#7-原子写入) 的结果转为已提交、已放弃或待核对；
-- **未完成意图的对账**：进程在提交阶段中断后，下次启动读取目标当前指纹：
-  - 等于预期新指纹：归因到该意图，转为已提交；
-  - 等于基准指纹：替换未发生，转为已放弃；
-  - 两者都不等：无法判断是“已写入后又被外部修改”还是“未写入且已被外部修改”，转为待核对，变更按 `reconcile` 来源记录且不归因，向 client 报告；
-- **启动对账**：扫描结果与 `documents` 比较，规则受扫描完整性约束（扫描报告见 [workspace 7](workspace.md#7-扫描与忽略规则)）：
-  - 新路径记为新建，指纹不同记为修改，来源 `reconcile`；
-  - 已知文档只有在其所在目录本次被成功列出且文件不在其中，或单独确认“文件不存在”时，才记为删除；
-  - 位于扫描失败区域（权限错误、临时不可访问）或读取失败的文档，状态改为“不可访问”，不追加删除记录，`last_observed_at` 不更新；之后成功访问时恢复为“存在”，指纹不同才记为修改；
-- **删除**：文档删除后保留 `documents` 行（状态为已删除）与全部 `changes`，便于恢复或审计；同一路径再次出现时恢复为“存在”并记一条新建变更。
+磁盘事实、当前 Document 和历史库具有不同提交点。若 B 已落盘而观察事务回滚，`document.view`、索引消费 B，`document.changed.history_state = Lagged`；history 查询从仍可读的事务快照返回 A 及 `Reply.warnings` 中的 `history.lagged`。数据库本身不可读才返回 `history.unavailable`。新写入连准备意图也无法持久化时，在接触目标前失败。[写入后的分支判定](write-path.md#两个差异块只采纳一个)
 
-## 5 查询
+1. 将未记观察留在有界队列，保留顺序与来源；同路径尚有缺口时后续观察排在其后。空间耗尽时保留受影响路径或扩大为工作区对账，不承诺保存每个瞬时版本。
+2. 恢复可写或重新持锁启动后，先查未决意图及证据，再处理普通扫描。已结算操作通过其唯一标识找到已有 change／溯源。未决意图按写入篇的证据规则判定；证据不足标 NeedsReview，保留相关文件，当前磁盘变化以 Reconcile 观察，不能冒认 ServerWrite。
+3. 有队列时按序补记，每次处理在同一事务写入操作或观察的去重标记及树变动。重试以同一输入标识重放。对没有日志的离线期间只比较**最后持久状态与当前实际观测**；相同状态与指纹只更新观察时间。A→B→A 若两次变化均已观察则是两次变化，不能全库按指纹去重。
+4. 缺目录访问权时保留缺口并在重新可读时重扫。补记成功后解除相应滞后，发布 `history.changed`；已发布过的 DocumentVersion 不递增，不重复 `document.changed`。连续重启两次，第二次见到已结算意图或相同的持久 head，只做纯观察。历史无法还原的中间内容不能用 Git 时间或 mtime 补造。若历史库拒写期间已经丢失内存观察，恢复后只能报告覆盖缺口与新观察时刻，无法保证逐次保存可追溯。
 
-| 查询（候选） | 使用方 | 返回 |
-| --- | --- | --- |
-| 文档历史摘要 | view（生命周期提示）、TUI | 首次发现、最近观察、最近变更、最近提交、生命周期字段 |
-| 变更列表 | TUI、agent | 某文档的变更记录，按时间倒序，可分页 |
-| 最近变化文档 | TUI、agent | 时间窗口内有变更的文档 |
-| 溯源详情 | TUI、审计 | 某次写入的操作者、模型、时间、提案 |
-| 身份关联 | TUI、agent | 某路径的候选关联与已确认延续，候选项明确标注“未确认” |
-| 待核对写入 | TUI | 状态为待核对的写入意图及其证据 |
-| 过期判断输入 | health | 最近变更时间、最近提交时间、生命周期字段 |
+## Git 如何进入同一棵树
 
-查询只读历史库，不触发 Git 调用；Git 快照过期时返回已有快照并标注刷新时间。
+适配器交付每条路径的一份一致 GitSnapshot，history 在写事务内先按从旧到新的相关提交处理，再更新 refs、current、heads，最后处理工作区链。提交 ID 与路径构成幂等键；重复快照只更新确实改变的锚点或引用。[Git 采集与刷新](git.md#引用变化与刷新) · [core 的整合规则](../mdctrl-core/history.md#53-文件历史与-git-图的映射)
 
-## 6 Git 元数据合并
+- 初次导入已有仓库时，每个改变此文件的提交形成一条 Git 来源 Observation/change，再建 Commit 封装；首次引入为 Created，随后修改为 Modified，删除为 Deleted。限制遍历的查询窗口标截断。
+- 本地已观察到两次编辑并形成一个含两条 change 的 series，提交对应内容时将该 series 节点标 Absorbed/Committed，封装汇总两条 change，引用与头移到封装。此时不再导入一条 Git 修改。未改变该文件的 commit 只更新引用对应的最近文件节点。
+- Merge 保留多个文件父节点，参与链被吸收，其余链标 Abandoned/Superseded；Git 的父提交 ID 另存于 GitAnchor。换分支时未提交链标 Abandoned/BranchSwitch，丢弃修改为 Abandoned/Discarded。改写提交后仅失去引用的旧封装标 Archived/Rewritten，保留仍有引用的节点。
+- 上述节点、状态、吸收边和引用在同一事务发布。提交后发 Integrate 或 Ref；纯元数据刷新通过摘要读取。中断重试整份快照，先前提交的封装不会再次新增 change。
 
-Git 元数据的获取与刷新见 [git.md](git.md)。合并规则（`建议`；“本地历史合并”为技术选型中的待微型验证项，[技术选型 9.4](../../techStack.md#94-验证状态)）：
+## 查询、保留与故障验证
 
-- Git 快照按路径覆盖写入 `git_snapshot`，不改写 `documents` 与 `changes`；
-- 展示“最近变更”时同时提供两类时间：history 的观察时间与 Git 的提交时间，由使用方选择；health 的过期规则使用哪一个，见 [health.md](health.md#2-规则边界)；
-- Git 显示文件未修改而 history 记录了指纹变化：以 history 为准（例如 `git stash` 后恢复、换行转换），不认为冲突；
-- Git 不可用时 `git_snapshot` 为空或保留最后一次快照并标注过期（HIS-4），history 其他功能不受影响（`基线`，[架构 6.3](../../architecture.md#63-文档历史)）。
+`history.summary` 提供当前头、分支头、身份关联及各观察时间；`history.tree` 按 ref、depth、limit 与 cursor 取图窗口。Active 显示有效封装及当前未提交链，Audit 展开被吸收、放弃和归档节点。`history.node` 对封装按吸收边展开 changes；`history.changes` 在指定视图按观察时间、ChangeId 双降序分页，`history.provenance` 单独查写入或撤销。查询固定一次数据库快照，不现场跑 Git。[历史查询与投影](../mdctrl-protocol/domain/history.md#5-查询类型与结果)
 
-## 7 持久化与可重建缓存
+历史读取失败返回 `history.unavailable`；数据库可读但从未出现的路径为 `history.not_found`，找不到节点或溯源分别为 `history.node_not_found`、`history.provenance_not_found`。看到数据库拒写时的旧摘要和 `history.lagged`，可以等 `history.changed` 后重查，单纯刷新 View 不会补出丢失的审计记录。
 
-| 类别 | 内容 | 删除后果 | 恢复方式 |
-| --- | --- | --- | --- |
-| 持久 | `documents`、`changes`、`provenance` | 观察时间与溯源永久丢失 | 只能从备份恢复；可以用扫描与 Git 重新播种，但观察时间会变成“现在” |
-| 派生（在历史库内） | `lifecycle`、`git_snapshot` | 无 | 重新解析、重新读取 Git |
-| 可重建缓存 | `.mdctrl/cache/` 下的索引、媒体 | 无 | 重建 |
+持久历史独立于索引重建。默认按年龄与数量均不裁剪，配置上限只清理允许裁剪的 Audit 记录；维护 Active 链、封装需要的引用及未决意图证据。迁移前备份，打开时检查完整性；损坏时隔离原库、优先恢复一致备份。只能从当前扫描和 Git 重新播种时，先明确报告历史缺失，不把旧观察时间或溯源当作可重建数据，身份不明的临时文件保留。
 
-持久化规则（`建议`）：
+`last_changed_at` 表示观察到内容或状态发生变化的时间。即使系统时钟回拨也不重写旧记录，分页并列项按 ChangeId 排序；毫秒 UTC 时间、Git 的提交时间与本进程 DocumentRevision 各自保留原有语义。Active 查询通过封装包含被吸收的 changes，Audit 还可定位失去引用的旧提交。若历史库无法打开且无法安全恢复持久状态，启动停在恢复步骤；运行中拒写则按前述 Lagged 流程服务。
 
-- **schema 版本**：`meta` 表记录版本；程序启动时比较，较旧则迁移，较新则拒绝启动（`schema_unsupported`）；
-- **迁移前备份**：迁移前复制历史库到 `.mdctrl/history/` 下带时间戳的备份文件，保留最近若干份；
-- **完整性检查**：打开时执行轻量完整性检查；失败时把损坏文件改名保留（不删除），新建空库并重新播种，向 client 报告“历史已重置”，不静默处理（技术选型回退为“历史备份”，[技术选型 7.3](../../techStack.md#73-验证状态)）；
-- **增长控制**：`changes` 只记录指纹变化，纯观察不追加记录；保留策略（时间或条数上限）由 `mdctrl.toml` 的 `[history]` 配置，默认不清理（HIS-6）；
-- **日志模式**：SQLite 的日志模式在 WSL 访问 Windows 盘符路径时的行为需要验证（`待验证`）。
-
-## 8 异常流程
-
-| 情况 | 行为 |
-| --- | --- |
-| 历史库无法打开（权限、锁、损坏） | 损坏：按 §7 重置并报告；权限：server 不启动 |
-| 运行中观察事务失败 | 回滚后重试一次；仍失败则报告历史滞后并安排对账。阅读与索引继续使用 workspace 的新快照 |
-| 文件读取失败导致无法计算指纹 | 状态改为“不可访问”，不记录变更，记录扫描警告 |
-| 扫描失败区域内的已知文档 | 状态改为“不可访问”，不记为删除 |
-| 重命名识别不确定 | 按删除 + 新建记录，最多记录候选关联，不迁移历史 |
-| 写入后提交历史失败 | 文档已写入，历史保留“意图”；下次对账归因（§4） |
-| 未完成意图对账时指纹既非基准也非预期 | 意图转为待核对，变更不归因，向 client 报告 |
-| 历史库所在磁盘空间不足 | 暂停追加观察；能读取的正文继续刷新。若索引也无法写入，查询标明旧索引滞后，无可读索引时报告不可用 |
-
-## 9 模块接口
-
-| 方向 | 接口（示意） | 说明 |
-| --- | --- | --- |
-| workspace → history | `observe(path, fingerprint, source)` | 扫描、对账、监听都走这一入口 |
-| 写入路径 → history | `begin_write(intent)` / `commit_write(intent_id, new_fingerprint)` | 写入意图与提交 |
-| git → history | `apply_git_snapshot(entries)` | 批量覆盖派生表 |
-| history → kernel | 事件“文档历史已变化”“文档已变化” | 供 index、health、session 订阅 |
-| view、health、agent → history | 第 5 节的查询 | 只读 |
-
-## 10 关键取舍
-
-- **只存元数据不存正文**：遵守基线，历史库小且不复制敏感内容；代价是 Git 缺失时无法提供内容差异。
-- **原始字节指纹**：版本检查精确；代价是只改换行的变更也会被记为修改。
-- **写入意图两阶段**：崩溃后仍能归因；代价是多一次事务。
-- **不按指纹迁移历史**：避免把首次发现时间与溯源错误归给无关文件；代价是真实重命名在没有额外依据时会显示为删除 + 新建，只附候选提示。
-- **扫描失败不等于删除**：避免权限或临时故障造成虚假删除；代价是需要维护“不可访问”状态。
-- **派生数据放进历史库**：查询简单；代价是需要明确区分可清空的表与必须备份的表。
-
-## 11 验证方法
-
-| 项目 | 方法 |
-| --- | --- |
-| schema 与查询性能 | 微型验证：1 万篇文档、10 万条变更下的查询延迟与库体积（对应技术选型“文档历史 schema 待微型验证”） |
-| 身份关联 | 真实重命名（`mv`、编辑器、`git mv`）只产生候选关联；重复模板（删除模板 A、从另一模板复制出同内容 B）、多个同内容文件同时新建、删除与复制同时发生，都不迁移历史，多候选时不选择任何一个 |
-| 写入意图归因 | 故障注入：在替换后、提交前终止进程，重启后归因为已提交；在替换前终止，归为已放弃；终止后再注入外部修改，归为待核对 |
-| 运行中历史库拒写 | 外部保存后 TUI 读到新正文，可写的索引更新搜索结果，历史查询提示滞后；恢复后重复对账不重复记账。另令 server 写入意图登记失败，验证无临时文件、原文不变 |
-| 对账 | 离线修改、删除、新增文件后启动，检查来源与时间 |
-| 不完整扫描 | 目录权限失败时，其下已知文档变为“不可访问”而非删除；权限恢复后状态恢复且不产生虚假变更 |
-| 损坏恢复 | 人为截断数据库文件，检查改名保留、重置与报告 |
-| Git 缺失 | 在非 Git 目录与无 `git` 可执行文件的环境运行 |
-
-## 12 待确认事项
-
-- **HIS-1**（`field`）：core 的文档身份是否只用路径？是否预留 frontmatter id 等稳定标识？身份延续（“B 延续自 A”）在 core 模型中如何表达？history 只在 §3.1 列出的依据下确认延续。
-- **HIS-2**（三人）：内容指纹的哈希算法与对应依赖（需新增依赖确认）。
-- **HIS-3**（`ylgd0915`）：`lifecycle`、`git_snapshot` 放在历史库还是放在 `cache/`。放在 `cache/` 更符合“可重建”的分类，代价是查询需要跨库。
-- **HIS-4**（`ylgd0915`）：Git 变得不可用时，是清空 `git_snapshot` 还是保留并标注过期。建议保留并标注。
-- **HIS-5**（`ylgd0915`）：经 server 写入时生成的 diff 是否持久保存到历史库？保存有助于 Git 缺失时回看，但会在本地复制正文片段。建议默认不保存，可配置。
-- **HIS-6**（三人）：历史保留策略的默认值。
+实现期用一万条路径、十万条 change 测量摘要、分页、库体积；在各事务提交前后注入断电／拒写，分别验证回滚和重复恢复。另测删除后同内容恢复、多个同指纹模板、切换分支与 amend。Linux 与 WSL 挂载盘分别验证 SQLite 日志、备份及复原；不能保证一致恢复的组合禁用对应日志策略或拒绝写入。

@@ -1,391 +1,101 @@
-# mdctrl-server 技术文档
+# mdctrl-server 技术设计
 
-> 文档状态：草案 · 最后复核：2026-11-22
+> 文档状态：已确认 · 最后复核：2026-12-10
 
-> server 是 mdctrl 唯一的文档状态所有者：它装配 kernel、services、hosts 与 transport，把工作区变化转换成事件与视图。
+server 是工作区的组合根。它持有领域状态，执行文件与数据库操作，调度 render、services 与外部 hosts，并把提交结果投影成 client 可读取的响应与订阅事件。本目录描述实现目标；当前 Rust crate 仍是 scaffold。共享契约以 foundation 定稿的 architecture、protocol、core 与 render 文档为准。[服务器组成](../../architecture.md#5-服务器组成) · [服务原语与跨域流程](../mdctrl-protocol/domain.md#5-跨域流程)
 
-**相关文档**：[架构](../../architecture.md) · [技术选型](../../techStack.md) · [开发模式](../../devMode.md) · [开发计划](../../devPlan.md) · [待确认事项](open-questions.md)
+## 模块与状态所有权
 
-**目录**
-
-- [1 定位与当前状态](#1-定位与当前状态)
-  - [1.1 当前实现](#11-当前实现)
-  - [1.2 陈述标记](#12-陈述标记)
-- [2 职责与非职责](#2-职责与非职责)
-- [3 组合根与装配](#3-组合根与装配)
-  - [3.1 装配结构](#31-装配结构)
-  - [3.2 内部模块划分](#32-内部模块划分)
-  - [3.3 注册与分发](#33-注册与分发)
-- [4 状态所有权](#4-状态所有权)
-- [5 与其他 crate 的边界](#5-与其他-crate-的边界)
-- [6 并发模型](#6-并发模型)
-- [7 主要数据流](#7-主要数据流)
-- [8 启动与关闭](#8-启动与关闭)
-  - [8.1 启动](#81-启动)
-  - [8.2 关闭](#82-关闭)
-  - [8.3 异常退出后的恢复](#83-异常退出后的恢复)
-  - [8.4 验证场景](#84-验证场景)
-- [9 错误模型](#9-错误模型)
-- [10 阶段对应](#10-阶段对应)
-- [11 文档索引](#11-文档索引)
-- [12 待确认事项](#12-待确认事项)
-
-## 1 定位与当前状态
-
-`mdctrl-server` 是[架构 5.4](../../architecture.md#54-server) 定义的组合根，承载 workspace store、history service、内置 services、hosts 与传输层。本文档目录把总体架构细化到 server 内部模块，服务后续实现、协作与评审。总体结构、核心概念与部署形态以[架构](../../architecture.md)为准，本文只补充 server 层需要的细节，不重复基线内容。
-
-### 1.1 当前实现
-
-截至最后复核日期，仓库中 server 的实际实现只有：
-
-- `crates/mdctrl-server/src/lib.rs` 的模块级文档注释 `Server composition for mdctrl services, hosts, and transport.`；
-- `crates/mdctrl-server/Cargo.toml` 声明依赖 `mdctrl-core`、`mdctrl-render`、`mdctrl-protocol`，与 [AGENTS.md](../../../AGENTS.md) 的依赖表一致。
-
-server 没有公共 API、类型、外部依赖或测试；`mdctrl-cli` 只提供 `--version` 与 `--help`，尚未调用 server。本目录描述的所有运行时行为都属于设计，**没有任何能力已实现或已验证**。
-
-### 1.2 陈述标记
-
-为区分事实与设计，各文档在表格与小节中使用以下标记：
-
-| 标记 | 含义 | 约束力 |
+| 主题与负责人 | server 持有什么 | 实现入口 |
 | --- | --- | --- |
-| `已实现` | 仓库代码当前具备的行为 | 事实 |
-| `基线` | [架构](../../architecture.md)或[技术选型](../../techStack.md)已确认的结论 | 修改需按基线文档流程 |
-| `建议` | 本目录提出的接口形状、状态机、字段或存储结构 | 待评审，**不是公共契约** |
-| `待验证` | 需要微型验证或集成验证才能确定的技术方案 | 结论未定，保留回退 |
+| 工作区与 Document · ylgd0915 | 锁、配置快照、文档清单、扫描覆盖、当前可读版本、元数据与监听队列。正文的事实来源是工作区文件。 | [发现、观察与整篇解析](workspace.md) |
+| History · ylgd0915 | 持久的路径历史树、节点与变化、引用、身份关联、写入意图与溯源 | [观察事务与恢复](history.md) |
+| 写入 · ylgd0915 | 工作区内存中的提案、稳定 owner、短期写门与有界撤销缓存；已进入落位流程的写入意图、差异档案与结算证据持久化（与意图同存 `history.db`，由 write 独占读写） | [审批、部分写入与撤销](write-path.md) |
+| Index／health · ylgd0915 | 独立可重建的全文与链接图库、单一索引写入者；健康检查按请求读取证据 | [重建与搜索](index.md) · [覆盖与报告](health.md) |
+| Git · ylgd0915 | 出站采集任务；History 持有整合结果，Agent 的按需差异留在本次运行 | [Git 快照](git.md) |
+| View／media · ylgd0915／field | server 缓存 DocModel、DocLayout；media 持有产物缓存、依赖及关注者。client 负责终端栅格化。 | [View 装配](#view-装配与缓存) · [媒体](media.md) |
+| Agent／MCP · ylgd0915 | 工作流、上下文与发起会话内的报告；MCP host 将外部只读访问映射为服务调用 | [Agent 与 MCP](agent-mcp.md) |
+| Plugin · silkage15 | 本机授予能力、进程、动态注册句柄与故障状态 | [插件宿主](plugin.md) |
+| Transport · silkage15 | 握手、会话绑定、请求／幂等／Job 表、事件订阅和有界队列 | [传输与会话](transport.md) |
 
-未加标记的叙述默认是 `建议`。引用技术选型中的版本号时，均指 [techStack.md](../../techStack.md) 2026-11-09 复核记录的桌面核查结论，不代表当前最新版本；引入依赖前需要重新核查，并按 [AGENTS.md](../../../AGENTS.md) 获得人工确认。
+client 独占编辑缓冲、未保存的修改、焦点、滚动、选择、窗格、终端 Cell Grid 与请求代次；保存时提交完整新内容及基准。server 持有握手的终端能力快照，按每次请求的视口计算结果。终端变窄或编辑缓冲改变本身都不推进文档历史。[架构状态所有权](../../architecture.md#7-状态所有权)
 
-## 2 职责与非职责
-
-| 职责 | 说明 | 详见 |
-| --- | --- | --- |
-| 工作区 | 根目录识别、配置加载、`.mdctrl/` 管理、锁、扫描、路径校验 | [workspace.md](workspace.md) |
-| 文档历史 | 观察记录、内容指纹、变更来源与溯源、Git 元数据合并 | [history.md](history.md) |
-| 索引与查询 | 全文索引、链接图、文件名查找、增量更新与重建 | [index.md](index.md) |
-| 健康检查 | 断链、孤立、过期、缺失元数据规则与结果 | [health.md](health.md) |
-| Git 元数据 | 读取与刷新，Git 缺失时降级 | [git.md](git.md) |
-| 写入路径 | 编辑提案、diff、审批、版本检查、原子写入 | [write-path.md](write-path.md) |
-| Agent / MCP | agent host、provider、工作流、MCP host | [agent-mcp.md](agent-mcp.md) |
-| 媒体 | 公式、Mermaid、图片的后台生成、缓存与降级 | [media.md](media.md) |
-| 插件 | manifest、权限、进程生命周期与故障隔离 | [plugin.md](plugin.md) |
-| 传输与会话 | embedded / daemon 传输、会话、连接生命周期 | [transport.md](transport.md) |
-| 视图装配 | 调用 render 生成布局，组合语义 token、媒体引用与诊断形成 View | 本文 [§5](#5-与其他-crate-的边界) |
-
-非职责：
-
-- **终端栅格化、焦点、滚动、选择、键位、主题选择**：client 负责（[架构 7](../../architecture.md#7-状态所有权)）；
-- **Markdown 解析与布局算法**：`mdctrl-render` 负责，server 只调用并缓存结果；
-- **协议类型定义**：只放在 `mdctrl-protocol`，server 不定义对外消息类型；
-- **领域类型与总线机制**：`mdctrl-core`（kernel）定义，server 使用；
-- **命令行参数、退出码与输出格式**：`mdctrl-cli` 负责，server 提供结构化结果与错误类别；
-- **Git 写操作**（提交、切换分支、合并）：不在 server 范围内；
-- **操作系统级沙箱**：插件与外部渲染器只做进程隔离与接口权限校验，见 [plugin.md](plugin.md#4-能力与权限)。
-
-## 3 组合根与装配
-
-### 3.1 装配结构
-
-组合根负责“按顺序构造、按依赖注入、按逆序关闭”。kernel 是唯一的注册中心；services 与 hosts 只通过 kernel 的命令总线、事件总线与查询接口互相访问，避免模块之间形成隐式依赖。
+## 装配与分派
 
 ```mermaid
-flowchart TB
-  subgraph Root[组合根 server]
-    Boot[bootstrap]
-    subgraph Kernel[kernel：mdctrl-core]
-      Bus[命令/事件总线]
-      Reg[服务注册]
-    end
-    subgraph State[状态层]
-      WS[workspace store]
-      HS[history service]
-      WP[写入路径]
-    end
-    subgraph Services[services]
-      Render[render 适配]
-      Index[index]
-      Health[health]
-      Git[git]
-      Media[media]
-    end
-    subgraph Hosts[hosts]
-      PH[plugin host]
-      AH[agent host]
-      MH[MCP host]
-    end
-    Sess[会话管理]
-    Tr[transport]
-  end
-  Boot --> Kernel
-  Boot --> State
-  Boot --> Services
-  Boot --> Hosts
-  Boot --> Tr
-  Tr --> Sess --> Bus
-  State --- Bus
-  Services --- Bus
-  Hosts --- Bus
+flowchart LR
+  T[transport 或入站 host] --> P[会话、能力与 policy]
+  P --> B[core Bus]
+  B --> S[service handler]
+  S --> C[状态或存储提交]
+  C --> E[BusEvent]
+  E --> Q[按 scope 投递协议 Event]
+  S --> R[Reply 投影]
 ```
 
-装配顺序（`建议`）：
+组合根依次准备 workspace 与锁、打开持久库并恢复意图、构造 core Bus 和注册表、注册 Workspace／Document／History 和写入处理器；随后注入 render 适配、index、health、git、media 的依赖，再注册 plugin、Agent 与 MCP hosts。内置注册冲突导致启动失败；单插件动态注册失败只影响该插件。后台任务和 transport 最后接入。[core 的服务注册与分派](../mdctrl-core/bus.md#4-分派)
 
-1. workspace：识别根目录、加载配置、获取锁（失败即终止，不初始化其他模块）；
-2. history：打开历史库，检查 schema，恢复未完成意图并识别待保留的证据（§8.3）；
-3. kernel：创建总线与注册表；
-4. 状态层与写入路径注册到 kernel；
-5. services 注册：render 适配、index、health、git、media；
-6. hosts 注册：plugin host、agent host、MCP host，进程与网络资源延迟启动；
-7. 后台任务：先建立文件监听并缓冲事件，再初始扫描与历史对账，然后处理缓冲事件，最后索引增量更新；Git 探测并行（交接规则见 [workspace 5](workspace.md#5-生命周期)）；
-8. transport 开始接受连接或建立进程内通道。
+以 User 审批为例，transport 解出 Request，按会话、原语目录、大小与能力检查，写入者再次校验审批角色、目标和提案状态。server 将原语映射为同步 BusCommand，由唯一处理器串行应用选中差异。长 I/O 通过有界任务传回结果，在提交点复核版本；查询以 BusQuery 读不可变快照。Job 则先登记任务并返回 Accepted，不能占用分派线程等外部进程结束。
 
-### 3.2 内部模块划分
+提交后 handler 发布 BusEvent，总线按注册顺序通知订阅者；需要更新索引、复查健康等后续命令在本轮分派后调度。server 另将事件投影为协议 topic、scope 和载荷，过滤后进入各会话的队列。回复按原 RequestId 和 generation 路由。事件处理器出错记诊断，不回滚已经提交的文件或事务。磁盘与历史分开提交时使用 `document.changed.history_state` 揭示滞后。[写入交接](write-path.md#写门内的提交顺序) · [运行时表](transport.md#运行时表与取消)
 
-index、health、git、media、plugin、agent、MCP 先作为 server 内部模块（`基线`，[架构 12](../../architecture.md#12-模块与-crate)）。Rust 模块划分与 owner（`建议`，owner 来自 [devPlan 6.1](../../devPlan.md#61-crate-主责)）：
+### 执行线程与后续任务
 
-| 模块（建议路径） | 内容 | owner |
+| 执行者 | 可并发的工作 | 回到串行边界的时机 |
 | --- | --- | --- |
-| `bootstrap` | 组合根、装配顺序、关闭流程 | `ylgd0915` |
-| `workspace` | 根目录、配置、锁、扫描、监听、路径校验 | `ylgd0915` |
-| `history` | 历史库、观察记录、溯源、Git 元数据合并 | `ylgd0915` |
-| `write` | 提案、diff、审批、版本检查、原子写入 | `ylgd0915` |
-| `view` | 调用 render、组合 View、布局缓存 | `ylgd0915`（与 `field` 协商 View 形状） |
-| `index` | 全文索引、链接图、文件名查找 | `ylgd0915` |
-| `health` | 规则与结果 | `ylgd0915` |
-| `git` | Git CLI 适配 | `ylgd0915` |
-| `media` | 媒体任务、缓存、降级 | `field` |
-| `plugin` | plugin host | `silkage15` |
-| `agent`、`mcp` | agent host、provider、MCP host | `ylgd0915` |
-| `transport`、`session` | 传输、会话、连接生命周期 | `silkage15` |
+| 接入与 Bus 分派 | 解码、校验、在独立快照上读查询 | 串行注册、注销和调度变更；同步事件订阅者只入队后续工作 |
+| workspace、history 与 write | 监听先缓冲路径，解析 worker 只读取固定源码 | 同路径接受观察时丢弃过期结果，历史写入者按序提交；写门覆盖最终复核和结算尝试 |
+| index 与 media | 有界构建与生成，读者可继续使用上次已发布的库和描述符 | 索引写入者校验并切换可读版本；媒体按产物键安装，发布前复核引用 |
+| 外部 hosts | 插件管道、provider 流、MCP 或本地 IPC 使用各自 I/O 队列 | 任何提案或对工作区的修改都要重新进入授权与提交路径 |
 
-模块对外只暴露 crate 内可见（`pub(crate)`）接口；`mdctrl-server` 的公共 API 预计只有“启动 embedded server / 启动 daemon / 获取 client 端通道”几个入口，具体形状属于公共 API 变更，需要人工确认（SRV-2）。
+每个 worker 带回启动时的输入版本、资源键或实例标识；服务所有者复核后才接受结果。这样可以分别取消某个会话的等待、释放该会话的临时材料，并让已进入提交阶段的操作继续收尾。
 
-### 3.3 注册与分发
+## View 装配与缓存
 
-- client 的 command / query 经 transport 解码、会话校验后进入 kernel 总线，由注册的处理者执行；
-- services 与 hosts 发布内部事件（如“文档已变化”“索引已更新”），会话管理按订阅主题转换为协议 event 推送给 client；
-- 插件命令与内置命令注册到同一总线（`基线`，[devPlan 4.4](../../devPlan.md#44-mvp4-扩展与自动化)），命名空间规则见 [plugin.md](plugin.md#10-命令总线)；
-- 总线的类型与注册机制由 `mdctrl-core` 定义（foundation，Issue #2），server 只约定“谁注册什么”。
-
-## 4 状态所有权
-
-在[架构 7](../../architecture.md#7-状态所有权)的基础上细化到 server 内部模块，并标注持久化类别：
-
-| 状态 | 内部所有者 | 持久化类别 | 位置（建议） |
-| --- | --- | --- | --- |
-| 文档正文 | 工作区文件（事实来源） | 用户文件 | 工作区内 `.md` 文件 |
-| 工作区根、配置快照 | workspace | 内存（来源是配置文件） | — |
-| 文档清单、指纹快照 | workspace | 内存，可由扫描重建 | — |
-| 文档历史与溯源 | history | **持久、不可完全重建** | `.mdctrl/history/` |
-| Git 元数据快照 | git → history | 可重建 | `.mdctrl/history/`（派生表） |
-| 全文索引、链接图 | index | 可重建缓存 | `.mdctrl/cache/` |
-| 健康结果 | health | 内存，可重建 | — |
-| 媒体资源 | media | 可重建缓存 | `.mdctrl/cache/media/` |
-| 媒体资源依赖（本地图片 → 引用文档） | media | 内存，可由重新解析重建 | — |
-| 布局缓存 | view | 内存，按版本、视口、主题失效 | — |
-| 待审批提案 | write | 内存（是否持久化见 WR-3） | — |
-| 工作区会话 | session | 内存；可选持久化 | `.mdctrl/sessions/` |
-| 插件运行状态 | plugin host | 内存 | — |
-| agent 运行状态 | agent host | 内存 | — |
-| 焦点、滚动、选择、输入组合、窗格布局 | client | client 自行决定 | — |
-| 终端能力、Cell Grid | client | — | — |
-
-原则：
-
-- 每类状态只有一个写入者；其他模块通过查询或事件获取；
-- “可重建”的状态可以随时删除，server 在下次启动或显式命令时重建；“持久”状态删除即丢失信息，需要备份与迁移策略（见 [history.md](history.md#7-持久化与可重建缓存)）；
-- client 发来的视口与终端能力是请求参数，server 不长期持有视图状态。
-
-## 5 与其他 crate 的边界
-
-| crate | server 使用什么 | server 提供什么 | 对接点（负责方） |
-| --- | --- | --- | --- |
-| `mdctrl-protocol` | command / query / event / view / 错误类型、握手与能力协商 | — | 错误类别、索引状态、健康结果、提案与 diff 的消息形状（`field` 定义，server 提需求） |
-| `mdctrl-core` | 工作区模型、文档身份、元数据、生命周期、历史模型、配置模型、总线与注册 | 运行时实例与持久化 | workspace/history 领域语义（`ylgd0915` 参与 Issue #2） |
-| `mdctrl-render` | 解析、文档模型、布局树、源位置 | 文档文本、视口、主题 token 集 | 索引所需的纯文本/标题/链接/锚点抽取，媒体节点标识（`field`） |
-| `mdctrl-tui` | 不依赖 | 通过协议提供 View、事件、搜索与健康结果 | 搜索、健康、跳转界面（`ylgd0915` 参与 Issue #4） |
-| `mdctrl-cli` | 不依赖（cli 依赖 server） | 启动入口、结构化结果、错误类别 | `check` / `index` 数据命令、退出码映射（`ylgd0915` 参与 Issue #4） |
-
-边界规则：
-
-- server 不依赖 `mdctrl-tui` 与 `mdctrl-cli`，依赖方向保持 [AGENTS.md](../../../AGENTS.md) 规定的单向无环；
-- 对 client 的所有输出都经过协议类型，即使在 embedded 形态下也不暴露 server 内部类型；
-- PR #5（clients 文档草案，尚未合并）提出的 `check` 结果字段、规则 id、索引状态、`index_busy`、View 请求代次 `generation` 与 `latest` / `exact` 请求模式等候选契约，本目录在 [health.md](health.md)、[index.md](index.md)、[transport.md](transport.md) 中按同一方向设计，待 PR #5 与本文双方评审后统一固化到 protocol；
-- 请求代次 `generation`（client 管理）、文档版本（server 管理）、索引版本（server 管理）是三个独立的概念，定义见 [transport 6](transport.md#6-请求与响应)。
-
-## 6 并发模型
-
-[AGENTS.md](../../../AGENTS.md) 与[技术选型 3.2](../../techStack.md#32-并发与错误)确定：核心路径使用线程与 channel，渲染与输入路径同步，异步集中在网络、流式输出与 Agent/MCP（`基线`）。server 内部落实为（`建议`）：
-
-| 执行单元 | 内容 | 形式 |
+| 输入变化 | server 的动作 | 可复用的结果 |
 | --- | --- | --- |
-| 分发循环 | 接收 command / query，串行处理状态变更，查询可并发读快照 | 专用线程 |
-| 写入者 | 所有文档写入与历史提交串行执行 | 分发循环内或专用线程 |
-| 扫描 / 监听 | 初始扫描、`notify` 事件去抖 | 后台线程 |
-| 索引写入者 | 单一索引写线程，避免 SQLite 写冲突 | 后台线程 |
-| 媒体任务池 | 有界线程池 + 外部子进程 | 后台线程 |
-| 插件 I/O | 每个插件一组读写线程，或共享异步运行时 | 待 `silkage15` 决定（PLG-6） |
-| Agent / MCP / daemon 传输 | 网络与流式 I/O | 异步运行时，限定在这些模块 |
+| 打开、保存或外部变化 | workspace 校验、读原始快照，按文档版本、parser 版本和解析选项查 DocModel。缺失时整篇 parse 和构模，完成时复核最新目标，过期模型与诊断丢弃。 | 同版源码／SourceMap、标题与链接抽取可供索引及多会话共享 |
+| parser／解析选项变更 | 更换模型键，连同旧布局失效。标签注册表变化单独重新校验元数据。 | 磁盘未变则指纹不变 |
+| 宽度改变 | 按 DocModelKey + width 查或建整篇 DocLayout，包括断行、媒体占位与 SourceIndex。后台结果只用于所带模型与宽度。 | 原 DocModel，其他会话相同宽度的有效布局 |
+| 滚动、翻页、高度变化 | 同宽度只对布局切片。传源码定位时 server 用 SourceIndex 选实际起点。 | 布局、解析和媒体产物 |
+| 主题变化、媒体完成、索引或健康变化 | 更新主题相关资源或链接、诊断投影；固定媒体区域替换，普通文本不重新折行。 | 同版同宽 DocLayout |
 
-关键约束：
+`document.view` 省略 version 取 latest，有 version 仅匹配指纹；失配返回 `document.version_mismatch` 和当前版本。render 将选定视口切成 RenderView，server 再装配 protocol View：保留 BlockId、样式 token、修饰、显示宽度与源码范围，空白行投影为空文本行；从 LinkId 解析 ViewLink，从 MediaId 绑定 ResourceId，合并本版视口内诊断。带位置的 health finding 可作行内诊断，无源码位置的文档级诊断仅随起始页返回。成功查看由 server 另调度一次历史观察，保持查询处理器只读。client 收到响应按代次和请求上下文判定是否仍适用，并栅格化；订阅事件提示重取 View。[布局缓存](../mdctrl-render/layout.md#10-缓存与调度) · [视口切片](../mdctrl-render/view.md#3-视口切片) · [中文跳转与旧媒体](media.md#窄终端中文命中与旧媒体任务)
 
-- 文档版本检查与写入必须在同一个串行写入者中完成，避免 server 内部的其他写入在检查后抢先；外部进程（编辑器、Git）的写入不受该约束，残余竞争窗口与处理见 [write-path 6](write-path.md#6-版本检查与冲突)；
-- 工作区锁的释放以所有写入者确认停止为前提，见 [§8.2](#82-关闭)；
-- 后台任务不持有对状态层的可变引用，通过消息提交结果；
-- 引入异步运行时属于新增依赖，需要人工确认（SRV-3）。
-
-## 7 主要数据流
-
-| 流程 | 主线 | 详见 |
-| --- | --- | --- |
-| 打开并阅读 | client `open(path, viewport, caps)` → 路径校验 → 读取快照 → 记录观察 → render 布局 → 组合 View（媒体占位）→ client 栅格化 | [架构 13.1](../../architecture.md#131-打开并阅读文档)、[media.md](media.md#3-处理流程) |
-| 文件变化刷新 | 监听 → workspace 确认新快照 → 尝试记录历史 → 通知阅读会话并更新索引 → 健康结果失效；历史拒写时提示滞后 | [index.md](index.md#4-增量更新与刷新流程) |
-| 编辑与写入 | 提案 → diff → 审批 → 版本检查 → 原子写入 → 历史与溯源 → 广播 | [write-path.md](write-path.md) |
-| 搜索 | query → index → 结果（含索引版本与截断标记） | [index.md](index.md#5-查询) |
-| 体检 | `check` / 健康面板 → health 读取链接图、元数据、历史 → 结果 | [health.md](health.md) |
-| Agent | 工作流 → 只读工具读取上下文 → provider → 报告或提案 | [agent-mcp.md](agent-mcp.md) |
-| 插件 | 命令总线 → plugin host → 插件进程 → 结构化视图或提案 | [plugin.md](plugin.md) |
-
-## 8 启动与关闭
-
-### 8.1 启动
+## 启动与关闭
 
 ```mermaid
 sequenceDiagram
-  participant C as Client 入口
-  participant B as bootstrap
-  participant W as workspace
-  participant H as history
-  participant K as kernel/services/hosts
-  participant BG as 后台任务
+  participant W as 工作区
+  participant B as 组合根
   participant T as transport
-  C->>B: start(mode, start_dir)
-  B->>W: 识别根目录、加载配置
-  B->>W: 获取 .mdctrl/lock
-  alt 锁被占用
-    W-->>B: WorkspaceLocked(holder)
-    B-->>C: 返回持有者信息（连接 daemon 或报错）
-  end
-  B->>H: 打开历史库、检查 schema
-  B->>H: 识别未完成意图与待核对证据，再清理已确认的残留
-  B->>K: 创建 kernel，注册 services 与 hosts
-  B->>T: 建立通道 / 开始监听
-  T-->>C: 握手完成，server 可服务
-  B->>BG: 建立监听（缓冲）→ 初始扫描与历史对账 → 处理缓冲事件 → 索引增量更新；Git 探测
-  BG-->>C: 索引状态、扫描进度事件
+  B->>W: 发现根、取得锁、补全或迁移、加载有效配置
+  B->>W: 打开库，恢复意图并保护证据
+  B->>B: 构造并注册 services 和 hosts
+  B->>W: 建立监听缓冲（失败则启用校准），启动初扫
+  B->>T: 开放通道或发布本地端点
+  T-->>T: hello 后会话可服务
+  W-->>B: 初扫结束，重放缓冲，索引追赶
 ```
 
-要点（`建议`）：
+握手所需的是可服务的根、已完成恢复交接的状态层、注册好的 handlers 与可接收变化的监听／轮询安排。按路径打开不必等待全库索引；文件列表回传扫描完整性，缺索引的查询返回 `index.unavailable`。Git 探测在后台，插件进程、provider 与媒体工具按需启动。启动失败按已构造资源逆序退出，最后释放锁。
 
-- 锁获取在任何写操作之前，失败时不改动 `.mdctrl/` 中的任何文件；
-- 握手完成即可服务“按路径打开文档”，不等待初始扫描与索引；索引未就绪时搜索返回明确状态（见 [index.md](index.md#6-重建与状态)）；
-- 插件进程、provider 连接与外部渲染器延迟到首次使用时启动，符合[技术选型 3.3](../../techStack.md#33-构建与依赖) 的延迟初始化策略；
-- 启动失败按 [§9](#9-错误模型) 归类，CLI 据此映射退出码。
+关闭有两个不同的等待点。先停止接入与新命令，进入排空，发 `runtime.session_closing`，取消查询、扫描、尚未提交的任务并交接已开始的操作。再等待所有仍能修改工作区、历史、索引或缓存的线程返回、事务结束，回收插件与媒体进程树。对纯只读且已撤销提交权的外部等待可丢弃迟到结果。最后刷新可提交的观察、关闭数据库、注销服务、删除本实例端点，**最后释放工作区锁**。
 
-### 8.2 关闭
+排空超时要记录仍在何处阻塞，保留其数据库和锁。取消信号或超时本身都不是线程退出的证据；如需强制退出，终止整个持锁进程。重启持锁后先做数据库恢复、加载未决意图并标出关联的同目录临时文件、被替换对象等证据，再清理可证明属于旧实例的无关临时库和媒体半成品。文件名前缀、意图库损坏或不可读均不足以证明可以删除。[写入恢复判定](write-path.md#两个差异块只采纳一个)
 
-**核心约束**：工作区锁只能在“所有写入者已确认停止”或“整个持锁进程已终止”之后释放。否则新 server 可能在旧写入线程仍在运行时获得锁，破坏单写入者原则。发出取消、等待超时都**不等于**任务已经停止；只有线程已返回（join 完成）、子进程已退出并被回收，才算停止。
+## 错误与诊断
 
-关闭时把任务分为两类（`建议`）：
-
-| 类别 | 内容 | 关闭方式 |
+| 现场结果 | server 如何投影 | 调用者如何判断 |
 | --- | --- | --- |
-| 可取消任务 | 查询、扫描、未提交的索引事务、媒体渲染、Git 刷新、provider 请求、插件请求 | 发出取消，等待确认退出；事务回滚，子进程终止并回收 |
-| 写入者 | 已进入提交阶段的文档写入（从最终复核到 history 提交，见 [write-path 7](write-path.md#7-原子写入)）；历史库、索引库的事务提交；媒体缓存与临时文件写入 | 不中途打断，等待完成 |
+| 操作失败，core 返回非空 ErrorReport | 第一条为 primary ErrorInfo，后续按原序放 `details.related`，各自按协议码填 retryable。英文技术 message、可选 hint 和脱敏的相对路径进入 `Reply.error`，`ok=false`。 | 按 code 和 retryable 处理，例如路径越界 `path.rejected`，历史读失败 `history.unavailable`。CLI 自行映射文案与退出状态。 |
+| 操作可完成但材料滞后 | 返回可用 `Reply.data`，独立的 `Reply.warnings` 放 `history.lagged` 等警告。业务结论（如有健康发现）仍在 data。 | 区分可重查的数据缺口与请求失败；warnings 可随成功或失败返回。 |
+| 局部解析、显示、后台或注册故障 | 带源码位置的渲染问题进 ViewDiagnostic；事件处理器故障写入结构化诊断，Bus 注册错误在启动或 plugin.doctor 可见，Bus 的内部错误名不进入 wire。 | 可以继续读可用部分；外部 MCP／插件由 host 转成其协议错误并保留 mdctrl code。 |
 
-关闭按装配的逆序执行（`建议`）：
+日志在本地 `.mdctrl/logs/`，不带密钥、提示词、正文、完整环境或外部绝对路径。[core 错误汇报](../mdctrl-core/error.md#6-汇报与-external-port) · [Reply 与 Warning](../mdctrl-protocol/base.md#7-结果错误与警告)
 
-1. transport 停止接受新连接与新请求，向所有会话推送“server 即将关闭”事件；
-2. 写入路径进入排空：拒绝新的审批与应用请求；已批准但尚未进入提交阶段的提案不再开始，保持原状态（是否持久化见 WR-3）；
-3. 对可取消任务发出取消，等待确认退出；
-4. plugin host 发送关闭请求，宽限期后终止插件进程树并等待回收；媒体渲染子进程同样终止并回收；agent host 取消 provider 请求；
-5. 等待所有写入者完成，提交历史库中的待写观察；
-6. 写入者全部确认停止后，关闭数据库连接；
-7. 删除端点信息，释放 `.mdctrl/lock`（锁守卫最后释放）。
+## 阶段与集成验证
 
-**排空超时**（写入者或不响应取消的写入类任务在超时内未停止，例如磁盘或网络文件系统挂起）：
+MVP1 对接工作区、基础历史、布局、索引与 embedded 阅读；MVP2 加健康、Git、有限媒体、Agent 分析审阅与只读 MCP；MVP3 接入编辑审批、撤销与 Agent 写作；MVP4 加插件；MVP5 验证性能和恢复。daemon 是可选部署形态，其实现排期由阶段计划决定。核心分派和渲染同步，网络、流式与 Agent/MCP I/O 在边界内调度。此设计不固定新增 Rust 公共入口、异步运行时或第三方依赖。[阶段计划](../../devPlan.md#4-五个-mvp)
 
-- server **不释放锁**，也不关闭仍被写入者使用的数据库连接；向 client 报告“关闭被写入阻塞”，并记录阻塞任务；
-- 不允许在进程内跳过仍在运行的写入线程、先释放锁；
-- 唯一安全的后续手段是**终止整个持锁进程**：embedded 形态下即 client 进程退出；daemon 形态下由进程退出、第二次中断信号或用户/服务管理器终止（[transport 9](transport.md#9-daemon)）。进程终止后，同进程的所有写入线程随之结束，操作系统释放锁；
-- 进程被终止时正在进行的写入可能留下中间状态，恢复边界见 [§8.3](#83-异常退出后的恢复)：只保证不出现两个并发写入者、文档要么是旧内容要么是新内容，不保证该次写入完成。
-
-只读且不写工作区或 `.mdctrl/` 的任务（如等待 provider 响应的线程）超时未退出时，记录日志即可，不阻止释放锁；但它们在进程内持有的结果不再被提交。
-
-### 8.3 异常退出后的恢复
-
-进程崩溃或被终止时，操作系统释放文件锁（`fd-lock` 基于操作系统文件锁，见 [workspace.md](workspace.md#6-锁与单写入者)）。下次启动时：
-
-1. 获取工作区锁并打开历史库，完成 SQLite 事务恢复。加载未完成及待核对的意图，先标识它们关联的临时文件和证据，再按[历史对账规则](history.md#4-更新流程)核对目标。已经进入待核对状态的证据保留到人工核对结束。
-2. 只清理能确认属于已终止实例、且与未决意图无关的临时文件，包括同目录的写入残留、索引临时库与媒体半成品。文件名前缀不足以证明归属；意图库无法读取、刚因损坏重建或归属不明时，保留可疑文件并报告。
-3. 完成工作区扫描，将其余外部变化按启动对账来源记录。历史库保存证据的位置和指纹，原文件由写入路径管理。
-
-### 8.4 验证场景
-
-| 场景 | 期望 |
-| --- | --- |
-| 关闭时写入者被人为阻塞（注入延迟）且未超时 | 等待写入完成后再释放锁 |
-| 关闭时写入者阻塞超过排空超时 | 锁不释放；第二个进程无法获得锁；client 收到“关闭被写入阻塞” |
-| 阻塞状态下终止持锁进程 | 锁被操作系统释放；重启后按 §8.3 恢复，文档为旧内容或新内容之一 |
-| 任务忽略取消请求 | 不被视为已停止；属于写入类时阻止释放锁 |
-| 插件与媒体子进程在关闭时仍在运行 | 进程树被终止并回收后才释放锁；残留输出不进入新实例的临时目录 |
-| 提交阶段中途终止进程（故障注入） | 重启后意图按指纹对账；待人工核对的证据仍可访问，只清理已确认无关联的残留 |
-
-## 9 错误模型
-
-库错误使用 `thiserror`，每个模块定义自己的错误枚举；跨模块与对外时归类为稳定的错误类别（`基线`：[AGENTS.md](../../../AGENTS.md) 错误规则）。错误类别的最终名称与字段由 `mdctrl-protocol` 定义，以下为 server 提出的候选（`建议`，SRV-1）：
-
-| 类别（候选） | 典型来源 | 与 PR #5 CLI 退出码草案的对应 |
-| --- | --- | --- |
-| `workspace_not_found` | 未找到工作区根 | 3 |
-| `workspace_locked` | 锁被 embedded 实例持有 | 3（待定，WS-3） |
-| `config_invalid` | `mdctrl.toml` 或本地配置无效 | 3 |
-| `schema_unsupported` | 本地 schema 比程序新 | 3 |
-| `path_rejected` | 请求的文档位于工作区边界之外 | 建议 3，与 PR #5 对齐。参数语法错误由 CLI 返回 2；合法路径上的运行时 I/O 失败返回 1（待双方确认） |
-| `document_not_found` | 文档不存在 | 1 |
-| `version_conflict` | 写入时版本不匹配 | 1 |
-| `index_unavailable` / `index_busy` | 索引缺失、损坏或正在构建 | 4 |
-| `permission_denied` | 插件或 MCP 越权 | 1 |
-| `plugin_failed` / `provider_unavailable` / `media_unavailable` | 外部进程或服务失败 | 1 |
-| `timeout` / `cancelled` | 超时、用户取消 | 1 |
-| `internal` | 未预期错误 | 1 |
-
-错误消息使用英文（源代码语言规则），面向用户的中文文案由 client 按类别映射。错误中不得包含凭据、完整环境变量或工作区外的绝对路径。
-
-## 10 阶段对应
-
-| 阶段 | server 范围（依据 [devPlan 4](../../devPlan.md#4-五个-mvp)） |
-| --- | --- |
-| MVP1 | bootstrap、workspace（init、锁、扫描、监听、路径校验）、history 基础、view 装配、index（全文、中文、文件名、链接图）、embedded transport |
-| MVP2 | media 有限支持、health 四类规则、git 元数据、agent host 只读工作流、MCP 只读 |
-| MVP3 | 写入路径（提案、diff、审批、版本检查）、Agent 写作、溯源 |
-| MVP4 | plugin host、命令总线扩展、CLI 自动化所需结构化输出 |
-| MVP5 | 性能基线、损坏恢复、已知限制文档 |
-| 未定 | daemon 进入哪个 MVP 尚未在 devPlan 中明确（TRN-1）；remote 为远期 |
-
-## 11 文档索引
-
-| 文件 | 内容 | owner | 覆盖 Issue #3 验收项 |
-| --- | --- | --- | --- |
-| [README.md](README.md) | 职责、组合根、状态所有权、边界、数据流、启动关闭、错误模型 | `ylgd0915` | 组合根、service/host 装配与状态所有权 |
-| [workspace.md](workspace.md) | 根目录识别、`mdctrl.toml`、`.mdctrl/`、初始化、锁、生命周期、扫描、路径校验 | `ylgd0915` | 工作区、`mdctrl.toml`、`.mdctrl/`、锁与生命周期 |
-| [history.md](history.md) | 历史数据、更新与查询、Git 合并、持久化与缓存 | `ylgd0915` | 文档历史 |
-| [index.md](index.md) | 扫描建库、增量更新、刷新流程、查询、重建、中文检索 | `ylgd0915` | 索引、查询与刷新 |
-| [health.md](health.md) | 规则边界、结果模型、TUI/CLI 消费 | `ylgd0915` | 健康检查 |
-| [git.md](git.md) | Git 获取、刷新、不可用降级 | `ylgd0915` | Git 元数据 |
-| [write-path.md](write-path.md) | 提案、diff、审批、版本检查、冲突、原子写入、溯源存储 | `ylgd0915` | 审批与溯源（与 agent、plugin 共用） |
-| [agent-mcp.md](agent-mcp.md) | agent host、provider、上下文、工作流、MCP host、凭据 | `ylgd0915` | agent host、MCP host、审批与溯源 |
-| [media.md](media.md) | 公式、Mermaid、图片、缓存、降级 | `field` | media |
-| [plugin.md](plugin.md) | manifest、权限、进程协议、视图转换、故障隔离 | `silkage15` | plugin |
-| [transport.md](transport.md) | embedded、daemon、remote、会话与连接生命周期 | `silkage15` | 传输边界 |
-| [open-questions.md](open-questions.md) | 全部待确认事项按确认人汇总 | `ylgd0915` | 协作确认 |
-
-media、plugin、transport 三篇由 `ylgd0915` 起草初稿，模块 owner 评审修订后接管维护。
-
-## 12 待确认事项
-
-- **SRV-1**（`field`）：§9 的错误类别是否作为 protocol 错误类型的基础？类别名与 PR #5 的 `kind` 字段是否统一使用 snake_case？
-- **SRV-2**（三人）：`mdctrl-server` 公共 API 是否只保留“启动 embedded / 启动 daemon / 取得 client 通道”三个入口？建议 MVP1 只实现 embedded 入口。
-- **SRV-3**（三人）：异步运行时的引入时机。建议 MVP1 不引入，MVP2 随 agent/MCP 引入，并限定在 agent、MCP、daemon 传输模块。
-- **SRV-4**（`ylgd0915`）：media、plugin、transport 三篇由模块 owner 接管后，本 README 的索引 owner 栏同步更新。
-
-全部事项汇总见 [open-questions.md](open-questions.md)。
+联调时在最终复核、索引切换和历史提交处暂停写入者，触发关闭并让第二进程争锁。阻塞期间第二进程不能取得锁；释放阻塞后观察提交、进程回收与解锁次序。另在提交处终止持锁进程并连续重启，检查已决结果去重、未决证据保留及读者获得的版本。
