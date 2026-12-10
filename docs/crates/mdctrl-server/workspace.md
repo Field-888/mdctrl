@@ -64,6 +64,17 @@ init 持锁后逐项补缺，生成一次 WorkspaceId，与 schema 同存 `.mdct
 
 争锁方只在取锁失败后读取，大小上限 64 KiB。文件缺失、无法解析或 `workspace_id` 不符时返回不带 LockInfo 的 `workspace.locked`。`state = Serving` 且有 `endpoint` 时连接并握手，Welcome 中的 `workspace_id` 不符或连接失败时返回带 LockInfo 的 `workspace.locked`。`Starting` 与 `Draining` 不连接，直接返回带 LockInfo 的 `workspace.locked`。
 
+### `sessions/`
+
+server 为每个 client 持有的工作区会话是运行时状态：SessionId、绑定的主体与能力、协商结果、TerminalProfile、请求表、幂等表、订阅、Job、Agent 报告与媒体关注计数，全部只在内存中，断开即释放。焦点、滚动、选择、窗格、键位、主题与视图布局属于 client。[架构状态所有权](../../architecture.md#7-状态所有权) · [断开与重连](transport.md#断开重连与排空)
+
+当前协议没有读取持久会话数据的原语，因此本版本 server 不向 `sessions/` 写入任何文件，每次连接都从默认会话开始：完成握手，按需订阅，再读取当前快照。这就是 core 所说的“丢失后重建默认会话”。
+
+- init 与启动时补建空目录，目录缺失不是错误。
+- server 不读取、不清理目录中的现有文件，以便旧版本程序与新版本共用同一工作区时互不破坏。
+- 运行时身份、授权、请求、Job、订阅、Agent 报告、待审批提案与撤销缓存一律不写入这里。
+- 以后如需持久会话数据，先在 protocol 增加对应原语，再在本节定义文件格式，并提升 `WorkspaceSchemaVersion`。
+
 ## 配置写回与热加载
 
 1. 两个 TOML 层各自按原始字节计算 `ConfigFingerprint`。启动以默认、共享、本地、启动参数的次序组装有效配置；键所属层由 core 定义。未知键警告并保留，非法类型拒绝，读取配置只展示凭据引用。
