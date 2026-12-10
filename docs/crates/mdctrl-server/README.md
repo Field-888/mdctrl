@@ -58,7 +58,7 @@ flowchart LR
 | 打开、保存或外部变化 | workspace 校验、读原始快照，按文档版本、parser 版本和解析选项查 DocModel。缺失时整篇 parse 和构模，完成时复核最新目标，过期模型与诊断丢弃。 | 同版源码／SourceMap、标题与链接抽取可供索引及多会话共享 |
 | parser／解析选项变更 | 更换模型键，连同旧布局失效。标签注册表变化单独重新校验元数据。 | 磁盘未变则指纹不变 |
 | 宽度改变 | 按 DocModelKey + width 查或建整篇 DocLayout，包括断行、媒体占位与 SourceIndex。后台结果只用于所带模型与宽度。 | 原 DocModel，其他会话相同宽度的有效布局 |
-| 滚动、翻页、高度变化 | 同宽度只对布局切片。传源码定位时 server 用 SourceIndex 选实际起点。 | 布局、解析和媒体产物 |
+| 滚动、翻页、高度变化 | 同宽度只对布局切片。传源码定位时 server 用 SourceIndex 选实际起点；位置落在不产生布局行的区域（frontmatter、链接引用定义）时，取该位置之后的第一条布局行；之后没有布局行时取包含最后一条布局行的视口，即 `start_line = max(0, total_lines − height)`；文档没有布局行时返回 `start_line = 0` 与空行列表。 | 布局、解析和媒体产物 |
 | 主题变化、媒体完成、索引或健康变化 | 更新主题相关资源或链接、诊断投影；固定媒体区域替换，普通文本不重新折行。 | 同版同宽 DocLayout |
 
 `document.view` 省略 version 取 latest，有 version 仅匹配指纹；失配返回 `document.version_mismatch` 和当前版本。render 将选定视口切成 RenderView，server 再装配 protocol View：保留 BlockId、样式 token、修饰、显示宽度与源码范围，空白行投影为空文本行；从 LinkId 解析 ViewLink，从 MediaId 绑定 ResourceId，合并本版视口内诊断。带位置的 health finding 可作行内诊断，无源码位置的文档级诊断仅随起始页返回。成功查看由 server 另调度一次历史观察，保持查询处理器只读。client 收到响应按代次和请求上下文判定是否仍适用，并栅格化；订阅事件提示重取 View。[布局缓存](../mdctrl-render/layout.md#10-缓存与调度) · [视口切片](../mdctrl-render/view.md#3-视口切片) · [中文跳转与旧媒体](media.md#窄终端中文命中与旧媒体任务)
@@ -107,7 +107,7 @@ protocol 定义限制的类别与语义，server 在 `Welcome.limits` 与 `runti
 | `max_view_lines` | 500 布局行 | `viewport.height` 超出返回 `protocol.limit_exceeded` |
 | `max_inflight_requests` | 每会话 64 | `runtime.overloaded` |
 | `max_event_queue` | 每会话 1024 条 | 按类别合并；仍溢出则清空积压并发送 `runtime.resync_required` |
-| `MAX_RESULTS` / `max_results` | 每页 1000 条 | 请求的 `limit` 超出时按上限截断，`PageInfo.truncated` 标明；省略 `limit` 时默认 50 |
+| `MAX_RESULTS` / `max_results` | 单次请求 1000 条 | 请求的 `limit` 大于该值时整条请求返回 `protocol.limit_exceeded`，不截断后执行。各原语的分页结果见下文。 |
 | `MAX_PATH_BYTES` | 4096 字节 | `path.rejected` |
 | `MAX_QUERY_CHARS` | 256 个 Unicode 标量 | `protocol.limit_exceeded` |
 | `MAX_METADATA_BYTES` | 64 KiB | frontmatter 按非法处理：元数据为空、生命周期 `Unknown`，附诊断，正文照常解析与显示 |
@@ -116,6 +116,12 @@ protocol 定义限制的类别与语义，server 在 `Welcome.limits` 与 `runti
 | 默认 `timeout_ms` | 30 s；请求可指定，上限 300 s | `runtime.timeout`。Job 只计到返回 Accepted。 |
 | 幂等记录 | 每会话 256 条，按完成时间淘汰最旧记录 | 被淘汰的键按新请求执行 |
 | 进度事件 | 每个 Job 每秒最多 4 条，只保留最新进度 | 合并 |
+
+`max_results` 约束的是单次请求可以要多少条，与“结果被截断”是两回事：
+
+- 参数越界：`limit` 大于 1000，例如 `search.query` 传 `limit = 1001`，返回 `protocol.limit_exceeded`。依据是 search 域“分页参数超出时返回该错误”的规定，以及该错误码跨域通用的约定，其他请求中带 `PageRequest` 的原语（`document.list`、`history.changes`、`write.list`、`health.check`）以及 `history.tree` 的 `limit` 同样处理。[search 限制](../mdctrl-protocol/domain/search.md#5-排序分页与限制) · [跨域错误](../mdctrl-protocol/domain.md#8-错误与限制)
+- 合法分页：`limit` 在上限内时按 `offset`、`limit` 返回当前页。还有更多结果时 `PageInfo.truncated = true`，计数便宜时给出 `total`。例如 `search.query` 传 `offset = 0, limit = 50` 而实际有 75 个命中，返回前 50 条、`truncated = true`、`total = 75`；client 用 `offset = 50` 取下一页，得到 25 条、`truncated = false`。
+- 各原语的截断表达以各域为准：多数原语用 `PageInfo`；`health.check` 另在 `summary.truncated` 中标记，`summary` 计数保持完整；`history.tree` 用回复自身的 `truncated` 与 `cursor`，不使用 `PageInfo`。
 
 ### 任务与资源
 

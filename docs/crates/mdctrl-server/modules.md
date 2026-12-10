@@ -142,7 +142,7 @@ FileOps {
 
 ```text
 ModelCache {
-  request(&ResolvedPath, version, Priority) -> ModelTicket   // Interactive | Background
+  request(&ResolvedPath, &SourceBytes, Priority) -> ModelTicket   // 登记解析目标；Interactive | Background
   get(&DocModelKey) -> Option<Arc<DocModel>>
   layout(&DocModelKey, width) -> Result<Arc<DocLayout>>
 }
@@ -187,7 +187,7 @@ IndexReader {
 }
 ```
 
-一次请求只取一次 `reader()`，结果中的行、覆盖与 `IndexVersion` 来自同一快照。
+一次请求只取一次 `reader()`，结果中的行、排序权重、覆盖与 `IndexVersion` 来自同一快照。[配置变化与版本](index.md#配置变化与版本)
 
 ### media 与 view
 

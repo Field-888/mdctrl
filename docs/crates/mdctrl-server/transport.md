@@ -6,7 +6,7 @@
 
 负责人为 silkage15。embedded 默认在进程内用 typed channel 交换 Request、Response、Event；可选 daemon 的 `mdctrl serve` 在本地 IPC 上传输长度前缀的 JSON。两者共用接入后的校验、分派、逻辑大小限制和错误投影。View 在响应中返回，大资源按 ResourceId 分块。MCP 与 plugin 使用自己的入站端口，Git、provider 与渲染器为出站端口。remote 属远期，认证、加密与多用户授权需另行设计。[部署形态](../../architecture.md#14-部署形态) · [运行时消息](../mdctrl-protocol/runtime.md#2-消息与元数据)
 
-1. daemon 取得工作区锁，建立仅当前用户可访问的端点；Unix 使用私有目录内的 socket，路径过长回退到用户运行时目录。Windows 使用限定用户 ACL 的命名管道。就绪后将发现信息写 `server.json`，连接方核对 Welcome 中的 WorkspaceId。残留端点仅在持锁且核实归属后清理。embedded 占锁且无端点时返回 `workspace.locked`。[工作区启动](workspace.md#根发现锁与初始化) · [server.json 字段与读写时机](workspace.md#serverjson)
+1. daemon 取得工作区锁，建立仅当前用户可访问的端点；Unix 使用当前用户私有端点目录内的 socket，目录选择与文件命名见 [端点位置与命名](workspace.md#端点位置与命名)。Windows 使用限定用户 ACL 的命名管道。就绪后将发现信息写 `server.json`，连接方核对 Welcome 中的 WorkspaceId。残留端点仅在持锁且核实归属后清理，旧 `server.json` 中的地址不作为归属证明，判断条件见 [旧端点的回收](workspace.md#旧端点的回收)。embedded 占锁且无端点时返回 `workspace.locked`。[工作区启动](workspace.md#根发现锁与初始化) · [server.json 字段与读写时机](workspace.md#serverjson)
 2. 一条连接创建一个 Handshaking 会话。分帧先限长再分配、解码，处理半包与多帧连读，断帧或失步关闭。握手前其他请求返回 `runtime.handshake_required`，握手超时为 `runtime.handshake_timeout`。`runtime.hello` 只在 Ready 或 LocalOnly 建立正常会话，根补全与迁移由启动流程完成。
 3. 比较 major，相同取较低 minor；daemon 同时校验 wire schema。检查 required primitives、required server capabilities，缺项按协议返回错误并关闭。optional 缺项由 client 降级。server 将商定的原语、两侧能力、TerminalProfile、工作区与可信接入主体绑定到新 SessionId，返回 Welcome 与 RuntimeLimits，进入 Active。重复 hello 返回 `protocol.invalid_message`。能力协商之后，每次调用仍需通过主体策略。[握手与会话](../mdctrl-protocol/runtime.md#3-握手与会话)
 

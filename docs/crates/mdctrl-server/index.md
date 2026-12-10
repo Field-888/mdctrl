@@ -26,12 +26,39 @@ flowchart LR
 
 | search 原语 | 读取与排序 | 结果与定位 |
 | --- | --- | --- |
-| `search.query` | 对已提交全文字段做纯文本查询。参数绑定，分词并转义表达式；引号、括号、星号及 NEAR 作用户文本。按 BM25 与标题、正文、路径权重排序，同分按路径升序。 | 返回路径、得分、片段与 highlights。用对应版本的块偏移和 SourceMap 还原源码范围，不能把去标记后的字节偏移当作列号。 |
-| `search.find` | 对同一版索引的文件名、路径片段做模糊匹配。可在内存缓存该版路径集合；换库时连同版本切换。按匹配得分降序、路径升序。 | 返回路径、标题、可选分数。按路径打开，无正文命中坐标。 |
+| `search.query` | 对已提交全文字段做纯文本查询。参数绑定，分词并转义表达式；引号、括号、星号及 NEAR 作用户文本。按 BM25 与读快照中记录的标题、正文、路径权重排序，同分按路径升序。 | 返回路径、得分、片段与 highlights。片段与高亮按下文[命中定位](#命中定位)从 `text_segments` 还原源码范围，不能把去标记后的字节偏移当作列号。 |
+| `search.find` | 对同一版索引的文件名、路径片段做模糊匹配；`pinyin = true` 时同时匹配路径各段的拼音。可在内存缓存该版路径集合；换库时连同版本切换。按匹配得分降序、路径升序。 | 返回路径、标题、可选分数。按路径打开，无正文命中坐标。 |
 
 两者均先验证可读索引与 `path` 前缀（工作区相对，非 glob），再排序，按从零开始的 offset/limit 分页。结果返回 PageInfo、IndexVersion；total 计数昂贵时省略。版本改变后 client 从第一页重新查询，避免跨版本拼页。缺库或损坏统一返回 `index.unavailable`；浏览已知文件树使用 `document.list`。出链与反链由 document 域查询同版链接图；无可读索引时同样不可用。[搜索契约](../mdctrl-protocol/domain/search.md#5-排序分页与限制)
 
 `SearchHit.snippet.highlights` 是 1-based Unicode 标量列、开后区间。点击时传给 `document.view.source_span`；server 根据当前宽度选择实际布局视口。索引结果若已失效，重新查询并定位。[窄终端中文命中与旧媒体任务](media.md#窄终端中文命中与旧媒体任务)
+
+### 命中定位
+
+`search.query` 检索的字段分两类。**有源码字符的字段**，命中可以还原成真实的源码区间；**派生字段**没有对应的源码字符，不为它们生成源码坐标。
+
+| 字段 | 文本来源 | 片段与高亮 |
+| --- | --- | --- |
+| `title` | frontmatter 的标题值，或首个标题的文本 | 映射到该值或该标题在源码中的位置 |
+| `headings` | 各级标题文本 | 映射到对应标题行 |
+| `body` | 各块纯文本 | 映射到块内源码位置 |
+| `meta` | frontmatter 各值的文本 | 映射到 frontmatter 中该值的位置 |
+| `pinyin` | `title` 逐字转写的音节 | 每个音节映射回产生它的那个汉字，高亮该汉字在源码中的位置 |
+| `path` | 文档路径 | 派生字段，无源码位置 |
+
+- 一个文档的命中按字段优先级取片段：`body`、`headings`、`title`、`meta`、`pinyin`，取第一个有命中的字段，`highlights` 列出该片段内全部命中的源码区间。
+- 只命中派生字段（目前只有 `path`）时，`snippet.text` 取文档第一个产生布局行的块的开头文本（最多 120 个字符），`snippet.source_span` 是这段文本的真实源码区间，`highlights` 为空数组。文档没有任何产生布局行的块（空文件、只有 frontmatter 或只有链接引用定义）时，`snippet.text` 为空串，`snippet.source_span` 为文档起点的空区间 `1:1`–`1:1`：该位置在任何文件中都合法，区间不覆盖任何字符。client 没有可传的高亮区间，打开时不带 `source_span`，View 从起点开始。
+- 源码区间落在不产生布局行的区域时，`document.view` 按 [View 装配](README.md#view-装配与缓存)中的规则选择视口：取该位置之后的第一条布局行；之后没有布局行时取包含最后一条布局行的视口；文档没有布局行时返回 `start_line = 0`、`total_lines = 0`、空 `lines`，这是 render 对越界与空视口的既有行为，不是错误。[视口切片](../mdctrl-render/view.md#3-视口切片)
+
+下面的例子中正文都不含查询词：
+
+| 文档与查询 | client 收到的 SearchHit | 点击后 |
+| --- | --- | --- |
+| `notes/索引设计.md`，没有 frontmatter 与标题，以段落“本文记录全文检索的取舍。”开头；查询“索引设计”只命中 `path` | `snippet.text` 为“本文记录全文检索的取舍。”，`source_span` 是这段在源码中的区间，`highlights = []` | 不带 `source_span` 打开，View 从文档起点开始 |
+| 首个标题为 `# 历史回放`，`pinyin = true`；查询 `lishi` 只命中 `pinyin` | `snippet.text` 为“历史回放”，`highlights` 为 `1:3`–`1:5`（“历史”两字，开后） | 传该区间打开，View 定位到标题行 |
+| frontmatter 第 3 行为 `owner: 张三`，其后有正文；查询“张三”只命中 `meta` | `snippet.text` 为 `owner: 张三`，`source_span` 为 `3:1`–`3:10`，`highlights` 为 `3:8`–`3:10` | 传 `3:8`–`3:10` 打开，区间位于 frontmatter，View 打开到 frontmatter 之后的第一条布局行；元数据由 client 另用 `document.metadata` 展示 |
+| 空文件 `草稿/待写.md`（0 字节）；查询“待写”只命中 `path` | `snippet.text` 为空串，`source_span` 为 `1:1`–`1:1`，`highlights = []` | 不带 `source_span` 打开；View 为 `start_line = 0`、`total_lines = 0`、`lines = []` |
+| 文件只有三行 frontmatter：`---`、`owner: 张三`、`---`；查询“张三”只命中 `meta` | `snippet.text` 为 `owner: 张三`，`source_span` 为 `2:1`–`2:10`，`highlights` 为 `2:8`–`2:10` | 传 `2:8`–`2:10` 打开；其后没有布局行，文档也没有任何布局行，View 为 `start_line = 0`、`total_lines = 0`、`lines = []`；元数据另用 `document.metadata` 展示 |
 
 ## 重建期间的版本与覆盖
 
@@ -70,17 +97,37 @@ flowchart LR
 
 | 表 | 主要列 | 约束与说明 |
 | --- | --- | --- |
-| `index_meta` | `key` 主键、`value` | 键：`index_version`、`built_at`、`updated_at`、`tokenizer`、`pinyin`、`extract_key`、`coverage_complete`、`last_error`（JSON 的 `ErrorInfo`）。`extract_key` 记录抽取所用的 parser 版本与解析选项版本，不一致时现有条目全部视为待重抽。`tokenizer`、`pinyin` 改变需要重建。`weights.*` 只在查询时传给 `bm25`，修改后立即生效；`include_ignored` 改变文档清单，按对账增删条目。 |
+| `index_meta` | `key` 主键、`value` | 键：`index_version`、`built_at`、`updated_at`、`tokenizer`、`pinyin`、`weights`（JSON）、`extract_key`、`coverage_complete`、`last_error`（JSON 的 `ErrorInfo`）。`extract_key` 记录抽取所用的 parser 版本与解析选项版本，不一致时现有条目全部视为待重抽。各配置键的影响见下文[配置变化与版本](#配置变化与版本)。 |
 | `documents` | `doc_id` 主键、`path`、`fingerprint`、`size`、`model_key`、`title`、`indexed_at`、`stale` | `path` 唯一。`fingerprint` 是抽取所用的文档指纹，与 workspace 当前指纹相同则跳过。`stale = 1` 表示该文档位于覆盖缺口中，保留的是旧版本条目。 |
 | `coverage_gaps` | `path` 主键、`reason`、`observed_at` | `reason` 取 `CoverageReason` 的变体名。行集合即 `IndexCoverage.failed_regions`，与覆盖状态同批提交。 |
-| `fts` | FTS5 虚表：`path`、`title`、`headings`、`body`、`meta`、`pinyin` | `rowid = doc_id`。`body` 是各块纯文本按文档顺序以换行拼接；`meta` 是 frontmatter 的值文本；`pinyin` 只在 `pinyin = true` 时写入标题与路径的拼音，其余情况为空串。排序使用 `bm25(fts, weights.path, weights.title, weights.title, weights.body, weights.body, weights.title)`：标题与各级标题用标题权重，正文与元数据用正文权重。 |
-| `text_segments` | `doc_id`、`seq`、`text_start`、`text_end`、`src_start_line`、`src_start_col`、`src_end_line`、`src_end_col`、`linear` | 主键 (`doc_id`, `seq`)，外键 ON DELETE CASCADE。把 `body` 中的 UTF-8 字节区间映射回源码区间。`linear = 1` 表示该段文本逐字来自单行源码，命中可按标量偏移精确换算列号；`linear = 0`（含实体、转义、跨行软换行的段）时命中映射为整段的源码区间。 |
+| `fts` | FTS5 虚表：`path`、`title`、`headings`、`body`、`meta`、`pinyin` | `rowid = doc_id`。`body` 是各块纯文本按文档顺序以换行拼接；`meta` 是 frontmatter 的值文本；`pinyin` 只在 `pinyin = true` 时写入 `title` 逐字转写的音节，以空格分隔，其余情况为空串；查询串先按音节切分再作短语匹配。路径的拼音只用于 `search.find`，不进入此表。排序使用 `bm25(fts, weights.path, weights.title, weights.title, weights.body, weights.body, weights.title)`：标题与各级标题用标题权重，正文与元数据用正文权重。 |
+| `text_segments` | `doc_id`、`field`、`seq`、`text_start`、`text_end`、`src_start_line`、`src_start_col`、`src_end_line`、`src_end_col`、`linear` | 主键 (`doc_id`, `field`, `seq`)，外键 ON DELETE CASCADE。`field` 取 `title`、`headings`、`body`、`meta`、`pinyin`，把该列中的 UTF-8 字节区间映射回源码区间；`path` 没有对应行。`pinyin` 列每个音节一段，映射到产生它的汉字。`linear = 1` 表示该段文本逐字来自单行源码，命中可按标量偏移精确换算列号；`linear = 0`（含实体、转义、跨行软换行的段）时命中映射为整段的源码区间。 |
 | `anchors` | `doc_id`、`anchor`、`block_id`、`line` | 主键 (`doc_id`, `anchor`)，外键 ON DELETE CASCADE。`anchor` 与 render 生成的大纲锚点一致，供链接解析与断锚检查。 |
 | `links` | `link_id` 主键、`src_doc_id`、`seq`、`kind`、`raw_target`、`target_path`、`target_anchor`、`anchor_ok`、源码区间四列 | `src_doc_id` 外键 ON DELETE CASCADE。`kind` 取 `Document`、`Resource`、`External`、`Unresolved`。`target_path` 对 Document、Resource 为解析后的路径；对 Unresolved 保存按工作区规则规范化后的候选路径，无法规范化时为空。`anchor_ok` 只对带锚点的 Document 链接有值。索引 (`target_path`, `kind`) 用于反链与路径出现、消失时的重解析；索引 (`src_doc_id`, `seq`) 用于出链分页。 |
 
 - 反链查询：`kind = 'Document'` 且 `target_path` 等于目标的行，按来源文档路径、`seq` 排序。
 - 新文档出现或文档删除时，用 (`target_path`) 索引找出指向该路径的 Unresolved 与 Document 边，在同一批事务中改写 `kind`。锚点集合变化时重算指向该文档的 `anchor_ok`。
 - 文件名查找 `search.find` 只读 `documents.path` 与 `title`；索引写入者在每次发布版本时重建内存中的路径集合，不另建表。
+
+### 配置变化与版本
+
+查询使用的排序权重是索引快照的一部分：`weights` 存在 `index_meta` 中，查询从自己的读快照取权重，不读当前配置。这样同一个 `IndexVersion` 永远对应同一组排序规则，“版本改变后从第一页重新查询”的分页约定也覆盖了排序变化。
+
+| 配置变化 | 对已存数据的影响 | 发布方式 |
+| --- | --- | --- |
+| `weights.*` | 无。全文、映射与链接图不变。 | 索引写入者在一个小事务中更新 `index_meta.weights` 并把 `index_version` 加一，提交后发 `index.updated`。不重抽、不重建。 |
+| `tokenizer`、`pinyin`、分词词典 | FTS 词项全部失效。 | 走 `index.rebuild`：候选库用新配置构建，切换成功时发布新版本并发 `index.updated`；构建期间旧库继续服务，查询结果仍标旧版本。重建期间若权重也改了，活动库照上一行发布排序版本，候选库在切换前写入最新权重。 |
+| parser 或解析选项（`extract_key`） | 抽取结果失效。 | 全部路径进入脏队列，按批增量提交，每批加一版。 |
+| `include_ignored` | 文档清单改变。 | 对账增删条目，按批增量提交。 |
+
+例：client 以版本 20 取得第一页，随后用户把 `weights.title` 从 3.0 改为 5.0。
+
+1. 配置热加载后，索引写入者提交版本 21，`weights` 为新值，发 `index.updated { index_version: 21 }`。
+2. 提交前已取得读快照的查询（包括正在执行的）继续用版本 20 与旧权重，结果标 `index_version = 20`。
+3. 提交后发出的查询，包括 client 请求的第二页，使用版本 21 与新权重，结果标 `index_version = 21`。
+4. client 发现第二页的版本与第一页不同，丢弃已取的页，从 `offset = 0` 重新查询；收到 `index.updated` 时同样从第一页刷新。两页从不混合两种排序，因此不会重复或遗漏。
+
+改分词器时 client 的处理相同，区别只在服务端：版本要等重建完成、切换成功后才推进，在那之前两页都来自旧库与旧版本。
 
 ### 版本与切换记录
 
@@ -109,7 +156,7 @@ flowchart LR
 
 ## 中文两字查询的验证
 
-默认配置使用 FTS5 的 simple 分词器，拼音默认关闭。实现期用同一构建环境验证 bundled SQLite 的 FTS5、扩展注册、词典打包与离线加载。分词器、词典或排序配置变化时重建派生数据。加载失败保留可用旧库并报告错误；没有可读库则进入 Error。切换分词器应显式修改配置再重建，避免查询时悄悄改变召回集合。[技术选型的中文检索记录](../../techStack.md#82-中文检索)
+默认配置使用 FTS5 的 simple 分词器，拼音默认关闭。实现期用同一构建环境验证 bundled SQLite 的 FTS5、扩展注册、词典打包与离线加载。分词器、拼音开关或词典变化会改变索引词项，按[配置变化与版本](#配置变化与版本)走重建；排序权重变化只发布新的排序版本，不重建。加载失败保留可用旧库并报告错误；没有可读库则进入 Error。切换分词器应显式修改配置再重建，避免查询时悄悄改变召回集合。[技术选型的中文检索记录](../../techStack.md#82-中文检索)
 
 | 实验步骤 | 记录与判断 |
 | --- | --- |

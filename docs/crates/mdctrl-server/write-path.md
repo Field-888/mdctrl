@@ -56,7 +56,7 @@ sequenceDiagram
 | 准备 | 在选定目标的同一目录独占建立临时文件，写入全部预期字节并刷新，按平台保留原权限。写失败回收已确认归属的临时文件，结束为 Failed，意图放弃。 |
 | 最终复核 | 重查父目录身份、工作区边界和目标当前内容。不能跟随已经改指向的用户链接去另一个目标。已知目录身份变动则停止。Update 指纹不符为 ContentChanged，缺失为 TargetDeleted；存在但不可读为 ContentChanged，无 current_version。Create 遇已存在为 TargetExists，无 current_version。冲突结束为 Conflicted。 |
 | 落位 | Update 原子替换，Create 必须完整准备后以“不覆盖已有目标”落位。刚出现同名文件为冲突。明确未落位的系统错误为 Failed；返回结果不确定则保留证据。文件刷新、改名及所需目录同步成功情况分别记录，断电持久性依平台。 |
-| 核对与发布 | 从选定目标重读并核对指纹，结合系统调用与可用的被替换文件证据分类。确认写入则产生 ServerWrite 观察、最终提案状态和 Write 溯源；Document 发布新快照，history 事务和拒写处理见下节。按状态发 `proposal.changed`，阅读者和索引消费 `document.changed`。 |
+| 核对与发布 | 从选定目标重读并核对指纹，结合系统调用与可用的被替换文件证据分类。确认写入则把读回的字节作为该路径的交互优先目标解析，取得本版元数据后产生 ServerWrite 观察、最终提案状态和 Write 溯源（[观察的三个时点](workspace.md#从文件字节到同一份观察)）；Document 发布新快照，history 事务和拒写处理见下节。按状态发 `proposal.changed`，阅读者和索引消费 `document.changed`。 |
 
 从最终复核开始，取消、断连与排空由写入者收尾。普通原子替换保证读者看到完整文件，复核与替换仍是两个动作。外部保存者没有取得 WriteGate 的义务，mtime 或读回预期内容均不能证明窗口内没有第三方写入。失败后不自动合并，重试审批前先读取提案状态。
 

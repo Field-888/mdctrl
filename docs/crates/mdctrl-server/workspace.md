@@ -12,9 +12,9 @@
 | `SharedOnly` | 建立最小锁目录与锁文件，取得独占锁，补齐本地目录、`config/local.toml` 与 `meta.toml`，保留共享配置的原始字节。 |
 | `LocalOnly` | 加载有效本地状态，缺共享层时以默认配置为基础接受握手，报告 LocalOnly。退出后 init 可补共享文件。部分初始化缺少必需元数据时报告 `workspace.not_initialized`。 |
 | 两者俱全 | 加锁后重新读取标记。schema 当前且校验成功为 `Ready`。schema 较新为 `workspace.schema_unsupported`，持久状态损坏为 `workspace.state_invalid`。 |
-| `Migrating` | 独占期间先做一致的历史库备份（包含已提交日志数据），并备份配置与元数据。逐步迁移并核验，最后更新 `meta.toml` 的 schema，保留 WorkspaceId。中断从备份或已完成步骤恢复。失败保留备份，返回 `workspace.schema_migration_failed`，不开放握手。 |
+| `Migrating` | 独占期间先做一致的历史库备份（包含已提交日志数据），并备份配置与元数据。逐步迁移并核验，最后更新 `meta.toml` 的 schema，保留 WorkspaceId。中断从备份或已完成步骤恢复，用备份替换历史库按[恢复顺序](history.md#打开恢复与清理)进行。失败保留备份，返回 `workspace.schema_migration_failed`，不开放握手。 |
 
-锁守卫覆盖初始化、迁移、服务和排空。锁文件可跨重启存在，以操作系统独占锁判断占用。争锁失败只读 `server.json` 发现 daemon，连接并在 Welcome 中复核工作区 ID；无可接入端点（包括另一个 embedded）返回 `workspace.locked` 与可得的 LockInfo。持有者资料仅供发现和诊断，不能授权或证明持锁。崩溃后仅新持锁者可清理旧端点。[启停顺序](README.md#启动与关闭)
+锁守卫覆盖初始化、迁移、服务和排空。锁文件可跨重启存在，以操作系统独占锁判断占用。争锁失败只读 `server.json` 发现 daemon，连接并在 Welcome 中复核工作区 ID；无可接入端点（包括另一个 embedded）返回 `workspace.locked` 与可得的 LockInfo。持有者资料仅供发现和诊断，不能授权或证明持锁。崩溃后仅新持锁者可清理旧端点，归属判断见[旧端点的回收](#旧端点的回收)。[启停顺序](README.md#启动与关闭)
 
 init 持锁后逐项补缺，生成一次 WorkspaceId，与 schema 同存 `.mdctrl/meta.toml`。确认 `.gitignore` 覆盖 `.mdctrl/`，需要时追加规则，保留已有行。仅在缺失时用临时文件准备共享配置，以“不覆盖现存文件”的方式落位，期间别人创建的配置也要保留。遇写失败报告 `workspace.not_writable` 与失败步骤，重试先重读磁盘。`history/` 与本机配置需要备份，`cache/` 可重建，`logs/` 可清理。即使当前目录属于 Git 仓库，也始终按 mdctrl 的两个标记选根；Git 根只用于可选元数据。未决写入证据的清理另有归属检查。[本地目录角色](../mdctrl-core/workspace.md#5-mdctrl-结构)
 
@@ -34,7 +34,7 @@ init 持锁后逐项补缺，生成一次 WorkspaceId，与 schema 同存 `.mdct
   "protocol_version": { "major": 1, "minor": 0 },
   "wire_schema_version": 1,
   "state": "Serving",
-  "endpoint": { "kind": "UnixSocket", "address": "/run/user/1000/mdctrl/48213-1765353600000.sock" }
+  "endpoint": { "kind": "UnixSocket", "address": "/run/user/1000/mdctrl/3f9a0c1d2b4e5f60-48213-1765353600000.sock" }
 }
 ```
 
@@ -53,7 +53,7 @@ init 持锁后逐项补缺，生成一次 WorkspaceId，与 schema 同存 `.mdct
 
 | 时机 | 持锁实例的动作 |
 | --- | --- |
-| 取得锁后、init 或迁移前 | 读取旧文件；旧 `endpoint` 是 Unix socket 且仍在原路径时删除该 socket。删除遗留的 `server.json.tmp-*`。写入 `state = Starting`，不带 `endpoint`。 |
+| 取得锁后、init 或迁移前 | 按下文[旧端点的回收](#旧端点的回收)清理本工作区的遗留 socket；旧文件中的 `endpoint` 只作诊断线索，不作为删除依据。删除遗留的 `server.json.tmp-*`。写入 `state = Starting`，不带 `endpoint`。 |
 | embedded 开始接受握手 | 改写为 `Serving`。 |
 | daemon 端点开始监听 | 写入 `endpoint` 并改为 `Serving`。写入失败时关闭端点、按启动失败退出。 |
 | 进入排空 | 改写为 `Draining`，`endpoint` 保留以便诊断。 |
@@ -61,6 +61,24 @@ init 持锁后逐项补缺，生成一次 WorkspaceId，与 schema 同存 `.mdct
 | 排空超时或崩溃 | 文件保留，由下一个持锁实例覆盖。 |
 
 每次写入都在 `.mdctrl/` 内建立 `server.json.tmp-{instance_id}`，写完并刷新后原子替换目标。Windows 上读取方短暂打开文件可能导致替换失败，每次写入最多重试 5 次，间隔 20 ms。embedded 写入失败只记诊断：争锁方此时得到不含详情的 `workspace.locked`，本实例照常服务。
+
+#### 端点位置与命名
+
+- Unix：端点目录按顺序检查三个候选：`$XDG_RUNTIME_DIR/mdctrl/`、`$TMPDIR/mdctrl-{uid}/`、`/tmp/mdctrl-{uid}/`（环境变量未设置的候选跳过）。目录不存在时由 server 以 `0700` 创建；随后用 `lstat` 核对它是目录而非符号链接、属主为当前 uid、权限不含组与其他用户位，并且完整 socket 路径不超过 100 字节。不满足任何一项时该候选不可用，记诊断后检查下一个，daemon 使用第一个可用的候选。三个候选都不可用时 daemon 不开放 IPC，按启动失败报告。embedded 不建立 IPC 端点，不做这项检查。
+- socket 文件名为 `{workspace_key}-{instance_id}.sock`，`workspace_key` 取 WorkspaceId 的 SHA-256 前 16 个十六进制字符。每个实例使用新文件名，因此旧文件即使留在原处也不会阻塞新实例监听。
+- Windows：命名管道 `\\.\pipe\mdctrl-{workspace_key}-{instance_id}`，以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建并限定当前用户 ACL。管道随进程退出由系统回收，没有需要清理的文件。
+
+#### 旧端点的回收
+
+持锁实例在所有通过安全检查的候选目录中查找本工作区的旧 socket，不可用的候选目录不进入、不删除其中任何文件。一个文件同时满足下列全部条件时才删除：
+
+1. 位于通过上面安全检查的候选目录中，文件名匹配 `{本工作区 workspace_key}-{instance_id}.sock`，且 `instance_id` 与本实例不同；
+2. `lstat` 显示它是 socket 文件（不是符号链接或普通文件），属主为当前 uid；
+3. 对它发起连接得到“拒绝连接”（`ECONNREFUSED`），说明没有进程在监听。
+
+本实例持有工作区锁，本工作区不可能还有另一个存活的 server，所以满足以上条件的文件只能是本工作区旧实例崩溃后的遗留。连接成功、超时或返回其他错误时保留该文件并记诊断，因为监听者不是本工作区的 server。文件名、目录或属主任一不匹配的路径一律不动，包括旧 `server.json` 中记录、却指向端点目录之外或其他文件名的地址；这种情况只记诊断。
+
+证据不足从不阻塞启动：本实例照常用新的文件名监听，保留下来的旧文件留给用户处理。只有三个候选目录全部不可用时 daemon 才启动失败；embedded 不建立端点，不受影响。
 
 争锁方只在取锁失败后读取，大小上限 64 KiB。文件缺失、无法解析或 `workspace_id` 不符时返回不带 LockInfo 的 `workspace.locked`。`state = Serving` 且有 `endpoint` 时连接并握手，Welcome 中的 `workspace_id` 不符或连接失败时返回带 LockInfo 的 `workspace.locked`。`Starting` 与 `Draining` 不连接，直接返回带 LockInfo 的 `workspace.locked`。
 
@@ -103,9 +121,19 @@ server 为每个 client 持有的工作区会话是运行时状态：SessionId�
 
 workspace 按路径串行接受读结果。按同一打开的文件取得字节、大小与时间；读取期间目标已换或数据不稳定时重新排队。mtime 用于筛选，内容比较使用原始字节（含 BOM 与实际换行）的不透明指纹。首次可读或新内容在本次 server 生命周期内分配单调 `DocumentRevision`；重复观察同一内容沿用可读版本。状态缺口保留上次可读版本，重启后修订号重新计数。跨重启匹配、exact 及写入基准都只比较指纹。[版本](../mdctrl-protocol/base.md#4-版本)
 
-读者持有不可变快照。server 记录每路径最新读取目标与解析选项，每路径只留一个待执行版本，新保存替换旧 pending；已运行的任务可以晚归。工作线程对整篇源码调用 render，AST、SourceMap 与 DocModel 共享该版源码。完成时分派线程核对路径、当前读序、版本与解析选项，只有仍匹配才能安装模型。若在途 View 的目标已经落后，服务端重新取得当前快照：exact 指纹失配就返回当前版本与错误，latest 按当前目标继续，同一请求仍受原超时限制。不能把旧模型的标题、坐标或诊断贴到新版本。局部语法错误带诊断继续；致命解析失败保留旧模型的原版本标签，记录失败，本版视图请求报告失败；更新后可重试。[整篇解析与调度](../mdctrl-render/parse.md#7-解析契约与调度边界)
+读者持有不可变快照。server 记录每路径最新读取目标与解析选项。每路径同时最多一个解析任务在运行、一个待执行目标，新读到的字节替换旧的待执行目标；正在运行的任务不中断，完成时可能已经过期。工作线程对整篇源码调用 render，AST、SourceMap 与 DocModel 共享该版源码。完成时分派线程核对路径、当前目标、指纹与解析选项，只有仍匹配才能形成观察并安装模型。若在途 View 的目标已经落后，服务端重新取得当前快照：exact 指纹失配就返回当前版本与错误，latest 按当前目标继续，同一请求仍受原超时限制。不能把旧模型的标题、坐标或诊断贴到新版本。局部语法错误带诊断继续；致命解析失败的处理见[解析限制](#解析限制)。[整篇解析与调度](../mdctrl-render/parse.md#7-解析契约与调度边界)
 
-对于当前可读快照，server 从 DocModel 提取 frontmatter、标题、大纲、原始链接与标签，用 core 归一化生命周期和标签。标题优先取 frontmatter 的标题，其次取首个标题；遇多个内置标签取第一个并记录诊断，自定义标签去重、未注册的保留并提示。生命周期字段缺失或取值非法时为 Unknown，与文件读取状态独立。生命周期随正文进入同一提案，投影摘要时内置标签在前；`document.metadata` 返回摘要与 frontmatter。非可读观察可缺版本与元数据。server 将路径、状态、可读版本、元数据、观察时间、来源封为**同一份 DocumentObservation**，一次分派同时给 Document 与 History；不让 history 另读磁盘猜版本。纯观察只更新观察时间。确认文件内容变化与接受解析结果分属两个时点：读取槽一旦换版，旧模型就失去发布资格。即使解析出错，写入者已经确认的磁盘提交和溯源仍须结算，内容较新的观察不能被旧模型覆盖。磁盘已确认的变化遇历史拒写，Document 仍发布当前快照，事件标 Lagged；索引按当前模型更新。[观察事务](history.md#观察事务) · [View 缓存](README.md#view-装配与缓存)
+对于当前可读快照，server 从 DocModel 提取 frontmatter、标题、大纲、原始链接与标签，用 core 归一化生命周期和标签。标题优先取 frontmatter 的标题，其次取首个标题；遇多个内置标签取第一个并记录诊断，自定义标签去重、未注册的保留并提示。生命周期字段缺失或取值非法时为 Unknown，与文件读取状态独立。生命周期随正文进入同一提案，投影摘要时内置标签在前；`document.metadata` 返回摘要与 frontmatter。非可读观察可缺版本与元数据。server 将路径、状态、可读版本、元数据、观察时间、来源封为**同一份 DocumentObservation**，一次分派同时给 Document 与 History；不让 history 另读磁盘猜版本。纯观察只更新观察时间。
+
+core 要求 `Present` 观察携带本版元数据，而元数据来自本版 DocModel，所以一次内容变化分三个时点：
+
+| 时点 | 发生什么 | 读者看到什么 |
+| --- | --- | --- |
+| ① 读到新版字节 | 计算指纹，与最近观察相同则只刷新观察时间；不同则登记为该路径最新的解析目标，记下读取时刻作为 `observed_at`。正在运行的旧任务从此失去发布资格。不分配修订号、不发事件。 | Document、History、索引仍是上一次已发布的版本，`document.metadata` 返回上一版的版本与元数据，二者成对。 |
+| ② 解析完成且仍是当前目标 | 分配 `DocumentRevision`，用本版 DocModel 提取元数据，形成**同一份 DocumentObservation**，安装模型。 | 同上，此时还没有发布。 |
+| ③ 发布 | 同一观察一次分派给 Document 与 History；History 提交成功为 `Synced`，拒写为 `Lagged` 并保留补记输入。随后 Document 发布新快照与 `document.changed`，索引消费同版 DocModel。 | 新版本、新元数据、新 View 同时可见。 |
+
+①到③之间如果又读到更新的字节，就回到①，旧目标不会进入②。因此订阅者不会看到“新版本配旧元数据”，过期的解析结果也无法覆盖较新的观察。server 写入已确认落位时，写入的字节同样走这三个时点，作为该路径的交互优先目标；它的观察必须形成并结算，不因之后读到的外部变化被丢弃，外部变化在它之后按顺序发布。读取发现 `Unreadable`、`Deleted` 或超过大小上限时不需要解析，在①直接形成观察并发布。[core 观察合并规则](../mdctrl-core/document.md#4-观察与版本)[观察事务](history.md#观察事务) · [View 缓存](README.md#view-装配与缓存)
 
 ## 初扫期间连续保存
 
@@ -117,21 +145,28 @@ sequenceDiagram
   participant H as History 与索引
   W->>FS: 开启监听并开始枚举
   FS-->>W: 初扫读到 A
+  W->>R: 解析 A
+  R-->>W: A 完成，仍为当前目标
+  W->>H: 观察 A（版本 + A 的元数据）发布
   FS-->>W: 首次保存后实际读取 B
-  W->>R: 整篇解析 B
+  Note over W: ① B 登记为目标
+  W->>R: 解析 B（该路径唯一的运行任务）
   FS-->>W: 第二次保存，缓冲路径提示
   W->>FS: 追赶缓冲，重新读取
-  FS-->>W: 当前是 C
-  W->>R: 整篇解析 C
+  FS-->>W: 当前是 C（改了 frontmatter 标题）
+  Note over W: ① C 登记为待执行目标，B 失去发布资格，不另起任务
+  R-->>W: B 完成
+  Note over W: 复核：目标已是 C，丢弃 B 的模型、元数据与诊断
+  W->>R: 解析 C
   R-->>W: C 完成，仍为当前目标
-  W->>H: 交付 C 的观察与同版索引材料
-  R-->>W: B 晚到，丢弃
+  Note over W: ② 分配修订号，用 C 的模型提取元数据，形成观察 C
+  W->>H: ③ 同一观察 C 交 Document 与 History，发布 document.changed，交付同版索引材料
 ```
 
 1. 启动先建立递归监听并接收路径提示，再开始初扫。监听缓冲与扫描使用同一工作区，启动可按具体路径服务。监听建立失败则标记降级，初扫后全量对账，并周期轮询。
 2. 例中初扫读到 A；编辑器第一次保存 B，扫描或按路径读取实际取得 B，派发解析 B；第二次保存 C 的路径提示已入缓冲。扫描结束在锁内交换缓冲批次，重读这些路径并计算指纹，追赶期间新到提示进入下一批。排空与切入持续监听在同一调度点交接。缓冲溢出、递归监听有缺口或分支切换造成事件风暴时，全量比较清单和指纹。
-3. 在可并发收尾的解析 worker 中，C 进入该路径的最新读取槽，解析 C 先完成并发布 C 的模型。B 最后完成，调度者发现版本已被替换，丢弃其模型和诊断。若 B 已经形成并提交观察，历史保留该次观察；若 B 从未形成可确认观察，历史只记录实际确认的 A、C。仅看两条路径提示无法恢复中间字节。
-4. 读者取得 C 的摘要与 View；History 消费已接受的观察序列，Index 消费最新快照及匹配的 DocModel，同一指纹通知可合并。索引提交前搜索仍读旧 IndexVersion。断言晚到的 B 不能回写文档、历史头、全文或链接图。[索引提交](index.md#快照与增量提交)
+3. 按[三个时点](#从文件字节到同一份观察)推进。读到 C 时（①）只登记 C 为新目标，B 随即失去发布资格；B 的解析仍在运行，该路径不启动第二个任务。B 返回后调度者复核，目标已是 C，B 的模型、元数据和诊断全部丢弃，再解析 C。C 解析完成且仍是目标时（②），从 C 的模型取得新标题与生命周期，形成观察 C；随后（③）Document 与 History 消费这同一份观察，提交后发 `document.changed`，历史拒写时事件标 `Lagged`。B 从未形成合格观察，历史记录 A、C，不为 B 补记；B 若在 C 被读到之前已经走完③，它是真实提交的观察，历史保留 A、B、C。仅看两条路径提示无法恢复中间字节。
+4. 从①到③之间：`document.metadata` 返回已发布的 A 及 A 的元数据；请求 latest 的 View 在交互队列中等待当前目标 C 发布后返回 C；以 exact 请求 A 的 View 因磁盘指纹已变返回 `document.version_mismatch`，请求 B 同样失配；搜索与反链仍读包含 A 的旧 IndexVersion。③之后所有读者同时看到版本 C 与 C 的元数据，索引随后提交 C 的材料。断言任何时刻都不会出现“C 的版本配 B 或 A 的元数据”，B 的结果不能写入 C 的模型缓存、诊断、历史头、全文或链接图。[索引提交](index.md#快照与增量提交)
 
 ## 解析调度与限制
 
@@ -139,29 +174,42 @@ render 的 parse 与 doc-model 是纯函数，调度、缓存与限制值由 ser
 
 ### 每条路径的读取与解析槽
 
+每条路径有两部分状态：读取部分决定何时读文件、登记目标（时点①）；解析槽决定何时解析，以及解析结果能否形成观察并发布（时点②③）。读取在解析运行时照常进行。
+
+```mermaid
+flowchart LR
+  H[监听提示] --> D[防抖：安静 150 ms 或累计 1 s]
+  D --> R[读取文件]
+  S[server 写入结算、扫描] --> R
+  R --> F{指纹与最近观察相同？}
+  F -->|是| T[只更新观察时间]
+  F -->|否，可读| G[登记为解析目标]
+  F -->|不可读、已删除或超大| N[直接形成观察并发布]
+```
+
 ```mermaid
 stateDiagram-v2
   [*] --> Idle
-  Idle --> Debouncing: 监听提示
-  Debouncing --> Debouncing: 窗口内再次提示
-  Debouncing --> Reading: 安静 150 ms 或累计 1 s
-  Idle --> Reading: server 写入结算、View 缺模型、扫描
-  Reading --> Idle: 指纹未变
-  Reading --> Queued: 新指纹，登记为最新目标
-  Queued --> Parsing: worker 取走
-  Parsing --> Queued: 完成时已有更新目标，结果丢弃
-  Parsing --> Idle: 安装模型或记录失败
+  Idle --> Queued: 登记目标
+  Queued --> Queued: 新目标替换旧目标
+  Queued --> Parsing: worker 取走当前目标
+  Parsing --> Superseded: 运行中登记了更新的目标
+  Superseded --> Superseded: 再次替换待执行目标
+  Parsing --> Idle: 完成且仍为当前目标：形成观察、安装模型、发布
+  Superseded --> Queued: 完成，丢弃结果，调度待执行目标
 ```
+
+`document.view` 请求的版本没有模型时，把该路径当前目标提到交互队列，不新建并行任务。
 
 | 触发 | 处理 |
 | --- | --- |
 | 监听提示 | 按路径防抖：最后一次提示后安静 150 ms 才读取；连续提示时从第一次起最迟 1 s 读取一次。编辑器“写临时文件再改名”的保存在窗口内合并为一次读取。 |
-| server 写入结算、撤销 | 不防抖，结算后立即读取，形成 ServerWrite 观察。 |
+| server 写入落位、撤销 | 不防抖，读回字节后作为交互优先目标解析，形成 ServerWrite 观察并随写入结算提交。 |
 | `document.view` 请求的版本没有模型 | 不防抖，进入交互队列。 |
-| 初扫与全量对账 | 按枚举顺序读取，解析进入后台队列。 |
+| 初扫与全量对账 | 按枚举顺序读取，解析进入后台队列。文档在自己的观察发布后出现在清单中，扫描是否完成由 ScanSummary 表达。 |
 | 解析选项或 parser 版本变化 | 所有 DocModelKey 失效。已打开文档进交互队列重解析，其余文档在下次查看或索引需要时进后台队列。 |
 
-每条路径同时最多一个解析任务在运行、一个待执行目标；更新的目标替换待执行目标。读取指纹与当前模型相同则不解析。完成时按[观察的接受规则](#从文件字节到同一份观察)核对版本，过期结果丢弃。
+每条路径同时最多一个解析任务在运行、一个待执行目标；更新的目标替换待执行目标。目标指纹与已安装模型相同则不解析。完成时按[观察的接受规则](#从文件字节到同一份观察)核对版本，过期结果丢弃，然后才调度待执行目标。
 
 ### 并发与优先级
 
@@ -187,20 +235,23 @@ stateDiagram-v2
 
 这些值是 server 常量，不属于配置键。它们随解析选项一起传给 render，并计入解析选项版本；修改任一值都会使已有 DocModelKey 失效。
 
-fatal `ParseError` 时保留旧模型及其原版本标签，Document 仍为 `Present`。请求该新版本的 `document.view`：超限返回 `document.unreadable`，`details.reason` 为 `parse_limit`；parser 内部失败返回 `internal`。内容更新后重新解析。
+fatal `ParseError` 时，该版本仍在时点②形成 `Present` 观察：版本为新指纹，元数据按非法 frontmatter 处理（为空、生命周期 `Unknown`）并附诊断，不安装模型；旧模型保留其原版本标签，不会被当作新版本的模型。请求该新版本的 `document.view`：超限返回 `document.unreadable`，`details.reason` 为 `parse_limit`；parser 内部失败返回 `internal`。内容更新后重新解析。
 
 `document.unreadable` 的 `details` 按 core 的约定携带路径与原因，`reason` 取 `permission_denied`、`invalid_utf8`、`size_limit` 或 `parse_limit`。[core 错误码映射](../mdctrl-core/error.md)
 
 ### 新版本何时可读
 
-protocol 不另设“视图就绪”事件。workspace 确认新快照后发布 `document.changed`；client 随即请求 View，该请求在交互队列中等待本版本解析完成，结果直接返回。媒体区域的就绪仍由 `media.ready`、`media.failed` 通知。
+protocol 不另设“视图就绪”事件。`document.changed` 在时点③发布，此时本版模型已经安装，client 随即请求的 View 直接命中。若请求时该路径还有更新的目标未发布，latest 请求等待它发布后返回。媒体区域的就绪仍由 `media.ready`、`media.failed` 通知。
 
 ## 实现验证
 
 - 在自定义共享配置含注释、init 中断、准备期间出现同名文件三种情况下重复 init，核对原文件字节与已有 WorkspaceId。
 - Linux、Windows、WSL 挂载盘分别运行两进程竞争、持锁进程崩溃、递归新增目录与监听溢出试验。事件不可靠时使用轮询；无法可靠独占的卷拒绝可写服务。
+- 旧端点回收：持锁 daemon 被 `kill -9` 后重启，候选目录中的旧 socket 被删除；把旧 `server.json` 的 `endpoint` 改成同一用户另一个正在监听的服务的 socket、候选目录之外的路径或其他工作区前缀的文件，重启后这些文件原样保留，日志有诊断，新实例照常启动。
+- 端点目录回退：把首选目录改成 `0755` 或替换为符号链接、第二个候选安全时，daemon 在第二个候选中监听，`server.json` 记录该地址，首选目录中的文件不被删除；三个候选全部不安全时 daemon 报告启动失败；两种情况下 embedded 都正常启动。
 - 用非 UTF-8 路径和内容、CJK 文件名、超长文件、不可枚举目录和暂时占用的文件分别测试覆盖。恢复权限后区分从 Unreadable 恢复与补全 Unknown。
 - 用内部目录符号链接、大小写变体、Windows 短名和硬链接测试文档与资源两入口。路径字符串不能识别硬链接身份；实现期核验文件身份与别名处理，无法确认边界时拒绝相应访问。
 - 用编辑器“临时文件 + 改名”保存、连续每 100 ms 写一次的脚本与一次性批量改动，检查读取次数符合 150 ms 安静窗口与 1 s 上限，且最终模型对应最后内容。
+- 给解析注入 500 ms 延迟：B 解析期间保存修改了 frontmatter 标题与生命周期的 C，断言同一路径从未有两个解析任务同时运行；B 返回后被丢弃且没有发布任何事件；C 解析完成后才发出唯一一次 `document.changed`，事件后读取的 `document.metadata` 是 C 的版本与 C 的标题、生命周期；事件前读取的始终是 A 的版本与 A 的元数据；C 的模型、诊断与索引条目都不含 B 的内容；让 history 拒写时同一断言成立且事件标 `Lagged`。
 - 后台初扫数千篇文档时打开一篇未解析文档，测量 View 等待时间，确认交互任务不排在后台积压之后。
 - 用 8 MiB 边界、百万节点、深度 64 与 128、64 KiB 单行的夹具，核对诊断、fatal 错误码与 `details.reason`；含 CJK 长行的夹具同时检查窄终端布局。

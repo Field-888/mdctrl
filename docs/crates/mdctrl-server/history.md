@@ -30,48 +30,70 @@
 
 ### 标识的生成
 
-| 标识 | 格式 | 来源 |
+| 标识 | 格式 | 保存位置 |
 | --- | --- | --- |
-| `HistoryNodeId` | `hn{epoch}-{seq}` | `nodes.seq` |
-| `ChangeId` | `hc{epoch}-{seq}` | `changes.seq` |
-| `ProvenanceId` | `hp{epoch}-{seq}` | `provenance.seq` |
-| 写入操作标识（内部） | `wo{epoch}-{seq}` | `write_ops.seq` |
-| `ProposalId` | `wp{epoch}-{launch_seq}-{n}` | `n` 为本次启动内存中的递增序号 |
+| `HistoryNodeId` | `hn{era}-{seq}` | `nodes.id` |
+| `ChangeId` | `hc{era}-{seq}` | `changes.id` |
+| `ProvenanceId` | `hp{era}-{seq}` | `provenance.id` |
+| 写入操作标识（内部） | `wo{era}-{seq}` | `write_ops.id` |
+| `ProposalId` | `wp{era}-{launch_seq}-{n}` | `write_ops.proposal_id`、`write_archives.proposal_id` |
 
-- `seq` 由 `INTEGER PRIMARY KEY AUTOINCREMENT` 生成，行被保留策略删除后也不会复用。`ChangeId` 降序即 `seq` 降序。
-- `epoch` 是本库创建时的 UTC 毫秒，保存在 `history_meta`。隔离损坏库后新建的库使用新的 `epoch`，旧标识查询时返回对应的 not_found，不会指向新记录。
-- 持锁启动并完成恢复后，`launch_seq` 在 `history_meta` 中加一并提交，因此 `ProposalId` 跨重启唯一，差异档案可以用它做主键。这一步写入失败时，本次启动的 `ProposalId` 改用 `wp{epoch}-x{启动 UTC 毫秒}-{n}`；该前缀与已持久化的启动序号互不重叠。
+- `era` 是标识代号，格式为 `{UTC 毫秒}{8 位随机十六进制}`，当前值保存在 `history_meta` 的 `id_era`。新建库，以及每次用备份或空库替换活动库时，都在**候选库**里先生成新代号并提交，再把候选库安装为活动库，顺序见[打开、恢复与清理](#打开恢复与清理)。因此活动库里的代号从未在别处分配过标识，活动库安装之前 history 也不分配任何标识，期间的观察按历史拒写处理（`Lagged`）。
+- `seq` 由 `INTEGER PRIMARY KEY AUTOINCREMENT` 生成，只在本库内部用于外键与排序。`ChangeId` 的降序定义为 `seq` 降序，不按字符串比较。
+- 标识在插入行时按当时的 `id_era` 拼出，写入带 UNIQUE 约束的 `id` 列，之后不再改写。查询一律按 `id` 列精确匹配，不从字符串里解析 `seq` 去定位行。备份中已有的记录保留原 `id`，恢复后照常解析；备份之后发出、随原库丢失的标识在表中不存在，返回对应的 not_found。恢复后的库会从备份的 `seq` 继续编号，但新行带着新的 `era`，拼出的字符串与丢失的标识不同。
+- 持锁启动并完成恢复后，`launch_seq` 在 `history_meta` 中加一并提交，`n` 是本次启动内存中的递增序号，因此 `ProposalId` 跨重启唯一，差异档案可以用它做主键。备份恢复会使 `launch_seq` 回退，但同时换代，新的 `ProposalId` 前缀不同，不会与丢失的提案重名。`launch_seq` 加一写入失败时，本次启动的 `ProposalId` 改用 `wp{era}-x{启动 UTC 毫秒}{8 位随机十六进制}-{n}`：`x` 段与数字启动序号不重叠，随机部分避免时钟回拨时与此前同样回退的启动重名。
+- 所有标识都是不透明 ASCII 字符串，最长不超过 80 字节，在 protocol 的 128 字节上限之内；client 不解析其中结构。[ID 约定](../mdctrl-protocol/base.md#21-通用标识)
+
+例：备份时 `nodes.seq` 到 40、代号为 `E1`；原库之后又向 client 发出 `hn{E1}-41`，然后损坏。
+
+| 情形 | 重启选用的库 | 何时允许分配标识 | 旧 40 与旧 41 |
+| --- | --- | --- | --- |
+| 正常恢复 | 候选库从备份复制，换代为 `E2` 并提交，安装为 `history.db` | 安装并重新打开后。新节点为 `hn{E2}-41` | `hn{E1}-40` 命中原记录；`hn{E1}-41` 不在 `id` 列中，返回 `history.node_not_found` |
+| 候选库换代提交前崩溃 | 候选库没有恢复标记，判为未完成并删除；活动库仍是损坏的原库，重新从备份建候选库，换代为 `E2′` | 同上，新节点为 `hn{E2′}-41` | 同上 |
+| 换代已提交、开放写入前崩溃 | 候选库仍在：从第 3 步继续，安装 `E2` 候选库；候选库已改名为 `history.db`：直接打开它（`E2`） | 打开后。`E2` 此前从未分配过标识，沿用安全 | 同上 |
+| 之后再次从同一备份恢复 | 新候选库换代为 `E3` | 安装后。新节点为 `hn{E3}-41` | `hn{E1}-40` 仍命中；`hn{E1}-41`、`hn{E2}-41` 都返回 not_found |
+
+changes、溯源、写入操作与 `ProposalId` 都用当前 `id_era` 拼出，按同一规则处理。
 
 ### 表与约束
 
 | 表 | 主要列 | 约束与索引 |
 | --- | --- | --- |
-| `history_meta` | `key` 主键、`value` | 键：`workspace_id`、`id_epoch`、`launch_seq`、`git_head_ref`、`git_head_commit`、`git_refreshed_at`。打开时 `workspace_id` 与 `meta.toml` 不一致报告 `workspace.state_invalid`。 |
+| `history_meta` | `key` 主键、`value` | 键：`workspace_id`、`id_era`、`launch_seq`、`restored_from`、`git_head_ref`、`git_head_commit`、`git_refreshed_at`。打开时 `workspace_id` 与 `meta.toml` 不一致报告 `workspace.state_invalid`。 |
 | `paths` | `seq`、`path`、`first_seen_at`、`last_observed_at`、`last_changed_at`、`last_node`、`current_node`、`current_state`、最后可读版本三列、`open_series` | `path` 唯一。`current_state` 取 `Present`、`Unreadable`、`Deleted`、`Unknown`。`open_series` 指向该路径唯一开放的 Modified 节点，无开放 series 时为空。删除文档不删行。 |
 | `path_refs` | `path`、`ref_name`、`ref_kind`、`commit`、`node`、`state`、版本三列 | 主键 (`path`, `ref_name`)。一行同时投影为 `GitRef` 与对应的 `HistoryHead`；`ref_kind` 取 `Branch`、`Tag`、`Detached`。 |
 | `git_refs` | `name` 主键、`kind`、`commit` | 工作区级引用集合，重启后与新采集结果比较，发现离线期间的 commit、amend 与引用移动。 |
-| `nodes` | `seq`、`path`、`role`、`kind`、`state`、版本三列、`started_at`、`ended_at`、`last_change_at`、`change_count`、`status`、`status_reason`、`absorbed_by`、Git 锚点列、`import_commit` | Commit 封装节点的 `kind`、`state` 与版本为空且 `git_commit` 非空。`status` 与 `status_reason` 按 core 配对：Active 无原因，Absorbed 配 Committed，Abandoned 配 Superseded、BranchSwitch 或 Discarded，Archived 配 Rewritten。部分唯一索引：(`path`, `git_commit`) WHERE `role = 'Commit'`；(`path`, `import_commit`) WHERE `import_commit` 非空。索引 (`path`, `status`, `started_at`)、(`absorbed_by`)。 |
+| `nodes` | `seq`、`id`、`path`、`role`、`kind`、`state`、版本三列、`started_at`、`ended_at`、`last_change_at`、`change_count`、`status`、`status_reason`、`absorbed_by`、Git 锚点列、`import_commit` | Commit 封装节点的 `kind`、`state` 与版本为空且 `git_commit` 非空。`status` 与 `status_reason` 按 core 配对：Active 无原因，Absorbed 配 Committed，Abandoned 配 Superseded、BranchSwitch 或 Discarded，Archived 配 Rewritten。部分唯一索引：(`path`, `git_commit`) WHERE `role = 'Commit'`；(`path`, `import_commit`) WHERE `import_commit` 非空。索引 (`path`, `status`, `started_at`)、(`absorbed_by`)。 |
 | `node_parents` | `child`、`parent`、`ord` | 主键 (`child`, `parent`)；`parent` 外键 ON DELETE RESTRICT，保证只能从叶子开始删除。索引 (`parent`)。 |
-| `changes` | `seq`、`node`、`path`、`kind`、`observed_at`、版本三列、`size`、`source`、`provenance` | `node` 只引用 Observation 节点；`provenance` 唯一且可空。索引 (`path`, `observed_at` DESC, `seq` DESC)、(`observed_at` DESC, `seq` DESC)、(`node`)。 |
+| `changes` | `seq`、`id`、`node`、`path`、`kind`、`observed_at`、版本三列、`size`、`source`、`provenance` | `node` 只引用 Observation 节点；`provenance` 唯一且可空。索引 (`path`, `observed_at` DESC, `seq` DESC)、(`observed_at` DESC, `seq` DESC)、(`node`)。 |
 | `applied_inputs` | `input_key` 主键、`kind`、`applied_at` | 补记队列中每份观察的去重标记，与树变动同事务写入。键带 `launch_seq`；启动时删除旧启动的条目。 |
 | `identity_links` | `seq`、`from_path`、`to_path`、`kind`、`evidence`（JSON）、`created_at`、`confirmed_at` | (`from_path`, `to_path`) 唯一；索引 (`to_path`)，摘要按两端查询。 |
-| `write_ops` | `seq`、`proposal_id`、`operation`、`path`、`target_kind`、`phase`、`outcome`、`base_fingerprint`、`expected_fingerprint`、`selected_hunks`（JSON）、`temp_name`、`temp_identity`、`parent_identity`、`temp_flushed`、`replaced_evidence`（JSON）、溯源上下文列、`created_at`、`updated_at`、`settled_at`、`evidence_cleared_at` | (`proposal_id`, `operation`) 唯一，每个提案最多一次 Write 和一次 Undo。`phase` 取 `Registered`、`Prepared`、`MaybePlaced`、`Settled`；`outcome` 在 Settled 时取 `Applied`、`Abandoned` 或 `NeedsReview`。`temp_name` 只存文件名，位置由目标父目录决定。部分索引 WHERE `phase <> 'Settled' OR outcome = 'NeedsReview'`，供启动恢复扫描。 |
-| `provenance` | `seq`、`write_op`、`operation`、`node`、`principal`、provider 与 model、plugin 三列、`proposal_id`、`undo_of`、`run_id`、`context`（JSON）、`approved_by`、`created_at`、`base_fingerprint`、`new_fingerprint`、`status` | `write_op` 唯一且非空，与结算同事务创建。`node` 外键 ON DELETE SET NULL，节点被保留策略删除后溯源仍可查询。索引 (`proposal_id`)、(`undo_of`)。 |
+| `write_ops` | `seq`、`id`、`proposal_id`、`operation`、`path`、`target_kind`、`phase`、`outcome`、`base_fingerprint`、`expected_fingerprint`、`selected_hunks`（JSON）、`temp_name`、`temp_identity`、`parent_identity`、`temp_flushed`、`replaced_evidence`（JSON）、溯源上下文列、`created_at`、`updated_at`、`settled_at`、`evidence_cleared_at` | (`proposal_id`, `operation`) 唯一，每个提案最多一次 Write 和一次 Undo。`phase` 取 `Registered`、`Prepared`、`MaybePlaced`、`Settled`；`outcome` 在 Settled 时取 `Applied`、`Abandoned` 或 `NeedsReview`。`temp_name` 只存文件名，位置由目标父目录决定。部分索引 WHERE `phase <> 'Settled' OR outcome = 'NeedsReview'`，供启动恢复扫描。 |
+| `provenance` | `seq`、`id`、`write_op`、`operation`、`node`、`principal`、provider 与 model、plugin 三列、`proposal_id`、`undo_of`、`run_id`、`context`（JSON）、`approved_by`、`created_at`、`base_fingerprint`、`new_fingerprint`、`status` | `write_op` 唯一且非空，与结算同事务创建。`node` 外键 ON DELETE SET NULL，节点被保留策略删除后溯源仍可查询。索引 (`proposal_id`)、(`undo_of`)。 |
 | `write_archives` | `proposal_id` 主键、`path`、`kind`、`principal`、`owner_id`、`base_fingerprint`、`new_fingerprint`、`status`、`applied_hunks`、`conflict`、`undone_at`、撤销后版本三列、`diff`（JSON，协议 `DiffHunk` 数组）、`created_at`、`updated_at`、`expires_at`、`provenance` | 只由 write 读写。状态列与 `write_ops` 结算、撤销结果同事务更新。索引 (`updated_at` DESC, `proposal_id` DESC) 供 `write.list` 分页。 |
 
 `write_ops` 的各阶段对应写入篇的步骤：登记意图写入 `Registered`；独占创建并刷新临时文件后记下文件身份，转 `Prepared`；最终复核前转 `MaybePlaced`；结算时在一个事务内写入 `outcome`、`provenance`、`changes` 与档案状态并转 `Settled`。证据清理排在提交之后，完成时记 `evidence_cleared_at`。[恢复判定](write-path.md#两个差异块只采纳一个)
 
 ### 打开、恢复与清理
 
-1. 持锁后打开库：执行 `PRAGMA quick_check`，核对 `user_version` 与 `workspace_id`，再将 `launch_seq` 加一。
+1. 选定活动库（见下文“恢复顺序”）后打开：执行 `PRAGMA quick_check`，核对 `user_version` 与 `workspace_id`，再将 `launch_seq` 加一并提交。此后才开放写入与标识分配。
 2. 删除旧启动的 `applied_inputs`，删除没有对应 Write 操作的 `write_archives`（档案写入后、意图登记前中断的遗留），再按写入篇判定 `phase <> 'Settled'` 的操作。
-3. 迁移前用 SQLite 在线备份写出 `history/history.db.backup-{schema}-{UTC 时间}`，保留最近 3 份。`quick_check` 失败时将库及其日志文件改名为 `history.db.corrupt-{UTC 时间}`，优先恢复通过检查的最新备份；没有可用备份时新建库，取新的 `epoch`，并报告历史缺失。这些副本只与 `history.db` 同目录存放，不新增目录。
+3. 迁移前用 SQLite 在线备份写出 `history/history.db.backup-{schema}-{UTC 时间}`，保留最近 3 份。所有副本只与 `history.db` 同目录存放，不新增目录。
+
+**恢复顺序**。活动库 `history.db` 缺失、`quick_check` 失败，或迁移失败需要回退到迁移前备份时，按下面的顺序处理。每一步都以磁盘上的文件作为下一次启动的判断依据：
+
+1. 用 SQLite 在线备份把选中的备份复制为候选库 `history.db.restore-{UTC 时间}`；没有通过检查的备份时，候选库是新建的空库，并报告历史缺失。
+2. 打开候选库，执行 `quick_check`，核对 `user_version` 与 `workspace_id`。在**一个事务**内写入新的 `id_era`、把 `launch_seq` 加一，并写入恢复标记 `restored_from`（备份文件名或 `new`）。提交后关闭连接，刷新文件与目录。恢复标记存在，就说明换代已经提交。
+3. 把损坏或待回退的活动库及其 `-wal`、`-shm` 改名为 `history.db.corrupt-{UTC 时间}`；迁移回退时改名为 `history.db.failed-{UTC 时间}`。
+4. 把候选库改名为 `history.db`，刷新目录，然后按第 1 步打开。
+
+重启时先看候选库再看活动库。没有恢复标记的候选库是未完成的，删除后按活动库的状态重新判断。有恢复标记的候选库说明换代已提交、安装尚未完成（第 4 步的改名会让候选文件名消失），从第 3 步继续安装它，不论活动库当前能否通过检查。没有候选库时才直接打开活动库。候选库在安装前从不对外服务、也不分配标识。
 4. 保留策略只删除 `status` 为 Abandoned 或 Archived 的节点（含被 Archived 封装吸收的节点）及其 changes，且须同时满足：不被 `paths` 或 `path_refs` 引用、没有仍保留的子节点、不关联未结算或 NeedsReview 的写入操作。每批在一个事务内从叶子开始删除。
 5. `retention.max_age_days` 大于 0 时，已结算且结果不是 NeedsReview、超过期限的 `write_archives` 一并删除；之后 `write.get` 返回 `write.proposal_not_found`。溯源不随档案删除。
 
 ## 观察事务
 
-workspace 将同一份观察交给 Document 和 History。[初扫期间连续保存](workspace.md#初扫期间连续保存)说明何时形成可发布的观察。history 的单写入者按路径顺序读出最后持久 head、开放的 series 和操作标识，再执行 core 转换。
+workspace 将同一份观察交给 Document 和 History。[观察的三个时点](workspace.md#从文件字节到同一份观察)说明何时形成可发布的观察。history 的单写入者按路径顺序读出最后持久 head、开放的 series 和操作标识，再执行 core 转换。
 
 | 输入与上一次有效观察的关系 | 本次提交 |
 | --- | --- |
