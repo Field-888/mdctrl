@@ -17,7 +17,7 @@ flowchart LR
 ```
 
 1. 启动先订阅 workspace 变化，再取初扫清单与 ScanSummary。缺库时 `Missing`、版本 0，构建任务为 Building；已有库检查 schema、分词器和完整性。`index.update` 可指定确切路径，省略则对账整个清单；缺库时走全量构建。User 显式 update/rebuild 获得 Job，第二个并发任务返回 `index.busy`。
-2. 初扫或 `document.changed` 使路径入队，去抖合并编辑器临时文件与改名保存。新指纹与旧条目相同且配置有效时跳过抽取，仍更新覆盖状态。`history_state=Lagged` 不阻塞。事件丢失或分支切换大量变化时，以最新清单和磁盘指纹重做差分。[两次保存的交接](workspace.md#初扫期间连续保存)
+2. 初扫或 `document.changed` 使路径入队，同一路径的多次变化合并为一项；编辑器临时文件与改名保存已在 workspace 的[读取防抖](workspace.md#每条路径的读取与解析槽)中合并。新指纹与旧条目相同且配置有效时跳过抽取，仍更新覆盖状态。`history_state=Lagged` 不阻塞。事件丢失或分支切换大量变化时，以最新清单和磁盘指纹重做差分。[两次保存的交接](workspace.md#初扫期间连续保存)
 3. 对可读版本从 server 的模型缓存取得**匹配此快照**的 DocModel，缺失时等待同版整篇解析。提取路径、标题、各级标题、正文及 frontmatter 文本，按块保存纯文本到源码的区间映射，重用 render 的大纲锚点。写事务前复核路径的当前目标，迟到的旧模型丢弃，重排当前版本。解析失败的路径保留可读旧项并登记覆盖缺口。[DocModel 抽取](../mdctrl-render/doc-model.md#6-元数据与抽取)
 4. 用新出链替换旧出链，仅 Document 边参与反链。Resource、External 保存为出链，Unresolved 保存原目标及源码范围。锚点或路径变动时也重解指向它的旧边和未解析边；取新旧源、目标的并集供 health 刷新。只有确认删除才移除文档索引项；failed region 中旧条目保留并标过期。
 5. 同一批事务提交 FTS、偏移映射、路径集合、链接图、覆盖及递增版本。事务成功才交换可读快照、发 workspace scope 的 `index.updated`。磁盘满则回滚整批，保留旧库和脏路径，记 `last_error`、发 `index.failed`。队列非空为 Stale；已处理完但目录仍不可枚举，可为 Ready 且 `coverage.complete=false`。任务与数据状态独立。[索引状态](../mdctrl-protocol/domain/index.md#3-状态任务与版本)

@@ -133,9 +133,74 @@ sequenceDiagram
 3. 在可并发收尾的解析 worker 中，C 进入该路径的最新读取槽，解析 C 先完成并发布 C 的模型。B 最后完成，调度者发现版本已被替换，丢弃其模型和诊断。若 B 已经形成并提交观察，历史保留该次观察；若 B 从未形成可确认观察，历史只记录实际确认的 A、C。仅看两条路径提示无法恢复中间字节。
 4. 读者取得 C 的摘要与 View；History 消费已接受的观察序列，Index 消费最新快照及匹配的 DocModel，同一指纹通知可合并。索引提交前搜索仍读旧 IndexVersion。断言晚到的 B 不能回写文档、历史头、全文或链接图。[索引提交](index.md#快照与增量提交)
 
+## 解析调度与限制
+
+render 的 parse 与 doc-model 是纯函数，调度、缓存与限制值由 server 决定。[render 调度边界](../mdctrl-render/parse.md#7-解析契约与调度边界) · [布局缓存](../mdctrl-render/layout.md#10-缓存与调度)
+
+### 每条路径的读取与解析槽
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Debouncing: 监听提示
+  Debouncing --> Debouncing: 窗口内再次提示
+  Debouncing --> Reading: 安静 150 ms 或累计 1 s
+  Idle --> Reading: server 写入结算、View 缺模型、扫描
+  Reading --> Idle: 指纹未变
+  Reading --> Queued: 新指纹，登记为最新目标
+  Queued --> Parsing: worker 取走
+  Parsing --> Queued: 完成时已有更新目标，结果丢弃
+  Parsing --> Idle: 安装模型或记录失败
+```
+
+| 触发 | 处理 |
+| --- | --- |
+| 监听提示 | 按路径防抖：最后一次提示后安静 150 ms 才读取；连续提示时从第一次起最迟 1 s 读取一次。编辑器“写临时文件再改名”的保存在窗口内合并为一次读取。 |
+| server 写入结算、撤销 | 不防抖，结算后立即读取，形成 ServerWrite 观察。 |
+| `document.view` 请求的版本没有模型 | 不防抖，进入交互队列。 |
+| 初扫与全量对账 | 按枚举顺序读取，解析进入后台队列。 |
+| 解析选项或 parser 版本变化 | 所有 DocModelKey 失效。已打开文档进交互队列重解析，其余文档在下次查看或索引需要时进后台队列。 |
+
+每条路径同时最多一个解析任务在运行、一个待执行目标；更新的目标替换待执行目标。读取指纹与当前模型相同则不解析。完成时按[观察的接受规则](#从文件字节到同一份观察)核对版本，过期结果丢弃。
+
+### 并发与优先级
+
+- 解析 worker 数为 `available_parallelism − 1`，限制在 1 到 4 之间。
+- 两个队列：交互队列（等待中的 View、已打开文档）与后台队列（扫描、索引追赶、选项变更）。worker 先取交互队列；worker 多于 1 个时，后台任务最多占用 worker 数减 1，保证总有一个 worker 可以处理交互任务。任务之间切换，运行中的解析不中断。
+- 解析本身不设超时，耗时由下面的限制约束。等待解析的 View 请求受请求自身的 `timeout_ms` 约束，超时返回 `runtime.timeout`，解析继续，模型安装后可直接命中。
+
+### 模型与布局缓存
+
+| 缓存 | 键 | 容量与淘汰 |
+| --- | --- | --- |
+| DocModel | DocModelKey（文档指纹 + parser 版本 + 解析选项版本） | 按估算字节数 LRU，上限 128 MiB。在途 View 与正在抽取的索引任务持有的条目不淘汰。 |
+| DocLayout | DocModelKey + width | 按估算字节数 LRU，上限 64 MiB。不同会话相同宽度共用条目。DocModel 被淘汰时，其所有布局一并失效。 |
+
+### 解析限制
+
+| 限制 | 值 | 超出时 |
+| --- | --- | --- |
+| 单文档字节数 | 8 MiB | 读取阶段判定，文档为 `Unreadable`，打开返回 `document.unreadable`，不进入解析。 |
+| AST 节点数 | 1,000,000 | fatal `ParseError` |
+| 块嵌套深度 | 诊断阈值 64，fatal 阈值 128 | 超过 64 产生输入诊断并继续；超过 128 为 fatal `ParseError` |
+| 单行字节数 | 64 KiB | 输入诊断，继续解析与布局 |
+
+这些值是 server 常量，不属于配置键。它们随解析选项一起传给 render，并计入解析选项版本；修改任一值都会使已有 DocModelKey 失效。
+
+fatal `ParseError` 时保留旧模型及其原版本标签，Document 仍为 `Present`。请求该新版本的 `document.view`：超限返回 `document.unreadable`，`details.reason` 为 `parse_limit`；parser 内部失败返回 `internal`。内容更新后重新解析。
+
+`document.unreadable` 的 `details` 按 core 的约定携带路径与原因，`reason` 取 `permission_denied`、`invalid_utf8`、`size_limit` 或 `parse_limit`。[core 错误码映射](../mdctrl-core/error.md)
+
+### 新版本何时可读
+
+protocol 不另设“视图就绪”事件。workspace 确认新快照后发布 `document.changed`；client 随即请求 View，该请求在交互队列中等待本版本解析完成，结果直接返回。媒体区域的就绪仍由 `media.ready`、`media.failed` 通知。
+
 ## 实现验证
 
 - 在自定义共享配置含注释、init 中断、准备期间出现同名文件三种情况下重复 init，核对原文件字节与已有 WorkspaceId。
 - Linux、Windows、WSL 挂载盘分别运行两进程竞争、持锁进程崩溃、递归新增目录与监听溢出试验。事件不可靠时使用轮询；无法可靠独占的卷拒绝可写服务。
 - 用非 UTF-8 路径和内容、CJK 文件名、超长文件、不可枚举目录和暂时占用的文件分别测试覆盖。恢复权限后区分从 Unreadable 恢复与补全 Unknown。
 - 用内部目录符号链接、大小写变体、Windows 短名和硬链接测试文档与资源两入口。路径字符串不能识别硬链接身份；实现期核验文件身份与别名处理，无法确认边界时拒绝相应访问。
+- 用编辑器“临时文件 + 改名”保存、连续每 100 ms 写一次的脚本与一次性批量改动，检查读取次数符合 150 ms 安静窗口与 1 s 上限，且最终模型对应最后内容。
+- 后台初扫数千篇文档时打开一篇未解析文档，测量 View 等待时间，确认交互任务不排在后台积压之后。
+- 用 8 MiB 边界、百万节点、深度 64 与 128、64 KiB 单行的夹具，核对诊断、fatal 错误码与 `details.reason`；含 CJK 长行的夹具同时检查窄终端布局。
