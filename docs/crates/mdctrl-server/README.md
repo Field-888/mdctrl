@@ -11,7 +11,7 @@ server 是工作区的组合根。它持有领域状态，执行文件与数据�
 | 工作区与 Document · ylgd0915 | 锁、配置快照、文档清单、扫描覆盖、当前可读版本、元数据与监听队列。正文的事实来源是工作区文件。 | [发现、观察与整篇解析](workspace.md) |
 | History · ylgd0915 | 持久的路径历史树、节点与变化、引用、身份关联、写入意图与溯源 | [观察事务与恢复](history.md) |
 | 写入 · ylgd0915 | 工作区内存中的提案、稳定 owner、短期写门与有界撤销缓存；已进入落位流程的写入意图、差异档案与结算证据持久化（与意图同存 `history.db`，由 write 独占读写） | [审批、部分写入与撤销](write-path.md) |
-| Index／health · ylgd0915 | 独立可重建的全文与链接图库、单一索引写入者；健康检查按请求读取证据 | [重建与搜索](index.md) · [覆盖与报告](health.md) |
+| Index／health · ylgd0915 | 独立可重建的全文与链接图库、单一索引写入者；健康检查按请求读取证据 | [重建与搜索](index.md) · [index.db 表结构](index.md#indexdb-表结构) · [覆盖与报告](health.md) |
 | Git · ylgd0915 | 出站采集任务；History 持有整合结果，Agent 的按需差异留在本次运行 | [Git 快照](git.md) |
 | View／media · ylgd0915／field | server 缓存 DocModel、DocLayout；media 持有产物缓存、依赖及关注者。client 负责终端栅格化。 | [View 装配](#view-装配与缓存) · [媒体](media.md) |
 | Agent／MCP · ylgd0915 | 工作流、上下文与发起会话内的报告；MCP host 将外部只读访问映射为服务调用 | [Agent 与 MCP](agent-mcp.md) |
@@ -34,7 +34,7 @@ flowchart LR
   S --> R[Reply 投影]
 ```
 
-组合根依次准备 workspace 与锁、打开持久库并恢复意图、构造 core Bus 和注册表、注册 Workspace／Document／History 和写入处理器；随后注入 render 适配、index、health、git、media 的依赖，再注册 plugin、Agent 与 MCP hosts。内置注册冲突导致启动失败；单插件动态注册失败只影响该插件。后台任务和 transport 最后接入。[core 的服务注册与分派](../mdctrl-core/bus.md#4-分派)
+组合根依次准备 workspace 与锁、打开持久库并恢复意图、构造 core Bus 和注册表、注册 Workspace／Document／History 和写入处理器；随后注入 render 适配、index、health、git、media 的依赖，再注册 plugin、Agent 与 MCP hosts。内置注册冲突导致启动失败；单插件动态注册失败只影响该插件。后台任务和 transport 最后接入。各模块的 Bus 注册、事件订阅与模块间句柄见[模块划分与内部接口](modules.md)。[core 的服务注册与分派](../mdctrl-core/bus.md#4-分派)
 
 以 User 审批为例，transport 解出 Request，按会话、原语目录、大小与能力检查，写入者再次校验审批角色、目标和提案状态。server 将原语映射为同步 BusCommand，由唯一处理器串行应用选中差异。长 I/O 通过有界任务传回结果，在提交点复核版本；查询以 BusQuery 读不可变快照。Job 则先登记任务并返回 Accepted，不能占用分派线程等外部进程结束。
 

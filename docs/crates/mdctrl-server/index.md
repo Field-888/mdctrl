@@ -56,6 +56,57 @@ flowchart LR
 
 正常运行走同一顺序：先持久登记准备记录，再替换活动文件，重开核对版本、覆盖与抽样查询，最后提交选择记录并恢复分派。任何准备或重开错误均不提前发布新版事件。此过程允许短暂停止**获取新的读快照**；大耗时构建发生在切换前，读者可一直查询旧库。
 
+## index.db 表结构
+
+### 存储约定
+
+- 索引写入者持有唯一的写连接，写事务使用 `BEGIN IMMEDIATE`；查询使用只读连接，一次请求在一个读事务内完成。
+- 打开时设置 `foreign_keys = ON`、`synchronous = NORMAL`。索引可以重建，不使用 history.db 的 FULL。日志模式与 history.db 相同：默认 WAL，网络文件系统或 WSL 访问的 Windows 盘使用 DELETE。普通表声明为 `STRICT`。
+- `PRAGMA user_version` 记录索引 schema 版本，与 `meta.toml` 的 `schema_version` 无关。版本不符时不迁移，按缺库处理并全量构建。
+- 时间列为 INTEGER（UTC 毫秒）。路径列保存 `DocumentPath` 原文，按字节比较。枚举列保存 protocol 变体名原文，用 CHECK 限定取值。
+- 源码位置按 protocol 的 `SourcePosition` 保存：行、列均为 1-based，列按 Unicode 标量计数，区间结束端开后。
+
+### 表与约束
+
+| 表 | 主要列 | 约束与说明 |
+| --- | --- | --- |
+| `index_meta` | `key` 主键、`value` | 键：`index_version`、`built_at`、`updated_at`、`tokenizer`、`pinyin`、`extract_key`、`coverage_complete`、`last_error`（JSON 的 `ErrorInfo`）。`extract_key` 记录抽取所用的 parser 版本与解析选项版本，不一致时现有条目全部视为待重抽。`tokenizer`、`pinyin` 改变需要重建。`weights.*` 只在查询时传给 `bm25`，修改后立即生效；`include_ignored` 改变文档清单，按对账增删条目。 |
+| `documents` | `doc_id` 主键、`path`、`fingerprint`、`size`、`model_key`、`title`、`indexed_at`、`stale` | `path` 唯一。`fingerprint` 是抽取所用的文档指纹，与 workspace 当前指纹相同则跳过。`stale = 1` 表示该文档位于覆盖缺口中，保留的是旧版本条目。 |
+| `coverage_gaps` | `path` 主键、`reason`、`observed_at` | `reason` 取 `CoverageReason` 的变体名。行集合即 `IndexCoverage.failed_regions`，与覆盖状态同批提交。 |
+| `fts` | FTS5 虚表：`path`、`title`、`headings`、`body`、`meta`、`pinyin` | `rowid = doc_id`。`body` 是各块纯文本按文档顺序以换行拼接；`meta` 是 frontmatter 的值文本；`pinyin` 只在 `pinyin = true` 时写入标题与路径的拼音，其余情况为空串。排序使用 `bm25(fts, weights.path, weights.title, weights.title, weights.body, weights.body, weights.title)`：标题与各级标题用标题权重，正文与元数据用正文权重。 |
+| `text_segments` | `doc_id`、`seq`、`text_start`、`text_end`、`src_start_line`、`src_start_col`、`src_end_line`、`src_end_col`、`linear` | 主键 (`doc_id`, `seq`)，外键 ON DELETE CASCADE。把 `body` 中的 UTF-8 字节区间映射回源码区间。`linear = 1` 表示该段文本逐字来自单行源码，命中可按标量偏移精确换算列号；`linear = 0`（含实体、转义、跨行软换行的段）时命中映射为整段的源码区间。 |
+| `anchors` | `doc_id`、`anchor`、`block_id`、`line` | 主键 (`doc_id`, `anchor`)，外键 ON DELETE CASCADE。`anchor` 与 render 生成的大纲锚点一致，供链接解析与断锚检查。 |
+| `links` | `link_id` 主键、`src_doc_id`、`seq`、`kind`、`raw_target`、`target_path`、`target_anchor`、`anchor_ok`、源码区间四列 | `src_doc_id` 外键 ON DELETE CASCADE。`kind` 取 `Document`、`Resource`、`External`、`Unresolved`。`target_path` 对 Document、Resource 为解析后的路径；对 Unresolved 保存按工作区规则规范化后的候选路径，无法规范化时为空。`anchor_ok` 只对带锚点的 Document 链接有值。索引 (`target_path`, `kind`) 用于反链与路径出现、消失时的重解析；索引 (`src_doc_id`, `seq`) 用于出链分页。 |
+
+- 反链查询：`kind = 'Document'` 且 `target_path` 等于目标的行，按来源文档路径、`seq` 排序。
+- 新文档出现或文档删除时，用 (`target_path`) 索引找出指向该路径的 Unresolved 与 Document 边，在同一批事务中改写 `kind`。锚点集合变化时重算指向该文档的 `anchor_ok`。
+- 文件名查找 `search.find` 只读 `documents.path` 与 `title`；索引写入者在每次发布版本时重建内存中的路径集合，不另建表。
+
+### 版本与切换记录
+
+`index_version` 存在 `index_meta`，每个提交批次在同一事务内加一；候选库从活动库版本加一开始。
+
+候选库建在 `cache/tmp/index-{UTC 毫秒}.db`。切换记录保存在 `cache/index.switch.json`，不放进任一库里，因为它要说明哪个库是活动库：
+
+```json
+{
+  "phase": "Prepared",
+  "active_version": 12,
+  "candidate": "tmp/index-1765353600000.db",
+  "candidate_version": 13,
+  "backup": "tmp/index-backup-12.db",
+  "updated_at": "2026-12-10T08:00:00.000Z"
+}
+```
+
+`phase` 取 `Prepared` 或 `Completed`，路径相对 `cache/`。记录用临时文件加原子替换写入。启动时按[切换中断时打开哪个库](#切换中断时打开哪个库)的表格处理；`Completed` 之后删除备份与记录文件。记录缺失或无法解析时，直接打开 `cache/index.db` 并核验 `user_version` 与完整性。
+
+### 打开与清理
+
+1. 持锁后先处理切换记录，再打开 `cache/index.db`：执行 `PRAGMA quick_check`，核对 `user_version`、`tokenizer` 与 `pinyin`。任一不符时状态为 Missing 或 Error，启动全量构建；旧库在新库安装前保留可读则继续服务。
+2. 删除 `cache/tmp/` 中不被切换记录引用的 `index-*.db` 及其日志文件。
+3. 以当前清单对账 `documents`：指纹不同或 `extract_key` 不符的路径进入脏队列，清单中已确认删除的路径移除条目。
+
 ## 中文两字查询的验证
 
 默认配置使用 FTS5 的 simple 分词器，拼音默认关闭。实现期用同一构建环境验证 bundled SQLite 的 FTS5、扩展注册、词典打包与离线加载。分词器、词典或排序配置变化时重建派生数据。加载失败保留可用旧库并报告错误；没有可读库则进入 Error。切换分词器应显式修改配置再重建，避免查询时悄悄改变召回集合。[技术选型的中文检索记录](../../techStack.md#82-中文检索)
