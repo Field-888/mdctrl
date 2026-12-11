@@ -1,6 +1,6 @@
 # 文档历史
 
-> 文档状态：已确认 · 最后复核：2026-12-10
+> 文档状态：已确认 · 最后复核：2026-12-11
 
 ## 每个路径的持久记录
 
@@ -38,28 +38,29 @@
 | 写入操作标识（内部） | `wo{era}-{seq}` | `write_ops.id` |
 | `ProposalId` | `wp{era}-{launch_seq}-{n}` | `write_ops.proposal_id`、`write_archives.proposal_id` |
 
-- `era` 是标识代号，格式为 `{UTC 毫秒}{8 位随机十六进制}`，当前值保存在 `history_meta` 的 `id_era`。新建库，以及每次用备份或空库替换活动库时，都在**候选库**里先生成新代号并提交，再把候选库安装为活动库，顺序见[打开、恢复与清理](#打开恢复与清理)。因此活动库里的代号从未在别处分配过标识，活动库安装之前 history 也不分配任何标识，期间的观察按历史拒写处理（`Lagged`）。
+- `era` 是标识代号，格式为 `{UTC 毫秒}{8 位随机十六进制}`，当前值保存在 `history_meta` 的 `id_era`。新建库，以及每次用备份或空库替换活动库时，都先在**准备文件**里生成新代号并提交，确认可独立重开后改名为**可安装文件**，再把它安装为活动库，顺序见[打开、恢复与清理](#打开恢复与清理)。文件名处于哪个阶段，是判断本次换代是否完成的唯一依据；库内的 `restored_from` 只记录来源供诊断，备份可能本来就带着以前恢复留下的值。因此活动库里的代号从未在别处分配过标识。活动库安装并打开之前，history 不分配任何标识，期间的观察按历史拒写处理（`Lagged`）。
 - `seq` 由 `INTEGER PRIMARY KEY AUTOINCREMENT` 生成，只在本库内部用于外键与排序。`ChangeId` 的降序定义为 `seq` 降序，不按字符串比较。
 - 标识在插入行时按当时的 `id_era` 拼出，写入带 UNIQUE 约束的 `id` 列，之后不再改写。查询一律按 `id` 列精确匹配，不从字符串里解析 `seq` 去定位行。备份中已有的记录保留原 `id`，恢复后照常解析；备份之后发出、随原库丢失的标识在表中不存在，返回对应的 not_found。恢复后的库会从备份的 `seq` 继续编号，但新行带着新的 `era`，拼出的字符串与丢失的标识不同。
 - 持锁启动并完成恢复后，`launch_seq` 在 `history_meta` 中加一并提交，`n` 是本次启动内存中的递增序号，因此 `ProposalId` 跨重启唯一，差异档案可以用它做主键。备份恢复会使 `launch_seq` 回退，但同时换代，新的 `ProposalId` 前缀不同，不会与丢失的提案重名。`launch_seq` 加一写入失败时，本次启动的 `ProposalId` 改用 `wp{era}-x{启动 UTC 毫秒}{8 位随机十六进制}-{n}`：`x` 段与数字启动序号不重叠，随机部分避免时钟回拨时与此前同样回退的启动重名。
 - 所有标识都是不透明 ASCII 字符串，最长不超过 80 字节，在 protocol 的 128 字节上限之内；client 不解析其中结构。[ID 约定](../mdctrl-protocol/base.md#21-通用标识)
 
-例：备份时 `nodes.seq` 到 40、代号为 `E1`；原库之后又向 client 发出 `hn{E1}-41`，然后损坏。
+例：备份文件来自一个曾经恢复过的活动库，库内 `id_era` 为 `E1`，`restored_from` 已有上一次恢复留下的值，`nodes.seq` 到 40。备份之后，原库又向 client 发出 `hn{E1}-41`，然后损坏。本次恢复在时刻 `T1` 开始。
 
-| 情形 | 重启选用的库 | 何时允许分配标识 | 旧 40 与旧 41 |
-| --- | --- | --- | --- |
-| 正常恢复 | 候选库从备份复制，换代为 `E2` 并提交，安装为 `history.db` | 安装并重新打开后。新节点为 `hn{E2}-41` | `hn{E1}-40` 命中原记录；`hn{E1}-41` 不在 `id` 列中，返回 `history.node_not_found` |
-| 候选库换代提交前崩溃 | 候选库没有恢复标记，判为未完成并删除；活动库仍是损坏的原库，重新从备份建候选库，换代为 `E2′` | 同上，新节点为 `hn{E2′}-41` | 同上 |
-| 换代已提交、开放写入前崩溃 | 候选库仍在：从第 3 步继续，安装 `E2` 候选库；候选库已改名为 `history.db`：直接打开它（`E2`） | 打开后。`E2` 此前从未分配过标识，沿用安全 | 同上 |
-| 之后再次从同一备份恢复 | 新候选库换代为 `E3` | 安装后。新节点为 `hn{E3}-41` | `hn{E1}-40` 仍命中；`hn{E1}-41`、`hn{E2}-41` 都返回 not_found |
+| 中断时点 | 重启时磁盘上的证据 | 重启选用的库 | 新节点 | 旧 40 与旧 41 |
+| --- | --- | --- | --- | --- |
+| 复制完成，本次换代未提交 | `history.db.prep-T1`（仍是 `E1`，带旧 `restored_from`）与损坏的 `history.db` | 准备文件一律删除，不看库内标记。活动库检查失败，重新从备份恢复（`T2`），换代为 `E2` | 安装并打开后为 `hn{E2}-41` | `hn{E1}-40` 命中原记录；`hn{E1}-41` 不在 `id` 列中，返回 `history.node_not_found` |
+| 换代已提交，尚未改名为可安装文件 | `history.db.prep-T1`（`E2` 已提交）与损坏的 `history.db` | 同上，删除准备文件，`E2` 作废且从未使用。重新恢复，换代为 `E2′` | `hn{E2′}-41` | 同上 |
+| 已改名为可安装文件，尚未安装 | `history.db.ready-T1`（`E2`），以及损坏的或已隔离的原库 | 从安装步骤继续：隔离原库（已隔离则跳过），把 `ready-T1` 改名为 `history.db` | `hn{E2}-41` | 同上 |
+| 已安装，尚未开放写入 | `history.db`（`E2`），没有准备文件或可安装文件 | 直接打开 `history.db`。`E2` 此前从未分配过标识，沿用安全 | `hn{E2}-41` | 同上 |
+| `E2` 库开放写入、发出 `hn{E2}-41` 后又损坏，再次用同一备份恢复 | 备份仍是 `E1` 并带旧标记 | 新的准备文件换代为 `E3`，走同一顺序 | `hn{E3}-41` | `hn{E1}-40` 仍命中；`hn{E1}-41`、`hn{E2}-41` 都返回 not_found |
 
-changes、溯源、写入操作与 `ProposalId` 都用当前 `id_era` 拼出，按同一规则处理。
+`ChangeId`、`ProvenanceId`、写入操作标识与 `ProposalId` 都用当前 `id_era` 拼出，按同一规则处理：准备文件和可安装文件在安装前不插入任何行，也不分配 `ProposalId`；history 打开前 write 无法登记意图，在接触目标前失败。备份之后才发出的 `hc{E1}-…`、`hp{E1}-…`、`wo{E1}-…` 与 `wp{E1}-…` 在恢复后的库中不存在，返回对应的 not_found；恢复后新分配的标识带 `E2` 或之后的代号，不会与它们重名。
 
 ### 表与约束
 
 | 表 | 主要列 | 约束与索引 |
 | --- | --- | --- |
-| `history_meta` | `key` 主键、`value` | 键：`workspace_id`、`id_era`、`launch_seq`、`restored_from`、`git_head_ref`、`git_head_commit`、`git_refreshed_at`。打开时 `workspace_id` 与 `meta.toml` 不一致报告 `workspace.state_invalid`。 |
+| `history_meta` | `key` 主键、`value` | 键：`workspace_id`、`id_era`、`launch_seq`、`restored_from`、`git_head_ref`、`git_head_commit`、`git_refreshed_at`。打开时 `workspace_id` 与 `meta.toml` 不一致报告 `workspace.state_invalid`。`restored_from` 只记录最近一次恢复的来源，供诊断，不用来判断恢复进度。 |
 | `paths` | `seq`、`path`、`first_seen_at`、`last_observed_at`、`last_changed_at`、`last_node`、`current_node`、`current_state`、最后可读版本三列、`open_series` | `path` 唯一。`current_state` 取 `Present`、`Unreadable`、`Deleted`、`Unknown`。`open_series` 指向该路径唯一开放的 Modified 节点，无开放 series 时为空。删除文档不删行。 |
 | `path_refs` | `path`、`ref_name`、`ref_kind`、`commit`、`node`、`state`、版本三列 | 主键 (`path`, `ref_name`)。一行同时投影为 `GitRef` 与对应的 `HistoryHead`；`ref_kind` 取 `Branch`、`Tag`、`Detached`。 |
 | `git_refs` | `name` 主键、`kind`、`commit` | 工作区级引用集合，重启后与新采集结果比较，发现离线期间的 commit、amend 与引用移动。 |
@@ -79,17 +80,28 @@ changes、溯源、写入操作与 `ProposalId` 都用当前 `id_era` 拼出，�
 1. 选定活动库（见下文“恢复顺序”）后打开：执行 `PRAGMA quick_check`，核对 `user_version` 与 `workspace_id`，再将 `launch_seq` 加一并提交。此后才开放写入与标识分配。
 2. 删除旧启动的 `applied_inputs`，删除没有对应 Write 操作的 `write_archives`（档案写入后、意图登记前中断的遗留），再按写入篇判定 `phase <> 'Settled'` 的操作。
 3. 迁移前用 SQLite 在线备份写出 `history/history.db.backup-{schema}-{UTC 时间}`，保留最近 3 份。所有副本只与 `history.db` 同目录存放，不新增目录。
-
-**恢复顺序**。活动库 `history.db` 缺失、`quick_check` 失败，或迁移失败需要回退到迁移前备份时，按下面的顺序处理。每一步都以磁盘上的文件作为下一次启动的判断依据：
-
-1. 用 SQLite 在线备份把选中的备份复制为候选库 `history.db.restore-{UTC 时间}`；没有通过检查的备份时，候选库是新建的空库，并报告历史缺失。
-2. 打开候选库，执行 `quick_check`，核对 `user_version` 与 `workspace_id`。在**一个事务**内写入新的 `id_era`、把 `launch_seq` 加一，并写入恢复标记 `restored_from`（备份文件名或 `new`）。提交后关闭连接，刷新文件与目录。恢复标记存在，就说明换代已经提交。
-3. 把损坏或待回退的活动库及其 `-wal`、`-shm` 改名为 `history.db.corrupt-{UTC 时间}`；迁移回退时改名为 `history.db.failed-{UTC 时间}`。
-4. 把候选库改名为 `history.db`，刷新目录，然后按第 1 步打开。
-
-重启时先看候选库再看活动库。没有恢复标记的候选库是未完成的，删除后按活动库的状态重新判断。有恢复标记的候选库说明换代已提交、安装尚未完成（第 4 步的改名会让候选文件名消失），从第 3 步继续安装它，不论活动库当前能否通过检查。没有候选库时才直接打开活动库。候选库在安装前从不对外服务、也不分配标识。
 4. 保留策略只删除 `status` 为 Abandoned 或 Archived 的节点（含被 Archived 封装吸收的节点）及其 changes，且须同时满足：不被 `paths` 或 `path_refs` 引用、没有仍保留的子节点、不关联未结算或 NeedsReview 的写入操作。每批在一个事务内从叶子开始删除。
 5. `retention.max_age_days` 大于 0 时，已结算且结果不是 NeedsReview、超过期限的 `write_archives` 一并删除；之后 `write.get` 返回 `write.proposal_not_found`。溯源不随档案删除。
+
+**恢复顺序**。活动库 `history.db` 缺失、`quick_check` 失败，或迁移失败需要回退到迁移前备份时，按下面的顺序处理。`{T}` 是本次恢复开始的 UTC 毫秒，同一次恢复的文件共用它；所有文件都与 `history.db` 同目录。每一步都以磁盘上的文件名作为下一次启动的判断依据：
+
+1. 删除遗留的准备文件 `history.db.prep-*` 及其 `-journal`、`-wal`、`-shm`。用 SQLite 在线备份把选中的备份复制为准备文件 `history.db.prep-{T}`。没有通过检查的备份时，准备文件是新建的空库，并报告历史缺失；首次 init 新建库也走这个顺序，但不报告缺失。
+2. 打开准备文件，设为 `journal_mode = DELETE`，执行 `quick_check`，核对 `user_version` 与 `workspace_id`。在**一个事务**内写入新的 `id_era`、把 `launch_seq` 加一，并把 `restored_from` 改写为本次来源（备份文件名或 `new`）。提交后关闭连接并刷新文件。
+3. 用新连接重新打开准备文件，再执行 `quick_check`，确认 `id_era` 等于第 2 步生成并留在内存中的值，且目录中没有它的 `-journal`、`-wal` 伴随文件。关闭连接，刷新目录。到这一步才证明新代号已经提交、持久化，文件也能独立重开。
+4. 把 `history.db.prep-{T}` 原子改名为可安装文件 `history.db.ready-{T}`，刷新目录。从此刻起本次换代视为完成。
+5. 把损坏或待回退的活动库连同 `-wal`、`-shm`、`-journal` 改名为 `history.db.corrupt-{T}`（伴随文件保留各自后缀）；迁移回退时改名为 `history.db.failed-{T}`。活动库已不存在时跳过。刷新目录，确认已没有 `history.db-wal`、`history.db-shm`、`history.db-journal`，避免旧日志被套用到新库。
+6. 把 `history.db.ready-{T}` 改名为 `history.db`，刷新目录，然后按本节开头列表的第 1 步打开。`launch_seq` 加一提交之后才开放写入与标识分配。
+
+重启时先按文件名判断，再打开任何库：
+
+| 磁盘上的文件 | 判断与动作 |
+| --- | --- |
+| 有 `history.db.prep-*` | 换代未完成，或尚未确认可独立重开。删除它及其伴随文件，不读取库内的 `id_era` 或 `restored_from`，再按其余文件判断。 |
+| 有一个 `history.db.ready-{T}` | 换代已完成，安装尚未完成。先只读核对它能通过 `quick_check`，再从恢复顺序第 5 步继续，不论活动库当前能否通过检查。核对失败时把它改名为 `history.db.corrupt-{T}`，从恢复顺序第 1 步重新开始，生成新的代号。 |
+| 有多个 `history.db.ready-*` | 正常流程不会出现，因为安装完成前不会开始下一次恢复。全部保留，报告 `workspace.state_invalid`，不猜测应安装哪一个。 |
+| 没有准备文件或可安装文件 | 按本节开头列表的第 1 步打开 `history.db`。它缺失或检查失败时，从恢复顺序第 1 步开始。 |
+
+准备文件与可安装文件在安装前从不对外服务，也不分配任何标识。
 
 ## 观察事务
 
@@ -152,4 +164,4 @@ sequenceDiagram
 
 `last_changed_at` 表示观察到内容或状态发生变化的时间。即使系统时钟回拨也不重写旧记录，分页并列项按 ChangeId 排序；毫秒 UTC 时间、Git 的提交时间与本进程 DocumentRevision 各自保留原有语义。Active 查询通过封装包含被吸收的 changes，Audit 还可定位失去引用的旧提交。若历史库无法打开且无法安全恢复持久状态，启动停在恢复步骤；运行中拒写则按前述 Lagged 流程服务。
 
-实现期用一万条路径、十万条 change 测量摘要、分页、库体积；在各事务提交前后注入断电／拒写，分别验证回滚和重复恢复。另测删除后同内容恢复、多个同指纹模板、切换分支与 amend。Linux 与 WSL 挂载盘分别验证 SQLite 日志、备份及复原；不能保证一致恢复的组合禁用对应日志策略或拒绝写入。
+实现期用一万条路径、十万条 change 测量摘要、分页、库体积；在各事务提交前后注入断电／拒写，分别验证回滚和重复恢复。另测删除后同内容恢复、多个同指纹模板、切换分支与 amend。用一份自带旧 `restored_from` 的备份，在恢复顺序每一步之后杀进程并重启，核对重启选用的库与上文示例表一致，旧 40 始终命中原记录，旧 41 及其他备份后发出的标识从不指向恢复后新建的行；Windows 上没有目录 fsync，改名的持久性以写穿改名等方式实测。Linux 与 WSL 挂载盘分别验证 SQLite 日志、备份及复原；不能保证一致恢复的组合禁用对应日志策略或拒绝写入。

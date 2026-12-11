@@ -1,6 +1,6 @@
 # mdctrl-server 技术设计
 
-> 文档状态：已确认 · 最后复核：2026-12-10
+> 文档状态：已确认 · 最后复核：2026-12-11
 
 server 是工作区的组合根。它持有领域状态，执行文件与数据库操作，调度 render、services 与外部 hosts，并把提交结果投影成 client 可读取的响应与订阅事件。本目录描述实现目标；当前 Rust crate 仍是 scaffold。共享契约以 foundation 定稿的 architecture、protocol、core 与 render 文档为准。[服务器组成](../../architecture.md#5-服务器组成) · [服务原语与跨域流程](../mdctrl-protocol/domain.md#5-跨域流程)
 
@@ -61,7 +61,7 @@ flowchart LR
 | 滚动、翻页、高度变化 | 同宽度只对布局切片。传源码定位时 server 用 SourceIndex 选实际起点；位置落在不产生布局行的区域（frontmatter、链接引用定义）时，取该位置之后的第一条布局行；之后没有布局行时取包含最后一条布局行的视口，即 `start_line = max(0, total_lines − height)`；文档没有布局行时返回 `start_line = 0` 与空行列表。 | 布局、解析和媒体产物 |
 | 主题变化、媒体完成、索引或健康变化 | 更新主题相关资源或链接、诊断投影；固定媒体区域替换，普通文本不重新折行。 | 同版同宽 DocLayout |
 
-`document.view` 省略 version 取 latest，有 version 仅匹配指纹；失配返回 `document.version_mismatch` 和当前版本。render 将选定视口切成 RenderView，server 再装配 protocol View：保留 BlockId、样式 token、修饰、显示宽度与源码范围，空白行投影为空文本行；从 LinkId 解析 ViewLink，从 MediaId 绑定 ResourceId，合并本版视口内诊断。带位置的 health finding 可作行内诊断，无源码位置的文档级诊断仅随起始页返回。成功查看由 server 另调度一次历史观察，保持查询处理器只读。client 收到响应按代次和请求上下文判定是否仍适用，并栅格化；订阅事件提示重取 View。[布局缓存](../mdctrl-render/layout.md#10-缓存与调度) · [视口切片](../mdctrl-render/view.md#3-视口切片) · [中文跳转与旧媒体](media.md#窄终端中文命中与旧媒体任务)
+`document.view` 省略 version 取 latest，有 version 时只与该路径已发布版本的指纹比较；路径还有未发布的当前目标时，先在原请求超时内等待它发布或失效，失配返回 `document.version_mismatch` 和完整的已发布版本。[读取请求的规则](workspace.md#从文件字节到同一份观察)render 将选定视口切成 RenderView，server 再装配 protocol View：保留 BlockId、样式 token、修饰、显示宽度与源码范围，空白行投影为空文本行；从 LinkId 解析 ViewLink，从 MediaId 绑定 ResourceId，合并本版视口内诊断。带位置的 health finding 可作行内诊断，无源码位置的文档级诊断仅随起始页返回。成功查看由 server 另调度一次历史观察，保持查询处理器只读。client 收到响应按代次和请求上下文判定是否仍适用，并栅格化；订阅事件提示重取 View。[布局缓存](../mdctrl-render/layout.md#10-缓存与调度) · [视口切片](../mdctrl-render/view.md#3-视口切片) · [中文跳转与旧媒体](media.md#窄终端中文命中与旧媒体任务)
 
 ## 启动与关闭
 

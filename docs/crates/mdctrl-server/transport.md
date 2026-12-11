@@ -1,6 +1,6 @@
 # 传输与会话
 
-> 文档状态：已确认 · 最后复核：2026-12-10
+> 文档状态：已确认 · 最后复核：2026-12-11
 
 ## 连接、握手与接入
 
@@ -32,7 +32,7 @@ A 与 B 同读一篇文档，各自都可使用 RequestId 7。A 的 7 请求 80 
 | --- | --- |
 | RequestId | 哪个并发调用收到这份响应？能否在请求表中找到它并取消？ |
 | generation | A 是否还需要此前宽度的结果？由 client 判定，顺序与 B 无关。 |
-| DocumentVersion | A 的 exact 请求只比较当前指纹，相同则用当前版本生成 View；否则返回 `document.version_mismatch` 及当前版本，由 A 重取 latest。revision 为本进程排序，省略 version 即 latest。 |
+| DocumentVersion | A 的 exact 请求只与该路径已发布版本的指纹比较，相同则用该版本生成 View；路径还有未发布的当前目标时先等待它发布或失效再比较；否则返回 `document.version_mismatch` 及完整的已发布版本，由 A 重取 latest。revision 为本进程排序，省略 version 即 latest。[读取请求的规则](workspace.md#从文件字节到同一份观察) |
 | IndexVersion | B 的搜索（或反链、健康）读到了哪次已提交的索引？新保存可已改变 DocumentVersion，B 仍读旧索引。 |
 
 宽度和源位置影响 server 选择的实际视口，响应中的 `viewport.start_line` 可能经过调整。[中文命中跳转过程](media.md#窄终端中文命中与旧媒体任务)
