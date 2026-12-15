@@ -1,12 +1,12 @@
 # mdctrl-cli 技术文档
 
-> 文档状态：草案 · 最后复核：2026-11-24
+> 文档状态：草案 · 最后复核：2026-12-15
 
 > CLI 是薄客户端：解析命令、连接 server、组织输出、映射退出码，不实现文档业务规则。
 
-**关联 Issue**：[#4 建立 clients crate 技术文档](https://github.com/Field-888/mdctrl/issues/4)
+**关联 Issue**：[#4 建立 clients crate 技术文档](https://github.com/Field-888/mdctrl/issues/4) · [#10 按 foundation 定稿更新 clients crate 文档](https://github.com/Field-888/mdctrl/issues/10)
 
-**相关文档**：[架构](../../architecture.md) · [技术选型](../../techStack.md) · [开发模式](../../devMode.md) · [开发计划](../../devPlan.md) · [mdctrl-tui](../mdctrl-tui/README.md)
+**相关文档**：[架构](../../architecture.md) · [protocol](../mdctrl-protocol/README.md) · [core](../mdctrl-core/README.md) · [render](../mdctrl-render/README.md) · [技术选型](../../techStack.md) · [开发模式](../../devMode.md) · [开发计划](../../devPlan.md) · [mdctrl-tui](../mdctrl-tui/README.md)
 
 **目录**
 
@@ -25,11 +25,11 @@
 `mdctrl-cli` 是 mdctrl 的二进制入口，也是脚本、CI 与 agent 的调用面。它承担四类职责：
 
 - **解析**：命令、子命令、位置参数与全局选项；
-- **连接**：连接现有 server，或按 embedded 形态启动 server；
-- **编排**：把命令转换为 command / query，等待结果；
-- **输出**：生成人类可读或结构化输出，并映射退出码。
+- **连接**：连接现有 server，或按 embedded 形态启动 server，完成 `runtime.hello` / Welcome 握手；
+- **编排**：把命令转换为控制原语或服务原语请求，等待 `Reply<T>`；
+- **输出**：生成 CLI 自己的输出信封或人类可读结果，并映射 `ErrorInfo` 与退出码。
 
-它不承担 Markdown 解析、索引实现、健康规则与文档写入。业务语义由 server 侧 services 负责；CLI 保持薄层，避免脚本行为与 TUI 行为分叉。
+它不承担 Markdown 解析、索引实现、健康规则与文档写入。业务语义由 server 侧 services 负责；CLI 保持薄层，避免脚本行为与 TUI 行为分叉。CLI 信封与 protocol `Reply<T>` 是两层契约，字段映射与退出码边界见[输出](output.md)。
 
 当前脚手架只提供 `--version` 与 `--help`；命令面按 MVP 逐步实现。
 
@@ -79,7 +79,7 @@ mdctrl [全局选项] <命令> [参数]
 
 ### 2.3 参数约定
 
-- 位置参数使用路径或查询串，不做隐式通配；
+- 位置参数使用路径或查询串，不做隐式通配；搜索 `--path` 是工作区相对目录或路径前缀，不是 glob；
 - 路径相对于工作区根解析，越界路径拒绝；
 - 多个路径参数按给定顺序处理；
 - 未知子命令与非法的选项组合返回用法错误；
@@ -110,19 +110,22 @@ mdctrl [全局选项] <命令> [参数]
 | 退出码 | 含义 | 场景 |
 | --- | --- | --- |
 | 0 | 成功 | 命令完成且无阻断问题 |
-| 1 | 运行时失败 | IO、协议、内部错误 |
+| 1 | 运行时失败 | 未归类的 `protocol.*` / `runtime.*`、`internal`、IO 或 `index.failed` |
 | 2 | 用法错误 | 未知命令、非法参数组合 |
-| 3 | 工作区错误 | 未初始化、配置无效、根目录越界 |
-| 4 | 数据不可用 | 索引未建立、检查覆盖不完整、server 不可用、结果过期 |
-| 5 | 检查发现问题 | `check` 发现达到阈值的健康问题 |
-| 130 | 被中断 | 收到 SIGINT |
+| 3 | 工作区错误 | `workspace.*`、`path.rejected`、`permission.denied` 与配置错误 |
+| 4 | 数据不可用 | `index.unavailable` / `index.busy`、`document.state_unknown`、`runtime.timeout` / `runtime.overloaded`、检查不完整、server 不可用、结果过期 |
+| 5 | 检查发现问题 | `check` 发现达到 `--fail-on` 阈值的健康问题 |
+| 130 | 被中断 | 收到 SIGINT/SIGTERM |
 
 规则：
 
 - 退出码是脚本契约，新增码值需要文档与测试同步；
 - `check` 区分“执行失败或检查不完整”（1/3/4）与“达到阈值”（5），便于 CI 分支处理；
-- `--json` 不改变退出码语义；
-- 未捕获 panic 统一映射为 1，并输出诊断。
+- `--json` 不改变退出码语义；`--json` 信封的 `ok` 是 CLI 结果，不直接等同于 protocol `Reply.ok`；
+- `warnings` 不改变退出码；
+- 未捕获 panic 统一映射为 1，并输出诊断；`ErrorInfo.retryable` 只指导是否重试，不另设退出码。
+
+完整退出码与 `ErrorInfo` 映射见[输出](output.md#8-退出码细节)。
 
 输出格式与稳定性见[输出](output.md)。
 
@@ -184,14 +187,15 @@ sequenceDiagram
   U->>C: mdctrl check --json
   C->>C: 解析与校验参数
   C->>S: 解析工作区、连接或启动 server
-  S-->>C: 能力协商
-  C->>S: health query
-  S-->>C: 健康结果
-  C->>C: 组织输出
+  C->>S: Request runtime.hello(protocol, primitives, capabilities, terminal)
+  S-->>C: Reply<Welcome(primitives, capabilities, limits)>
+  C->>S: Request health.check(paths, rules, severity, page)
+  S-->>C: Reply<HealthReport>
+  C->>C: 映射为 CLI 信封并计算退出码
   C-->>U: stdout 结果 + 退出码
 ```
 
-执行顺序固定为：解析 → 校验 → 工作区解析 → 连接 → 请求 → 输出 → 退出。任何阶段失败都走统一错误映射，保证输出与退出码一致。
+执行顺序固定为：解析 → 校验 → 工作区解析与必要的初始化入口 → 连接/握手 → 请求 → 输出 → 退出。`mdctrl init` 是会话建立前的初始化入口，由 server 执行，不作为服务原语；其他命令在握手后调用服务原语。任何阶段失败都走统一错误映射，保证输出与退出码一致。
 
 ## 7 非目标
 

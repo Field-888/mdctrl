@@ -1,10 +1,10 @@
 # 窗格布局
 
-> 文档状态：草案 · 最后复核：2026-11-14
+> 文档状态：草案 · 最后复核：2026-12-15
 
 > 三栏是默认形态，不是唯一形态：窗格布局由 client 计算，文档内部布局由 server 提供。
 
-**相关文档**：[mdctrl-tui](README.md) · [视图状态](view-state.md) · [主题与 CJK](theme-cjk.md) · [架构](../../architecture.md#9-渲染架构)
+**相关文档**：[mdctrl-tui](README.md) · [视图状态](view-state.md) · [主题与 CJK](theme-cjk.md) · [架构](../../architecture.md#9-渲染架构) · [render layout](../mdctrl-render/layout.md) · [protocol view](../mdctrl-protocol/domain/view.md)
 
 ## 1 职责边界
 
@@ -14,7 +14,7 @@
 | 文档布局 | server | 段落、列表、表格、代码块的换行与缩进 |
 | 终端栅格 | client | Cell 坐标、样式与光标 |
 
-client 只决定“把哪个 View 放到哪个矩形里”，不重算文档内部的换行。server 的布局树以视口宽度为输入；窗格尺寸变化时，client 以新宽度重新请求 View。
+client 只决定“把哪个 View 放到哪个矩形里”，不重算文档内部的换行。server 的 DocLayout 以视口宽度为输入，负责段落断行、表格堆叠、媒体预留与显示宽度；窗格宽度变化时，client 以新宽度重新请求 View。首版 View 不表达水平偏移，文档窗格不提供水平滚动。断行与窄宽度规则见 [render layout](../mdctrl-render/layout.md)。
 
 ## 2 默认三栏
 
@@ -56,7 +56,7 @@ client 只决定“把哪个 View 放到哪个矩形里”，不重算文档内�
 
 - 边框使用单线字符，宽度计入窗格；
 - 内边距固定，不随宽度缩放；
-- 文档窗格宽度传给 server 作为布局输入；
+- 文档窗格宽度传给 server 作为布局输入，视口高度不超过 `Welcome.limits.max_view_lines`，超出时分批请求；
 - 状态栏高度固定，内容超长时截断并保留模式与连接状态；
 - 最小宽度不足时先压缩上下文，再压缩导航，最后降级为单栏；
 - 宽字符与 emoji 按终端显示宽度计算，截断不拆分字素簇。
@@ -92,11 +92,11 @@ client 只决定“把哪个 View 放到哪个矩形里”，不重算文档内�
 
 ## 7 滚动与视口
 
-- 文档窗格维护垂直滚动，必要时支持水平滚动；
-- 导航与上下文窗格独立滚动；
-- 滚动以行为单位，宽字符行按显示宽度处理；
-- 视口高度等于窗格内容区高度；
-- 滚动到边界时请求相邻视口，预取范围有限；
+- 文档窗格只维护垂直滚动；文档内容由 server 按当前宽度断行，不通过水平滚动查看未断行内容；
+- 导航与上下文窗格独立滚动，本地界面文本可按 client 规则省略或换行；
+- 滚动以布局行为单位，宽字符按 `display_width` 与 Cell 处理；
+- 视口高度等于窗格内容区高度，但不超过 `Welcome.limits.max_view_lines`；
+- 滚动到边界时请求相邻视口，预取范围有限；响应 `View.viewport.start_line` 以 server 实际选择为准；
 - 跟随光标时保持光标可见，用户手动滚动后暂停跟随。
 
 ## 8 不变量

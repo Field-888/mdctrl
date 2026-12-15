@@ -1,12 +1,12 @@
 # mdctrl-tui 技术文档
 
-> 文档状态：草案 · 最后复核：2026-11-14
+> 文档状态：草案 · 最后复核：2026-12-15
 
 > 终端客户端持有视图会话：它不解析文档，只消费 server 生成的 View，并把语义样式栅格化为终端 Cell。
 
-**关联 Issue**：[#4 建立 clients crate 技术文档](https://github.com/Field-888/mdctrl/issues/4)
+**关联 Issue**：[#4 建立 clients crate 技术文档](https://github.com/Field-888/mdctrl/issues/4) · [#10 按 foundation 定稿更新 clients crate 文档](https://github.com/Field-888/mdctrl/issues/10)
 
-**相关文档**：[架构](../../architecture.md) · [技术选型](../../techStack.md) · [开发模式](../../devMode.md) · [开发计划](../../devPlan.md) · [mdctrl-cli](../mdctrl-cli/README.md)
+**相关文档**：[架构](../../architecture.md) · [protocol](../mdctrl-protocol/README.md) · [core](../mdctrl-core/README.md) · [render](../mdctrl-render/README.md) · [技术选型](../../techStack.md) · [开发模式](../../devMode.md) · [开发计划](../../devPlan.md) · [mdctrl-cli](../mdctrl-cli/README.md)
 
 **目录**
 
@@ -27,17 +27,17 @@
 它承担四类职责：
 
 - **视图会话**：维护焦点、滚动、选择、输入组合与窗格布局等本端状态；
-- **输入处理**：把终端事件转换为动作，区分本地动作与发往 server 的 command / query；
-- **栅格化**：消费 server 返回的 View，把语义样式转换为终端 Cell 与终端样式；
+- **输入处理**：把终端事件转换为动作，区分本地动作与发往 server 的控制原语 / 服务原语请求；
+- **栅格化**：消费 `document.view` 返回的 View，把语义样式转换为终端 Cell 与终端样式；
 - **终端适配**：探测终端能力，处理颜色、宽度、CJK、窄终端与图片协议降级。
 
 它不承担文档解析、布局生成、索引、健康规则与文件写入。这些能力由 server 侧的 render、index、health 与 workspace store 提供。
 
 ```text
-源文本 → Parser → Document Model → Layout → View → TUI 栅格化 → Cell Grid
+源文本 → parse → DocModel → layout → RenderView → server 投影 View → TUI 栅格化 → Cell Grid
 ```
 
-上图的 Parser 到 View 位于 server；`mdctrl-tui` 从 View 开始。
+上图的 parse 到 protocol View 位于 server；`mdctrl-tui` 从 View 开始。字段与投影关系以 [protocol view](../mdctrl-protocol/domain/view.md) 和 [render view](../mdctrl-render/view.md) 为准。
 
 ## 2 与 server 的边界
 
@@ -45,9 +45,9 @@
 
 | 状态 | 所有者 | TUI 的行为 |
 | --- | --- | --- |
-| 工作区、文档、文档历史 | server | 通过 query 读取 |
-| 索引、健康结果、缓存 | server | 触发查询并展示结果 |
-| 工作区会话 | server | 建立连接、发送会话标识 |
+| 工作区、文档、文档历史 | server | 通过服务原语读取 |
+| 索引、健康结果、缓存 | server | 调用查询原语并展示结果 |
+| 工作区会话 | server | 建立连接、完成 `runtime.hello` 握手并接收 Welcome |
 | 焦点、滚动、选择、输入组合 | client | 本地维护 |
 | 窗格布局与可见区域 | client | 本地计算 |
 | 终端 Cell 与终端能力 | client | 本地持有 |
@@ -56,13 +56,14 @@
 
 边界规则：
 
-- TUI 不直接读写工作区文件，所有写入以 command 提案形式进入 server；
+- TUI 不直接读写工作区文件，所有写入以 `write.propose` 提案形式进入 server；
 - TUI 不解析 Markdown，也不计算文档内部布局；
-- TUI 不缓存完整文档内容，只缓存当前视口与相邻视口的 View；
-- server 返回的 View 带有文档版本，TUI 用它判断视图是否过期；
-- 文档失效事件到达后，TUI 标记视图过期并按需请求新 View。
+- TUI 不缓存完整文档内容，只缓存当前与相邻视口的 View；
+- View 是 `document.view` 的响应载荷，不是独立消息类型；首版每次返回完整 View，不包含水平偏移或增量补丁；
+- `generation` 由 client 在 `RequestMeta` 中维护，server 在 `ResponseMeta` 回传；TUI 结合文档版本、`generation` 与 `viewport` 判断响应是否过期；
+- 文档、媒体、索引与健康失效事件到达后，TUI 标记受影响视图过期并按需重新请求 View；`runtime.resync_required` 到达时按 scope 重新查询当前状态。
 
-窗格布局与文档布局是两件事：文档内部的换行、缩进、块间距由 server 的布局树决定；三栏窗格如何排布、状态栏占多少行，由 client 决定。
+窗格布局与文档布局是两件事：文档内部的换行、缩进、块间距、媒体占位与显示宽度由 server 的 DocLayout 与 View 决定；三栏窗格如何排布、状态栏占多少行，由 client 决定。
 
 ## 3 运行形态与启动
 
@@ -75,12 +76,14 @@ TUI 支持 embedded 与 daemon 两种连接方式，两者共享同一套协议�
 
 启动顺序：
 
-1. 解析启动参数与工作区根目录；
-2. 探测终端能力并进入备用屏幕；
-3. 建立或连接 server，完成协议握手与能力协商；
-4. 请求初始 View 与工作区概览；
+1. 解析启动参数与工作区根标记，从起点目录向上查找最近的含 `mdctrl.toml` 或 `.mdctrl/` 的目录；显式 `mdctrl init` 在会话建立前由 server 执行初始化或迁移；
+2. 探测终端能力并进入备用屏幕，构造 `TerminalProfile`；
+3. 建立或连接 server，完成 `runtime.hello` / Welcome 握手、版本与原语协商和能力协商；`SharedOnly` 由 server 补全本地状态，`LocalOnly` 使用内置默认配置，`Migrating` 在握手前迁移；
+4. 按需订阅事件 scope 与 topic，请求初始 `document.view` 与工作区状态；
 5. 恢复本端视图偏好；
 6. 进入事件循环。
+
+握手与事件细节分别见 [protocol runtime](../mdctrl-protocol/runtime.md) 与 [事件循环](event-loop.md)；工作区根与初始化语义见 [core workspace](../mdctrl-core/workspace.md)。
 
 退出时恢复终端状态：离开备用屏幕、关闭鼠标捕获、还原光标与键盘增强模式。异常退出通过 panic hook 与 signal 处理尽量恢复终端。
 
@@ -114,24 +117,25 @@ raster → theme → state
 
 ## 5 消息与数据流
 
-TUI 与 server 之间只使用四类协议信息：
+TUI 与 server 之间使用协议原语与三类消息；View 是 `document.view` 的响应载荷：
 
 | 类型 | 方向 | TUI 用途 |
 | --- | --- | --- |
-| command | TUI → server | 打开文档、编辑提案、审批、插件命令 |
-| query | TUI → server | 读取 View、搜索、健康、反链 |
-| event | server → TUI | 文档变化、索引完成、健康刷新、媒体就绪 |
-| view | server → TUI | 当前视口的语义快照 |
+| 控制原语 | TUI → server | `runtime.hello`、`runtime.subscribe`、`runtime.job.*`、取消与重新同步 |
+| 服务原语 | TUI → server | `document.view`、`search.query` / `search.find`、`health.check`、`write.*` 与插件贡献的原语 |
+| `Request` / `Response` | TUI ↔ server | 原语调用与 `Reply<T>`；`RequestMeta.generation` 由 `ResponseMeta` 回传 |
+| `Event` | server → TUI | `document.changed`、`index.updated`、`health.updated`、`media.ready` / `media.failed`、`proposal.changed` 等 |
+| `View` | server → TUI | `document.view` 返回的当前视口语义快照 |
 
 ```mermaid
 flowchart LR
   Input[终端输入] --> Loop[事件循环]
   Loop --> Action[动作]
-  Action -->|command / query| Server[server]
-  Server -->|event / view| Loop
+  Action -->|Request: 控制/服务原语| Server[server]
+  Server -->|Response / Event| Loop
+  Server -->|View: document.view 载荷| Raster
   Loop --> State[视图状态]
   State --> Pane[窗格布局]
-  View[View] --> Raster[栅格化]
   Pane --> Raster
   State --> Raster
   Raster --> Cells[终端 Cell]
@@ -139,11 +143,12 @@ flowchart LR
 
 数据流规则：
 
-- 输入先被解析为动作，动作再决定是修改本地状态还是发送协议消息；
-- 协议响应通过请求标识回到发起方，避免全局匹配；
-- event 只改变状态或标记过期，不在事件回调中直接写终端；
+- 输入先被解析为动作，动作再决定是修改本地状态还是发送协议请求；
+- 协议响应通过请求标识回到发起方，`generation` 由请求元数据携带并由响应元数据回传；
+- Event 按订阅的 scope 与 topic 过滤，只改变状态或标记缓存失效，不在事件回调中直接写终端；
+- `runtime.resync_required` 到达时按受影响 scope 重新查询当前状态，已有订阅保持；
 - 渲染由统一的 dirty 标记驱动，一帧内合并多次状态变化；
-- 所有外部输入按不可信内容处理，路径与文本不直接拼接为命令。
+- 所有外部输入按不可信内容处理，路径与文本不直接拼接为命令或原语请求。
 
 ## 6 关键流程
 
@@ -155,28 +160,28 @@ sequenceDiagram
   participant T as TUI
   participant S as server
   U->>T: 选择文档
-  T->>S: open(path, viewport)
-  S-->>T: view(document, version, layout)
+  T->>S: Request document.view(path, viewport, version?)
+  S-->>T: Reply<View(document, version, viewport, lines, media, diagnostics)>
   T->>T: 栅格化并显示
   U->>T: 滚动
   T->>T: 更新滚动状态
   alt 视口超出缓存
-    T->>S: request_view(path, range)
-    S-->>T: view
+    T->>S: Request document.view(path, viewport, generation)
+    S-->>T: Reply<View>
   end
 ```
 
 ### 6.2 搜索与跳转
 
-用户输入触发查询；server 返回结果；TUI 维护结果会话与选中项。跳转复用打开流程，并把上一位置压入导航栈。
+用户输入触发 `search.query` 或 `search.find` 请求；server 返回命中、`IndexVersion` 与分页信息；TUI 维护结果会话与选中项。打开命中时把命中的 `source_span` 传给 `document.view`，由 server 返回包含命中的实际视口；TUI 不自行计算布局行，并把上一位置压入导航栈。
 
 ### 6.3 健康查看（MVP2）
 
-健康面板按需请求 health query，展示问题列表；选中问题后跳转到对应文档与位置。健康数据不常驻内存，刷新由 event 或显式命令触发。MVP1 只保留入口占位。
+健康面板按需调用 `health.check`，展示 `HealthReport` 的问题、`coverage` 与未检查范围；选中问题后使用带 `source_span` 的 `document.view` 跳转。健康数据不常驻内存，刷新由 `health.updated`、`index.updated` 或显式动作触发。MVP1 只保留入口占位。
 
 ### 6.4 媒体就绪
 
-View 中的公式、Mermaid 与图片先显示占位；server 推送媒体就绪事件后，TUI 替换对应区域并重绘受影响的行，不重排其他内容。
+View 中的公式、Mermaid 与图片先按 `reserved` 显示固定占位；`media.ready` / `media.failed` 到达后，按 `resource_id` 与 `document_version` 匹配当前 View：命中时通过 `media.read` 读取已就绪资源并替换预留区域，未知资源 ID 或版本不匹配时重新请求 View。媒体替换不重排其他内容。
 
 ## 7 非目标
 

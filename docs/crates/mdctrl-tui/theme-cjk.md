@@ -1,27 +1,32 @@
 # 主题与 CJK
 
-> 文档状态：草案 · 最后复核：2026-11-14
+> 文档状态：草案 · 最后复核：2026-12-15
 
 > 主题是语义映射，CJK 是宽度事实：两者都在 client 收口，避免样式与排版散落。
 
-**相关文档**：[mdctrl-tui](README.md) · [栅格化](rasterization.md) · [窗格布局](layout.md) · [技术选型](../../techStack.md#5-终端渲染与-tui)
+**相关文档**：[mdctrl-tui](README.md) · [栅格化](rasterization.md) · [窗格布局](layout.md) · [protocol view](../mdctrl-protocol/domain/view.md) · [protocol media](../mdctrl-protocol/domain/media.md) · [技术选型](../../techStack.md#5-终端渲染与-tui)
 
 ## 1 主题模型
 
-server 在 View 中提供语义 token，client 负责把 token 映射为终端样式。主题不携带具体颜色值，只定义 token 到样式的规则。
+server 在 View 中提供语义 token，client 负责把 token 映射为终端样式。主题不携带具体颜色值，只定义 token 到样式的规则。View 的 `style_token` 以 [protocol view](../mdctrl-protocol/domain/view.md#4-样式-token-与主题) 为准：
 
-| token | 用途 | 示例默认 |
+| View `style_token` | 用途 | 示例默认 |
 | --- | --- | --- |
 | `text` | 正文 | 终端默认前景 |
-| `muted` | 次要信息、行号 | 暗灰 |
-| `accent` | 链接、强调 | 蓝/青 |
-| `success` | 成功、健康 | 绿 |
-| `warning` | 警告、过期 | 黄 |
-| `danger` | 错误、断链 | 红 |
+| `muted` | 次要信息 | 暗灰 |
+| `accent` | 强调与可交互元素 | 蓝/青 |
+| `link` | 链接 | 蓝/青 |
 | `code` | 行内代码与代码块 | 前景 + 背景 |
-| `selection` | 选中区域 | 反色或背景高亮 |
-| `border` | 窗格边框 | 暗灰 |
-| `border_focus` | 聚焦窗格边框 | 强调色 |
+| `heading1`–`heading6` | 标题层级 | 加粗/主题色 |
+| `quote` | 引用 | 次要色 |
+| `table_header` | 表头 | 加粗/背景 |
+| `marker` | 列表标记 | 次要色 |
+| `success` / `warning` / `danger` | 状态 | 绿 / 黄 / 红 |
+| `diagnostic_error` / `diagnostic_warning` / `diagnostic_info` | 诊断标记 | 错误 / 警告 / 信息色 |
+
+Span 的 `emphasis`、`strong`、`strikethrough`、`code` 是与 `style_token` 正交的修饰字段；client 先应用 token，再叠加修饰。`code` 修饰表示行内代码，代码块由 `style_token = code` 表达；链接样式由 `ViewLink` 表达，不新增复合 token。
+
+`selection`、`border`、`border_focus` 等属于 client UI token，只用于窗格、选择和覆盖层，不属于 View 的 `style_token`。
 
 主题文件支持：
 
@@ -47,7 +52,8 @@ flowchart LR
 - 探测失败不阻塞启动；
 - `NO_COLOR` 存在时禁用颜色，保留修饰；
 - 终端背景变化通过事件或重启生效；
-- 主题切换只重绘，不重新请求文档布局；
+- 主题模式变化时更新 `theme_mode` 并重新请求 View；server 可复用普通文本布局，但媒体资源的 `ResourceId` 可能因主题变化而改变；
+- client 收到新 View 后重绘，不自行改写 server 返回的样式 token；
 - 对比度不足时给出警告，不强制修改用户选择。
 
 ## 3 颜色降级
@@ -78,9 +84,10 @@ flowchart LR
 规则：
 
 - 不按字节或 Unicode 标量拆分显示；
-- 文档行由 server 按宽度断行；client 不重排，只在视口边界整体裁掉无法容纳的宽字符并重新请求 View；
-- 截断在字素簇边界，追加省略符后重新计算宽度；
-- 表格、代码块与边框按显示宽度对齐，不按字符数；
+- 文档行由 server 按宽度断行并给出 `display_width`；client 不重排，按字素簇铺入 Cell；
+- 响应行宽与请求宽度不匹配时，client 整体丢弃并重新请求 View，不自行裁切文档内容；
+- 本地界面标签截断在字素簇边界，追加省略符后重新计算宽度；
+- 表格、代码块与边框的文档布局由 server 按显示宽度生成，client 不按字符数重排；
 - 光标移动以 Cell 为准，跳过 continuation 单元。
 
 ## 5 全角标点与断行
@@ -97,14 +104,15 @@ flowchart LR
 | 宽度 | 策略 |
 | --- | --- |
 | ≥ 80 列 | 完整显示代码块、表格与状态栏 |
-| 60–79 列 | 表格横向滚动，状态栏压缩 |
-| 40–59 列 | 隐藏次要列，行号可选 |
-| < 40 列 | 只显示正文与提示，禁用侧栏 |
+| 60–79 列 | 表格由 server 堆叠/换行布局，状态栏压缩 |
+| 40–59 列 | server 压缩装饰与缩进，client 隐藏次要 UI 列，行号可选 |
+| < 40 列 | 只显示正文与提示，禁用侧栏，按 server 极窄布局渲染 |
 
 窄终端下：
 
 - 保持字符完整优先于信息密度；
-- 超长行使用水平滚动而非强行折行；
+- 文档内容由 server 按当前宽度换行或硬断，client 不使用水平滚动，也不自行折行；
+- View 不表达水平偏移；窗口变窄时重新请求对应宽度的 View；
 - 状态栏只保留路径、模式与连接状态；
 - 覆盖层宽度不超过终端宽度减去边距。
 
@@ -113,16 +121,16 @@ flowchart LR
 - 不仅依赖颜色表达状态，同时使用符号或文本；
 - 选中状态使用反色或背景，不只改变前景；
 - 支持高对比主题；
-- 尊重终端字体与行高设置，不假设像素尺寸；
+- 终端可提供单元格像素尺寸时通过 `TerminalProfile.cell_width_px` / `cell_height_px` 传给 server；缺失时使用 server 默认尺寸，client 按 Cell 缩放，不自行假设像素尺寸；
 - 闪烁与动画默认关闭，可通过配置开启。
 
 ## 8 性能
 
-- 字素簇宽度缓存按字符内容键控；
+- 字素簇宽度缓存按字符内容键控，用于本地界面文本与 Cell 铺设；
 - 主题映射在启动时编译为查表结构；
 - 样式切换合并，减少转义序列；
-- 大段 CJK 文本避免逐字符重复计算宽度；
-- 主题切换只重绘，不重新解析文档。
+- 大段 CJK 文本直接使用 server `display_width`，避免逐字符重复计算；
+- 主题切换重新请求带新 `theme_mode` 的 View，server 可复用 DocModel / DocLayout，client 只重绘。
 
 ## 9 测试矩阵
 
@@ -132,9 +140,10 @@ flowchart LR
 | 颜色 | truecolor、256、16、无色 |
 | 背景 | 深色、浅色、未知 |
 | 文本 | ASCII、中文、全角标点、emoji、组合字符 |
+| 样式 | `style_token`、四类修饰字段、未知 token 回退 |
 | 终端 | Linux 终端、WSL、常见复用器 |
 
-快照覆盖：三栏布局、窄终端、表格对齐、代码块、选中与诊断标记。手工验证覆盖真实终端中的图片协议与背景探测。
+快照覆盖：三栏布局、窄终端、表格堆叠、代码块、选中与诊断标记、修饰字段叠加。手工验证覆盖真实终端中的图片协议、单元格像素尺寸与背景探测。
 
 ## 10 与其他文档的关系
 

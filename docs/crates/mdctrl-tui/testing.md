@@ -1,12 +1,12 @@
 # 测试
 
-> 文档状态：草案 · 最后复核：2026-11-24
+> 文档状态：草案 · 最后复核：2026-12-15
 
 > TUI 的可测试性来自三件事：纯函数栅格化、可注入的协议通道、可记录输出的测试后端。
 
 > 本文是 MVP0 的测试计划；对应功能与测试在后续 MVP 实现，不在本次文档任务范围内。
 
-**相关文档**：[mdctrl-tui](README.md) · [栅格化](rasterization.md) · [事件循环](event-loop.md) · [贡献指南](../../../CONTRIBUTING.md#5-本地检查)
+**相关文档**：[mdctrl-tui](README.md) · [栅格化](rasterization.md) · [事件循环](event-loop.md) · [protocol view](../mdctrl-protocol/domain/view.md) · [protocol search](../mdctrl-protocol/domain/search.md) · [protocol health](../mdctrl-protocol/domain/health.md) · [protocol index](../mdctrl-protocol/domain/index.md) · [protocol runtime](../mdctrl-protocol/runtime.md) · [贡献指南](../../../CONTRIBUTING.md#5-本地检查)
 
 ## 1 测试层次
 
@@ -31,14 +31,15 @@
 
 | 夹具 | 用途 |
 | --- | --- |
-| View 最小样例 | 段落、标题、列表 |
+| View 最小样例 | `document`、`version`、`viewport`、`total_lines`、`ViewLine` 与 `Span` |
 | View 复杂样例 | 表格、代码块、引用、callout |
-| View 宽字符样例 | 中文、全角标点、emoji、组合字符 |
-| View 诊断样例 | 断链、过期、缺失元数据 |
-| View 媒体样例 | 公式与 Mermaid 占位 |
-| 事件序列 | 输入、resize、断线、重连 |
+| View 宽字符样例 | 中文、全角标点、emoji、组合字符与 server `display_width` |
+| View 样式样例 | 基础 `style_token`、`emphasis` / `strong` / `strikethrough` / `code` 叠加、未知 token |
+| View 诊断样例 | 带 `source_span` 的断链、过期、缺失元数据与 `ViewDiagnostic` |
+| View 媒体样例 | `Pending` / `Ready` / `Failed`、`reserved` / `actual` / `fallback` |
+| 事件序列 | 输入、resize、`document.changed`、`media.ready` / `media.failed`、`index.updated` / `health.updated`、`runtime.resync_required`、断线、重连 |
 
-夹具以结构化数据保存，不依赖 server 实现；字段变化时先更新夹具再更新断言。
+夹具以 protocol 定稿字段的结构化数据保存，不依赖 server 实现；字段变化时先更新夹具再更新断言。
 
 ## 4 单元与属性测试
 
@@ -64,23 +65,30 @@
 ## 6 契约测试
 
 - 给定 View 与视口，断言栅格化结果符合预期；
-- `exact` 请求的版本不匹配 View 被拒绝；`latest` 请求接纳新版本并清空选择、夹紧滚动；
-- 视口宽度不匹配的 View 触发重新请求；
-- 未识别 token 使用默认样式并产生诊断；
-- 过期响应按请求标识丢弃；
+- `DocumentViewRequest` 的 latest / exact 分支、`DocumentVersion` 指纹比较与 `document.version_mismatch` 重试；
+- `ResponseMeta.generation`、路径、版本与视口不匹配的过期响应丢弃；
+- `View.viewport.start_line` 以 server 实际视口为准；视口宽度不匹配触发重新请求；
+- `source_position` 与 `source_span` 跳转不重叠同时提供，`protocol.invalid_message` 被正确处理；
+- `style_token` 与修饰字段叠加顺序；未识别 token 回退 `text` 并产生诊断；
+- 空白行、`View.total_lines` 与视口切片边界；
+- `media.ready` / `media.failed` 按 `document_version` 与 `resource_id` 匹配；`media.read` 分块读取与 `media.not_found` 重取；
+- `Reply.warnings` 中的 `history.lagged` 不使 View 失效；
+- `runtime.resync_required` 按 scope 重新查询并保留订阅；
 - 事件乱序到达不影响最终状态。
 
 ## 7 集成测试
 
 - 使用内存通道模拟 server，驱动完整事件循环；
 - 输入序列 → 动作 → 请求 → 响应 → 绘制，逐帧断言；
+- 握手与工作区状态：`Ready`、`SharedOnly` 自动补全、`LocalOnly`、`Migrating`、`workspace.not_initialized` 与 `workspace.locked`；
 - 覆盖打开、滚动、搜索、健康、跳转、退出；
-- 断线与重连路径；
-- 媒体就绪后的局部重绘；
+- 断线重连与 `runtime.resync_required` 重新同步路径；
+- 媒体就绪后的固定占位替换与局部重绘；
 - 其他文档新增指向当前文档的反链：索引版本变化但当前文档版本不变时，反链面板仍刷新；
 - 两批索引通知倒序到达时，旧结果不覆盖新结果；
-- 健康覆盖不完整时显示未检查范围，不显示“未发现问题”；
-- 搜索连接失败与全文索引缺失分别提示，索引缺失时文件名查找仍可用。
+- 健康覆盖不完整时显示未检查范围，不显示“未发现问题”；`index_coverage` 不完整但本次检查完整时仍可显示“未发现问题”；
+- 搜索连接失败、索引缺失（`index.unavailable`）与 `index.busy` 分别提示；索引缺失时 `search.find` 不可用，但文件树通过 `document.list` 继续可用；
+- 首次构建、带旧库重建、重建失败与会话重新查询索引状态的迁移。
 
 集成测试不启动真实进程，保证在 CI 中稳定运行。
 
@@ -93,7 +101,8 @@
 | 颜色 | truecolor、256、16、无色 |
 | 背景 | 深色、浅色、未知 |
 | 输入法 | 中文输入、粘贴、组合键 |
-| 图片 | kitty、sixel、无协议 |
+| 图片 | kitty、sixel、iterm2、half-block、无协议 |
+| 终端像素信息 | 提供 `cell_width_px` / `cell_height_px`、缺失、未知 |
 
 手工验证记录环境、命令、结果与截图路径，不提交截图到仓库。
 
@@ -112,9 +121,9 @@ CI 使用 stable 工具链；TUI 测试在无 TTY 环境执行，全部走测试
 
 | Issue 验收项 | 对应测试 |
 | --- | --- |
-| 视图状态与 server 边界 | 契约测试、状态迁移测试 |
-| 事件循环与输入 | 键位表驱动测试、集成测试 |
-| 三栏布局与面板 | 布局快照、断点快照 |
-| View 消费与栅格化 | Cell Grid 快照、降级矩阵 |
-| 搜索、健康与跳转 | 集成测试、导航栈测试 |
+| 视图状态与 server 边界 | 契约测试、状态迁移测试、`generation` 与失效测试 |
+| 事件循环与输入 | 键位表驱动测试、握手/resync 集成测试 |
+| 三栏布局与面板 | 布局快照、断点快照、无水平滚动验证 |
+| View 消费与栅格化 | Cell Grid 快照、样式修饰与媒体契约、降级矩阵 |
+| 搜索、健康与跳转 | 集成测试、`IndexVersion` / `coverage` / `source_span` 测试、导航栈测试 |
 | 主题、CJK、窄终端 | 宽度属性测试、主题快照、手工矩阵 |
