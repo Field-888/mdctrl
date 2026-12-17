@@ -1,6 +1,6 @@
 # 文档索引
 
-> 文档状态：已确认 · 最后复核：2026-11-09
+> 文档状态：已确认 · 最后复核：2026-12-09
 
 > mdctrl 文档的导航入口：先读什么、文档在哪里、如何维护。
 
@@ -74,6 +74,12 @@ docs/
 ## 5 crate 文档
 
 长期技术文档位于 `docs/crates/<crate>/`，入口为 `README.md`。内部结构由 crate owner 决定。
+
+| crate | 文档入口 |
+| --- | --- |
+| `mdctrl-protocol` | [README](crates/mdctrl-protocol/README.md) |
+| `mdctrl-core` | [README](crates/mdctrl-core/README.md) |
+| `mdctrl-render` | [README](crates/mdctrl-render/README.md) |
 
 模块边界见[架构](architecture.md#12-模块与-crate)，技术选择见[技术选型](techStack.md#14-选型结论)，主责分工见[开发计划](devPlan.md#61-crate-主责)。
 
