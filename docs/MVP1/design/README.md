@@ -32,7 +32,7 @@
 | --- | --- | --- | --- |
 | `foundation/` | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`；server 内 `media` 占位 | 待提交 |
 | `server/` | ylgd0915 | server 组合根与 `workspace`、`document`、`model`、`view`、`history`、`index`、`logging` 等模块 | 待提交 |
-| `clients/` | silkage15 | `mdctrl-tui`、`mdctrl-cli`；server 内 `transport` 与 `policy`；CI | 待提交 |
+| `clients/` | silkage15 | `mdctrl-tui`、`mdctrl-cli`；server 内 `transport` 与 `policy`；CI | [clients/README.md](clients/README.md) |
 
 每个目录以 `README.md` 为入口，其他文件由负责人按需组织。提交设计时，把上表的“设计入口”改为对应链接。
 
