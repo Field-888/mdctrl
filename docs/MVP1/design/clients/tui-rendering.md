@@ -1,0 +1,331 @@
+# TUI 布局、栅格化与终端适配
+
+> 文档状态：评审中 · 最后复核：2026-12-18
+
+> 窗格布局与栅格化由 client 负责；文档布局、断行、显示宽度与语义样式由 server 的 DocLayout/View 提供。
+
+**负责人**：silkage15
+
+**相关文档**：[clients 设计入口](README.md) · [TUI 事件循环](tui.md) · [TUI 交互](tui-interaction.md) · [protocol View](../../../crates/mdctrl-protocol/domain/view.md) · [protocol media](../../../crates/mdctrl-protocol/domain/media.md) · [render layout](../../../crates/mdctrl-render/layout.md) · [render view](../../../crates/mdctrl-render/view.md) · [mdctrl-tui 栅格化](../../../crates/mdctrl-tui/rasterization.md) · [mdctrl-tui 主题与 CJK](../../../crates/mdctrl-tui/theme-cjk.md) · [架构渲染架构](../../../architecture.md#9-渲染架构) · [技术选型](../../../techStack.md#5-终端渲染与-tui)
+
+## 1 边界与管线
+
+```text
+server: 源文本 → parse → DocModel → layout（按宽度）→ RenderView → protocol View
+client: View → 行/片段模型 → 样式解析 → Cell Grid → dirty diff → 终端输出
+       窗格布局（Nav / Document / Context / Status）只决定摆放矩形
+```
+
+- client 不重新断行、不改变表格列宽、不计算文档行显示宽度；`ViewLine.display_width`、
+  `Span.display_width` 是布局依据。
+- client 负责窗格布局、状态栏、面板/覆盖层、Cell Grid、主题映射、终端能力与局部截断。
+- 首版每次请求返回完整 `View`；`view.incremental` 不参与 MVP1 协商；没有水平偏移。
+- 媒体在 MVP1 只显示服务端给出的源码/占位/`fallback`；MVP1 不调用 `media.read`，也不
+  进行图片协议编码。
+
+## 2 窗格布局
+
+### 2.1 结构
+
+```rust
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+pub enum LayoutMode {
+    ThreePane,   // width >= 120
+    TwoPane,     // 80 <= width < 120
+    SinglePane,  // 60 <= width < 80
+    Tiny,        // width < 60
+}
+
+pub struct PaneLayout {
+    pub mode: LayoutMode,
+    pub file_tree: Option<Rect>,
+    pub document: Rect,
+    pub context: Option<Rect>,
+    pub status: Option<Rect>,
+    pub overlay: Option<Rect>,
+    pub visible_tabs: Vec<PaneId>,
+}
+
+pub fn compute_layout(
+    area: Rect,
+    focus: PaneId,
+    context_tab: ContextTab,
+    bounds: LayoutBounds,
+) -> PaneLayout;
+```
+
+`LayoutBounds` 定义最小尺寸与默认列宽：
+
+| 项目 | 默认/约束 |
+| --- | --- |
+| 导航窗格 | 24–32 列，默认 28；窄布局收起 |
+| 上下文窗格 | 28–36 列，默认 32；窄布局改为覆盖层/页签 |
+| 文档窗格 | 自适应；正常布局宽度不小于 40 列 |
+| 状态栏 | 1 行（警告/进度以状态栏覆盖层或 toast 显示） |
+| 边框 | 单线字符，计入窗格；焦点使用强调样式 |
+| 高度 | 可用高度小于 5 行时隐藏状态栏；小于 3 行仅显示最小提示 |
+
+### 2.2 响应式断点
+
+| 可用宽度 | 模式 | 布局策略 |
+| --- | --- | --- |
+| `>= 120` | `ThreePane` | 导航 + 文档 + 上下文三栏；状态栏底部 |
+| `80–119` | `TwoPane` | 导航 + 文档；上下文通过 `3`/面板覆盖层切换 |
+| `60–79` | `SinglePane` | 单栏文档；导航/上下文用页签/覆盖层切换；状态栏保留路径、模式、连接 |
+| `< 60` | `Tiny` | 只保留文档/提示与压缩状态栏；隐藏次要信息；仍以实际宽度请求 View |
+
+断点与规则：
+
+- 文档窗格宽度取 `area.width` 减去可见侧栏/边框；宽度变化递增文档 `ViewGeneration`，
+  丢弃旧宽度 View 缓存并按新宽度请求 `document.view`；
+- 文档窗格高度取内容区高度，请求时裁剪到 `Welcome.limits.max_view_lines`；超出时
+  分批/缩小高度重试；
+- 焦点所在窗格被隐藏时，焦点转移到文档窗格；恢复宽度时还原可见性与展开状态；
+- 覆盖层不改变底层布局尺寸，只影响绘制与输入；同一时刻最多一个覆盖层；
+- 可用宽度小于 1 或高度小于 1 时暂停绘制，等待 resize；布局计算结果必须满足：矩形
+  不重叠、不越出终端、文档窗格存在（只要 area 非空）、焦点落在可见窗格或覆盖层。
+
+### 2.3 焦点与窗格切换
+
+- `Tab` / `Shift+Tab` 在可见窗格间循环移动焦点；`1`/`2`/`3` 直接聚焦导航/文档/上
+  下文窗格；数字键在窗格不可见时先打开对应页签或覆盖层；
+- `TwoPane` 与 `SinglePane` 下，上下文/导航通过覆盖层或页签访问；覆盖层打开时焦点进
+  入覆盖层，关闭后回到进入前窗格；
+- 关闭/隐藏当前焦点窗格后，焦点转移到文档窗格；窗口恢复时还原可见性与上次展开状态；
+- 切换焦点不改变文档版本或递增 generation；只有窗格宽度变化改变文档 `Viewport.width`
+  时才递增 generation 并请求新 View；
+- 鼠标在 MVP1 不切换焦点；所有窗格切换均可由键盘完成，窄终端不依赖鼠标。
+
+### 2.4 状态栏与提示
+
+状态栏内容（从左到右，按宽度裁剪）：
+
+```text
+<path>  <line>/<total_lines>  <mode>  v<version?>  idx:<index-state>  [warn]  [conn]
+```
+
+- 路径显示工作区相对 `DocumentPath`，超宽时保留文件名与父级后缀，截断在字素簇边界；
+- `warn` 显示 `history.lagged`、扫描覆盖不完整、索引失败等可操作提示；点击/按键可查看
+  详情；
+- 进度（索引 Job）在状态栏右侧显示 `done/total`，不阻塞输入；
+- 颜色只用于辅助，符号/文字必须能独立表达状态。
+
+## 3 View 消费
+
+### 3.1 输入 View 结构
+
+以 [protocol view](../../../crates/mdctrl-protocol/domain/view.md#2-view-结构)
+为准：
+
+| 字段 | client 使用 |
+| --- | --- |
+| `document` | 校验当前文档与缓存键 |
+| `version` | 版本校验、缓存失效、状态栏显示 |
+| `viewport` | 实际视口；`start_line` 以 server 返回为准，`width` 匹配文档窗格 |
+| `total_lines` | 滚动范围与行号显示 |
+| `lines: [ViewLine]` | 当前视口中的布局行 |
+| `media: [MediaDescriptor]` | 占位与 fallback（MVP1 不加载图片） |
+| `diagnostics: [ViewDiagnostic]` | 行内诊断标记与详情 |
+
+`ViewLine` 使用 `block_id`、`kind`、`display_width`、`source_span?`、`media_id?` 与
+`spans`；`Span` 使用 `text`、`style_token`、`emphasis?`、`strong?`、
+`strikethrough?`、`code?`、`display_width`、`source_span?`、`anchor?`、`link?`。
+空白行 `spans` 为空、`display_width = 0`；`ViewLink` 的 `kind` 为
+`Document`/`Resource`/`External`/`Unresolved`。
+
+### 3.2 消费规则
+
+- 校验 `View.document`、`version`、`viewport.width` 与请求上下文；不匹配丢弃并按当前
+  布局重新请求；
+- 以 `View.viewport.start_line` 作为实际滚动起点；请求的 `start_line` 只作为期望值；
+- 不把 `View` 行拼接成全文；每帧只栅格化当前可见 View；缓存当前与有限相邻 View，
+  按 `(DocumentPath, DocumentVersion, width, generation)` 失效；
+- 文档换行、硬断、表格堆叠、缩进、引用/代码样式由 server 决定；client 只按
+  `display_width` 铺格；
+- `ViewDiagnostic` 用 `source_span` 定位到行内片段；无法定位到当前行时只在状态栏/详情
+  中显示；
+- 媒体 `MediaDescriptor`：`pending` 显示 `reserved` 占位，`ready` 在 MVP1 仍显示
+  fallback/占位（不读取大资源），`failed` 显示 `fallback`；不改变布局行。
+
+## 4 Cell Grid 与栅格化
+
+### 4.1 类型
+
+```rust
+pub struct Cell {
+    pub grapheme: String,       // 一个字素簇；空字符串表示空白/continuation
+    pub style: CellStyle,
+    pub width: u8,              // 1 或 2
+    pub continuation: bool,     // 宽字符的第二格
+}
+
+pub struct CellGrid {
+    pub width: u16,
+    pub height: u16,
+    pub cells: Vec<Cell>,
+}
+
+pub struct CellStyle {
+    pub fg: Option<ThemeColor>,
+    pub bg: Option<ThemeColor>,
+    pub modifiers: Modifiers,   // bold/italic/underline/strikethrough/reverse
+}
+
+pub struct RenderInput<'a> {
+    pub view: &'a View,
+    pub area: Rect,
+    pub theme: &'a Theme,
+    pub caps: &'a TerminalCapabilities,
+    pub diagnostics: &'a [ViewDiagnostic],
+    pub selection: Option<&'a Selection>,
+}
+```
+
+### 4.2 管线
+
+```text
+for each visible ViewLine:
+  map spans to grapheme cells (uses server display_width, validates sum)
+  apply style_token → apply modifiers → apply selection/diagnostic overlay
+  write to CellGrid; wide glyph writes continuation cell
+mark dirty rows; convert CellGrid to ratatui Buffer / backend output
+```
+
+规则：
+
+- 一个 Cell 保存一个字素簇，不拆组合字符；宽字符占两个 Cell，后一格为 continuation；
+- `CellGrid` 每帧完整表示当前画面；未写入区域填空白；宽字符变窄或布局变化时清除旧
+  continuation；
+- 文档行按 server `display_width` 与字素簇写入；每个 grapheme 的显示宽度与 span 剩余
+  宽度不匹配时记录诊断并安全回退，不越界写入；不重新计算文档宽度；
+- 行输出不改变客户端坐标系：Cell 坐标唯一对应终端列/行，光标按 Cell 移动并跳过
+  continuation；
+- 脏行 diff 只跳过未变化行；resize、主题切换、CellGrid 重建时全量重绘；
+- 所有“本地 UI 文本”（标题、状态栏、按钮、帮助、错误）由 client 自己按
+  `unicode-width`/字素簇断行或截断，截断在字素簇边界并追加 `…`；不与文档 View 的
+  断行规则混用。
+
+## 5 样式、主题与颜色降级
+
+### 5.1 View 样式映射
+
+View 的 `style_token` 集合与语义以 [protocol view](../../../crates/mdctrl-protocol/domain/view.md#4-样式-token-与主题)
+为准：
+
+| 类别 | token/字段 | client 映射 |
+| --- | --- | --- |
+| 基础角色 | `text`、`muted`、`accent`、`link`、`code`、`heading1`–`heading6`、`quote`、`table_header`、`marker`、`success`/`warning`/`danger`、`diagnostic_error`/`diagnostic_warning`/`diagnostic_info` | 主题表 → 前景/背景/修饰 |
+| 修饰字段 | `emphasis`、`strong`、`strikethrough`、`code` | 在基础 token 上叠加 |
+| client UI | `selection`、`border`、`border_focus`、`status_*` | 仅在窗格/覆盖层/状态栏使用，不属于 View token |
+
+- 先应用 `style_token`，再叠加修饰字段；`code` 修饰是行内代码，代码块由
+  `style_token=code` 表达；链接样式由 `ViewLink` 表达；
+- 未知 `style_token` 回退到 `text` 并记录诊断，不关闭应用；
+- 主题文件只定义 token → 样式规则，不携带转义序列；支持预设、单 token 覆盖、明暗自动
+  选择与高对比；禁止在主题中写死终端控制序列。
+
+### 5.2 终端能力
+
+```rust
+pub struct TerminalCapabilities {
+    pub width: u32,
+    pub height: u32,
+    pub cell_width_px: Option<u32>,
+    pub cell_height_px: Option<u32>,
+    pub color_depth: ColorDepth,       // Mono | Ansi16 | Ansi256 | TrueColor
+    pub image_protocol: ImageProtocol, // None | HalfBlock | Kitty | Sixel | ITerm2
+    pub theme_mode: ThemeMode,         // Light | Dark | Unknown
+    pub sync_output: bool,
+    pub mouse: bool,
+}
+```
+
+探测与使用：
+
+- 进入 raw/alternate screen 前/后探测 `TERM`、`COLORTERM`、颜色能力、OSC 11 背景色与
+  终端尺寸；探测失败不阻塞启动，使用保守默认值并记录诊断；
+- 将初始值转换为 protocol `TerminalProfile` 发送到 `runtime.hello`；resize/主题变化
+  时更新本地能力并重新请求 View；
+- 颜色降级：`TrueColor` → `Ansi256` → `Ansi16` → `Mono`；16 色保留错误/警告区分；
+  `NO_COLOR` 与 `--no-color` 禁用颜色但保留粗体/反色/下划线等修饰；单色下不仅依赖
+  颜色表达状态；
+- 同步输出可用时整帧包裹同步区间；不可用时逐帧输出；
+- `cell_width_px`/`cell_height_px` 仅在终端提供时上报；未知时省略，由 server 使用默认
+  尺寸；client 不假设像素尺寸；
+- `image_protocol` 在 MVP1 上报但不消费图片资源，避免误显示占位以外的内容。
+
+### 5.3 主题切换
+
+- 启动时选择预设/自动明暗；背景色变化或用户切换主题更新 `theme_mode`，触发新的
+  `document.view` 请求（`RequestMeta.generation` 递增）；server 可复用普通文本布局，
+  媒体 `ResourceId` 可能变化；
+- client 只重绘，不修改 server 返回的 token；
+- 主题切换在失败/超时时保留旧主题并提示，不阻塞阅读。
+
+## 6 CJK、宽字符与特殊 Unicode
+
+### 6.1 宽度规则
+
+| 内容 | 文档 View | 本地 UI 文本 |
+| --- | --- | --- |
+| ASCII 可见字符 | server `display_width` | `unicode-width` 1 |
+| CJK 汉字、假名、谚文 | server `display_width`（通常 2） | `unicode-width` 2 |
+| 全角标点/全角字母 | server `display_width`（通常 2） | 2 |
+| emoji | 以 server 计算与显示宽度为准 | 按 `unicode-width`，优先 2；按终端实测降级 |
+| 组合附加符 | 并入前一字素簇，宽度 0 | `unicode-segmentation` 保持字素簇 |
+| ZWJ 序列 | 不拆分字素簇 | 整体作为一个字素簇，按首字符宽度 |
+| 制表符 | server 在布局中处理 | 本地标签按 4 列 tab stop 展开 |
+
+- 文档宽度只信任 server `ViewLine/Span.display_width`；client 不按 UTF-8 字节或标量
+  重新计算文档列宽；
+- 本地 UI 文本使用 `unicode-segmentation` 切分字素簇，再用 `unicode-width` 求宽；
+  ambiguous-width 字符采用项目统一策略（默认非 CJK 宽度，终端能力/配置可覆盖），
+  与 foundation 测试夹具一致；
+- 截断只发生在字素簇边界，追加省略符后重新计算宽度；文档正文不截断，超宽时由
+  server 按宽度断行/硬断；窗口宽度不匹配时重新请求 View，而不是在 client 裁切文档；
+- 全角标点避头尾、长 URL/标识符硬断、表格堆叠由 server layout 执行；client 不改变
+  换行点；
+- 物理限制（可渲染宽度小于单字素簇）由 server 输出占位/诊断，client 按普通 Cell
+  渲染，不拆分字素簇。
+
+### 6.2 终端差异
+
+- 终端字体、行高与像素尺寸不作为布局输入；`cell_*_px` 仅作为可选能力上报；
+- 终端不支持某类字符宽度时使用保守占位/诊断，保持 Cell Grid 不越界；
+- 测试覆盖 Linux 终端、WSL、tmux（手工）与无 TTY 的测试后端（CI）。
+
+## 7 性能预算
+
+| 场景 | 目标/策略 |
+| --- | --- |
+| 普通滚动 | 只栅格化当前可见 View 与少量相邻缓存 |
+| 大文档 | 不持有整篇 Cell Grid；只保留当前视口及有限相邻 View |
+| CJK 密集 | 字素簇宽度缓存、主题查表、避免逐字符重复计算 |
+| resize 去抖 | 连续 resize 合并为最终尺寸请求；丢弃旧宽度结果 |
+| 主题切换 | 复用本地 View 缓存（若版本/宽度一致）并请求新 `theme_mode` View；全量重绘 |
+| 索引/事件洪峰 | 每帧处理上限与事件合并；不阻塞输入与绘制 |
+| 搜索 | 输入去抖 150 ms；旧请求结果按 `query_id`/`IndexVersion` 丢弃 |
+
+## 8 测试矩阵与快照
+
+| 维度 | 取值 |
+| --- | --- |
+| 宽度 | 120、100、80、60、40 列 |
+| 高度 | 正常、5 行边界、3 行极小、1 行 |
+| 颜色 | `TrueColor`、`Ansi256`、`Ansi16`、`Mono`；`NO_COLOR` |
+| 背景/主题 | 深色、浅色、未知、切换 |
+| 文本 | ASCII、中文、全角标点、emoji、组合字符、ZWJ、制表符 |
+| 内容 | 段落、标题、列表、引用、代码块、表格、媒体占位、诊断 |
+| 终端 | 测试后端/无 TTY（CI）、Linux 终端/WSL/tmux（手工） |
+
+快照覆盖：三栏/两栏/单栏/Tiny 布局、状态栏、长路径截断、CJK 对齐、表格堆叠、代码块、
+选中/跳转高亮、诊断标记、主题/颜色降级、索引进度提示。快照只比较 Cell Grid 稳定
+表示，不包含转义序列细节；`insta` 快照变更需在 PR 说明原因。
+
+测试层次与 CI 命令见 [ci-testing.md](ci-testing.md)。

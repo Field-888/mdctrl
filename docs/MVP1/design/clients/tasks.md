@@ -1,0 +1,84 @@
+# clients 开发任务拆分与风险
+
+> 文档状态：评审中 · 最后复核：2026-12-18
+
+> 将 clients 阶段设计拆成可独立实现、测试和验收的任务；依赖与待确认事项通过 Issue 跟踪。
+
+**负责人**：silkage15
+
+**相关文档**：[clients 设计入口](README.md) · [跨模块接口](interfaces.md) · [transport 与 policy](transport-policy.md) · [TUI 设计](tui.md) · [TUI 交互](tui-interaction.md) · [TUI 渲染](tui-rendering.md) · [CLI 设计](cli.md) · [CI 与测试](ci-testing.md) · [MVP1 总体规划](../../README.md) · [开发模式](../../../devMode.md)
+
+## 1 实现前提
+
+在编码开始前完成：
+
+1. 依赖确认 [#17](https://github.com/Field-888/mdctrl/issues/17)；
+2. server 嵌入式入口、Bus/事件句柄与生命周期接口确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；
+3. 枚举 wire 值文档冲突确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；
+4. server/foundation 阶段设计接口在阶段 `interfaces.md` 汇总确认；
+5. 不新增 crate；不改协议语义；新增依赖按审批结果加入 workspace。
+
+## 2 开发任务拆分
+
+| 顺序 | 任务与目标 | 实现范围 | 前置依赖 | 测试与验收 |
+| --- | --- | --- | --- | --- |
+| 1 | **依赖与模块骨架**：加入已批准依赖，建立 TUI/CLI/server transport/policy 模块与编译边界 | workspace `Cargo.toml`、各 crate `Cargo.toml`、`src/mod.rs` 骨架 | #17、#18 | `cargo check --workspace`；`cargo clippy --workspace --all-targets -- -D warnings`；依赖许可证/体积记录 |
+| 2 | **policy 与 embedded 会话**：实现 principal、能力目录、授权、握手、会话状态、请求关联/超时/取消/幂等与 Job 表 | `mdctrl-server/src/policy/*`、`transport/{session,request,job,error}.rs` | #18、协议 DTO/registry | 握手/协商/请求/Job/policy 单元与契约测试；`runtime.*` 错误映射 |
+| 3 | **订阅与事件投递**：订阅表、BusEvent 投影、scope/topic 过滤、有界队列、合并、溢出发 resync、关闭排空 | `transport/{subscription,event}.rs`、`embedded.rs`、assembly 接线 | 2、server 事件来源 | 事件过滤/顺序/溢出/resync/关闭测试；无事件泄漏 |
+| 4 | **CLI 基础与 init/status**：手写参数解析、`CliIo`、JSON 信封/退出码、`init_workspace` 接入、`status` 查询、embedded client 启动/关闭 | `mdctrl-cli/src/{cli,app,client,error,output}/*`、`commands/{init,status}.rs` | 1–3、server 入口 | 参数/信封/退出码快照；`init` 幂等/嵌套根；`status` 字段；锁释放 |
+| 5 | **TUI 基础框架**：终端探测与恢复、同步事件循环、输入解析/模式、Cell Grid/主题/CJK、三栏/响应式布局 | `mdctrl-tui/src/{app,event,input,terminal,theme,state,pane,raster,testkit}*` | 1、CLI 依赖确认 | 无 TTY 事件循环；输入映射；布局/主题/CJK/宽度属性与快照测试 |
+| 6 | **TUI 文件树与文档阅读**：`document.list`、`document.view`、`document.outline`、`document.backlinks`、View 缓存、generation/失效刷新 | `state/{tree,view,context,navigation}.rs`、`pane/{file_tree,document,context,status}.rs` | 5、server read 原语 | 打开/滚动/缓存/宽度变化/大纲/反链/导航栈契约与集成测试 |
+| 7 | **TUI 搜索、查找与索引面板**：`search.query`/`search.find`、命中跳转、去抖/过期、`index.status/update/rebuild`、Job 事件与降级 | `state/{search,index}.rs`、`pane/overlay.rs`、事件分发 | 6、server index/search 原语 | 两字/多字搜索、截断、空结果、索引不可用/busy/重建失败、Job 取消与 resync 测试 |
+| 8 | **CLI open/search/find 与 TUI 适配**：`CliBackend` 实现 `Backend`，`open` 生命周期、`search`/`find` 查询与人类/JSON 输出 | `mdctrl-cli/src/tui_backend.rs`、`commands/{open,search,find}.rs`、`output/human.rs` | 4–7 | `assert_cmd` 进程测试；`open` 退出码/锁释放；搜索/查找 JSON 与分析输出快照 |
+| 9 | **错误、降级与性能收敛**：统一错误映射、`protocol.limit_exceeded`/`runtime.overloaded` 退避、媒体占位、健康入口占位、窄终端/大文档性能 | 各模块错误路径、缓存/去抖/每帧上限、`testkit` | 2–8 | 错误/恢复测试；40/60/80/120 列与颜色矩阵；无泄漏/无 panic；性能基线记录 |
+| 10 | **CI、文档与验收**：新增 `check_docs.py`、CI 步骤/快照策略、测试矩阵落地、阶段 `testing.md` 证据与演示 | `.github/workflows/ci.yml`、`scripts/check_docs.py`、tests、`docs/MVP1/testing.md`（阶段 manager 汇总） | 1–9 | fmt/clippy/test/doc、CLI/文档检查、MSRV CI 通过；按 [ci-testing.md](ci-testing.md#5-验收标准与证据) 完成验收 |
+
+任务边界说明：
+
+- 每个任务的测试与实现同 PR 提交；不把后续任务的失败路径留到阶段末；
+- 任务 2/3 的 transport 与 policy 属于 `mdctrl-server`，但由 clients 主责，需在 server
+  PR 中与 assembly 接口对齐；
+- 任务 7 的索引操作只在 TUI 提供；CLI `index` 属于 MVP2，不提前实现；
+- 任务 10 的 `testing.md` 汇总由阶段 manager 负责，本方向提供命令、环境、提交号与
+  证据链接。
+
+## 3 建议 PR 顺序
+
+```text
+PR-1  依赖与模块骨架、policy/transport 基础与握手
+PR-2  订阅/事件/Job 与错误投影
+PR-3  CLI 基础、init/status、输出与退出码
+PR-4  TUI 终端/事件循环/布局/栅格化与快照
+PR-5  TUI 文档阅读、文件树、大纲/反链/导航
+PR-6  TUI 搜索/索引面板与事件刷新
+PR-7  CLI open/search/find 与 TUI 适配
+PR-8  CI/文档检查、性能与验收收敛
+```
+
+PR 之间保持 `mvp/1-reading-search` 可构建；若依赖未确认，先提交不引入依赖的接口/
+policy/文档部分或等待确认，不在代码中临时引入未批准依赖。
+
+## 4 风险与待确认事项
+
+| 风险/待确认 | 影响 | 缓解/跟踪 |
+| --- | --- | --- |
+| 新增依赖尚未批准 | 无法开始 TUI/测试编码 | [#17](https://github.com/Field-888/mdctrl/issues/17)；先做不依赖新库的接口与解析设计 |
+| server 嵌入式入口/事件来源接口未定 | CLI/TUI 无法接通 server | [#18](https://github.com/Field-888/mdctrl/issues/18)；与 ylgd 在阶段接口汇总确认 |
+| 枚举 wire 值与既有 clients 文档示例不一致 | CLI JSON/快照/文档冲突 | [#19](https://github.com/Field-888/mdctrl/issues/19)；以 protocol implementation 为准，确认后单独修正文档 |
+| `EventScope::Document` 单路径订阅与文件树刷新 | 当前文档/树刷新遗漏 | TUI 在切换文档时更新订阅；workspace 级 `workspace.scan_updated`/`index.*` 独立订阅；测试覆盖 |
+| 终端 ambiguous-width/emoji 宽度差异 | 本地 UI 对齐、CJK 测试不一致 | 与 foundation 共用宽度夹具；文档宽度始终用 server `display_width`；高风险字符提供测试与回退 |
+| `max_view_lines=500` 与超大视口 | 大终端/小窗格请求被拒 | 按 `Welcome.limits` 裁剪视口高度；`protocol.limit_exceeded` 缩小高度重试 |
+| 首次索引构建与打开文档时序 | 打开慢/搜索暂不可用 | 按路径打开不等索引；文件树可用；`index.unavailable`/`index.busy` 区分展示；测试覆盖 |
+| 文件监听事件洪峰/乱序 | 刷新抖动、旧结果覆盖新结果 | 去抖、每帧消息上限、generation/版本丢弃；`runtime.resync_required` 重查 |
+| TUI 终端恢复失败/panic | 终端损坏 | 统一 RAII 恢复、panic hook、信号路径、测试终端错误；手工矩阵 |
+| 新增文档链接检查脚本 | CI 维护成本 | 使用 Python 标准库、仅检查相对链接/锚点；脚本带夹具测试 |
+| 手工验收依赖真实终端 | 自动化覆盖不完全 | 自动化覆盖规则/快照/进程；真实终端按 [ci-testing.md](ci-testing.md#4-手工验证矩阵) 记录到 `testing.md` |
+
+## 5 完成定义
+
+- 第 2 节 10 个任务按顺序完成并在 `mvp/1-reading-search` 可构建、可测试；
+- [clients 设计入口](README.md#6-验收对应) 与 [ci-testing.md](ci-testing.md#5-验收标准与证据)
+  的验收项全部有测试/手工证据；
+- 新增依赖、接口和 wire 值确认结论已写回设计/接口文档，Issue 关闭或明确延期；
+- 阶段 `testing.md` 记录自动化命令、结果、提交号与手工验证证据；
+- MVP1 验收演示“找—读—跳转”在干净副本 `ef59ab8` 上通过，无阻断级缺陷。
