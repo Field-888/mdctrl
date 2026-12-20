@@ -183,7 +183,7 @@ pub(crate) enum JobOutcome {
 | `ModelCache` | model → document、view、index | DocModel 与 DocLayout 缓存 | 任意 | [缓存](document-model.md#6-缓存与限制) |
 | `ModelRequester` | assembly → index | 索引线程请求指定指纹的模型 | 索引线程阻塞等待 | 索引输入（`index.md`） |
 | `ViewAssembler::assemble` | view → document | 生成 protocol `View` | query | [视图](view.md#2-调用流程) |
-| `HistoryHandle::observe` | history → assembly | 提交观察，结果经消息返回 | 分派线程发送 | 历史（`history.md`） |
+| `HistoryHandle::observe` | history → assembly | 提交观察，结果经消息返回 | 分派线程发送 | [历史](history.md#4-观察事务) |
 | `IndexHandle::{reader, status, submit}` | index → document、view、search 服务 | 读快照、状态、任务提交 | 任意 | 索引（`index.md`） |
 | `Clock`、`IdSource` | util → 全部 | 可替换的时间与标识 | 任意 | 测试注入固定值 |
 

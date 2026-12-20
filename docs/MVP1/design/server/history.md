@@ -1,0 +1,313 @@
+# 基础历史
+
+> 文档状态：草案 · 最后复核：2026-12-20
+
+> 说明 MVP1 如何在 `history.db` 中保存文档观察，以及写入失败后的滞后与补记。
+
+**负责人**：ylgd0915
+
+**相关文档**：[server 阶段设计](README.md) · [文档发布时序](document-model.md#4-发布时序) · [长期历史设计](../../../crates/mdctrl-server/history.md) · [core 历史模型](../../../crates/mdctrl-core/history.md)
+
+**目录**
+
+- [1 范围与源码](#1-范围与源码)
+- [2 表结构](#2-表结构)
+- [3 打开与损坏处理](#3-打开与损坏处理)
+- [4 观察事务](#4-观察事务)
+- [5 滞后与补记](#5-滞后与补记)
+- [6 重启与覆盖限制](#6-重启与覆盖限制)
+- [7 后续迁移](#7-后续迁移)
+- [8 实现顺序与验证](#8-实现顺序与验证)
+
+## 1 范围与源码
+
+MVP1 保存每篇文档的首次发现、最近观察、最近变化、内容指纹、删除与恢复，并把变化记录为 Observation 节点和 change。历史只写入，不提供查询原语，也不包含 Git、写入意图、溯源、身份关联和撤销。保留策略只清理被放弃或归档的节点，MVP1 不产生这两类节点，因此不执行清理。
+
+```text
+src/history/
+  mod.rs        HistoryHandle、HistoryInput、HistoryAck
+  service.rs    history 服务：三个内部命令与 history.changed
+  schema.rs     建表语句与枚举文本
+  open.rs       打开、检查、隔离与新建
+  writer.rs     写入线程、批次与事务
+  replay.rs     从 change 重放出 History 聚合
+  lag.rs        补记队列
+  ids.rs        节点与 change 标识
+```
+
+变化判定全部由 core 的 `History::observe` 完成，SQL 只保存它的结果，server 不另写一套转换规则。
+
+## 2 表结构
+
+只建当前需要的表。列名与[长期表结构](../../../crates/mdctrl-server/history.md#表与约束)一致，枚举列的取值范围一次写全，以后扩展时只需新增表和可空列，不必重建现有表。
+
+```sql
+CREATE TABLE history_meta (
+  key   TEXT PRIMARY KEY NOT NULL,
+  value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE paths (
+  seq              INTEGER PRIMARY KEY,
+  path             TEXT NOT NULL UNIQUE,
+  first_seen_at    INTEGER NOT NULL,
+  last_observed_at INTEGER NOT NULL,
+  last_changed_at  INTEGER NOT NULL,
+  current_state    TEXT NOT NULL
+    CHECK (current_state IN ('Present', 'Unreadable', 'Deleted', 'Unknown')),
+  current_node     INTEGER REFERENCES nodes(seq),
+  fingerprint      TEXT,
+  revision         INTEGER,
+  launch_seq       INTEGER
+) STRICT;
+
+CREATE TABLE nodes (
+  seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+  id             TEXT NOT NULL UNIQUE,
+  path           TEXT NOT NULL REFERENCES paths(path),
+  role           TEXT NOT NULL CHECK (role IN ('Observation', 'Commit')),
+  kind           TEXT CHECK (kind IN
+    ('Created', 'Modified', 'Deleted', 'Unreadable', 'Restored', 'Merged')),
+  state          TEXT CHECK (state IN ('Present', 'Unreadable', 'Deleted')),
+  fingerprint    TEXT,
+  revision       INTEGER,
+  launch_seq     INTEGER,
+  started_at     INTEGER NOT NULL,
+  ended_at       INTEGER,
+  last_change_at INTEGER NOT NULL,
+  change_count   INTEGER NOT NULL CHECK (change_count > 0),
+  status         TEXT NOT NULL DEFAULT 'Active'
+    CHECK (status IN ('Active', 'Absorbed', 'Abandoned', 'Archived'))
+) STRICT;
+CREATE INDEX nodes_by_path ON nodes(path, status, started_at);
+
+CREATE TABLE node_parents (
+  child  INTEGER NOT NULL REFERENCES nodes(seq) ON DELETE CASCADE,
+  parent INTEGER NOT NULL REFERENCES nodes(seq) ON DELETE RESTRICT,
+  ord    INTEGER NOT NULL,
+  PRIMARY KEY (child, parent)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX node_parents_by_parent ON node_parents(parent);
+
+CREATE TABLE changes (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+  id          TEXT NOT NULL UNIQUE,
+  node        INTEGER NOT NULL REFERENCES nodes(seq) ON DELETE CASCADE,
+  path        TEXT NOT NULL REFERENCES paths(path),
+  kind        TEXT NOT NULL CHECK (kind IN
+    ('Created', 'Modified', 'Deleted', 'Unreadable', 'Restored', 'Merged')),
+  observed_at INTEGER NOT NULL,
+  fingerprint TEXT,
+  revision    INTEGER,
+  launch_seq  INTEGER,
+  size        INTEGER,
+  source      TEXT NOT NULL CHECK (source IN
+    ('InitialScan', 'Reconcile', 'Watch', 'ServerWrite', 'Git'))
+) STRICT;
+CREATE INDEX changes_by_path ON changes(path, observed_at DESC, seq DESC);
+CREATE INDEX changes_by_node ON changes(node);
+
+CREATE TABLE applied_inputs (
+  input_key  TEXT PRIMARY KEY NOT NULL,
+  kind       TEXT NOT NULL,
+  applied_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+```
+
+| 约定 | 内容 |
+| --- | --- |
+| 时间 | UTC 毫秒整数 |
+| 版本 | `paths` 中的三列是最后可读版本。跨重启只比较 `fingerprint`，`revision` 只在同一 `launch_seq` 内有意义 |
+| `history_meta` | `workspace_id`、`id_era`、`launch_seq`、`restored_from` |
+| 标识 | 节点为 `hn{era}-{seq}`，change 为 `hc{era}-{seq}`，`era` 是毫秒时间加 8 位随机十六进制，新建库时生成。对外是不透明字符串 |
+| 连接 | 一个写连接，`foreign_keys = ON`，`synchronous = FULL`。默认 WAL，网络文件系统和 WSL 挂载盘使用 DELETE |
+| schema 版本 | `PRAGMA user_version = 1`，与 `meta.toml` 的 `schema_version` 相同 |
+
+没有建立长期设计中的 `last_node`、`open_series`、`absorbed_by` 和 Git 相关列。前两列可以由现有数据推出，其余在对应功能加入时新增。
+
+## 3 打开与损坏处理
+
+```rust
+pub(crate) enum HistoryDatabase {
+    Ready { connection: Connection, launch_seq: u64, known: Vec<KnownPath> },
+    /// No usable database. Observations stay in memory.
+    Unavailable { reason: String },
+}
+
+pub(crate) struct KnownPath {
+    pub path: DocumentPath,
+    pub state: DocumentState,
+}
+```
+
+1. 按文件名处理上次中断的安装：删除 `history.db.prep-*`。存在唯一的 `history.db.ready-*` 时先检查它，再继续安装。
+2. 打开 `history.db`，执行 `PRAGMA quick_check`，核对 `user_version` 与 `workspace_id`。
+3. `launch_seq` 加一并提交，删除旧的 `applied_inputs`，读取 `known` 列表。
+
+| 情况 | 处理 |
+| --- | --- |
+| 文件不存在 | 新建。先在 `history.db.prep-{T}` 中建表并写入新的 `id_era`，检查后改名为 `history.db.ready-{T}`，再改名为 `history.db` |
+| `quick_check` 失败或不是数据库 | 连同 `-wal`、`-shm`、`-journal` 改名为 `history.db.corrupt-{T}`，再按上一行新建，`restored_from` 记为 `new`。日志以 `error` 级别记录历史缺失 |
+| `user_version` 大于 1，或 `workspace_id` 不符 | `workspace.state_invalid`，启动失败，文件保持原样 |
+| 存在多个 `ready` 文件 | 同上，不猜测使用哪一个 |
+| 权限不足、磁盘满，无法打开也无法新建 | `Unavailable`，启动继续，全部观察进入补记队列 |
+
+MVP1 没有旧 schema，所以没有备份可供恢复。文件名与长期恢复顺序一致，以后加入备份时可以直接沿用。旧历史始终保留在 `corrupt` 文件中，不自动删除。
+
+## 4 观察事务
+
+### 4.1 输入与结果
+
+```rust
+pub(crate) struct HistoryInput {
+    /// "{launch_seq}-{n}", unique within the database.
+    pub key: InputKey,
+    pub path: DocumentPath,
+    pub state: DocumentState,
+    pub version: Option<DocumentVersion>,
+    pub size: Option<ByteSize>,
+    pub observed_at: Timestamp,
+    pub source: ObservationSource,
+}
+
+pub(crate) enum HistoryCommand {
+    Observe(HistoryInput),
+    /// Merged by path. Never creates a change.
+    Touch { path: DocumentPath, observed_at: Timestamp },
+    SetPolicy(SeriesPolicy),
+    ReplayLagged,
+    Stop,
+}
+
+pub(crate) struct HistoryAck {
+    pub key: InputKey,
+    pub path: DocumentPath,
+    pub result: HistoryResult,
+}
+
+pub(crate) enum HistoryResult {
+    Committed { change: Option<HistoryNodeKind> },
+    Lagged,
+}
+```
+
+`Observe` 来自已通过复核的 `DocumentObservation`，去掉元数据后入队。`Touch` 来自重复读取和成功查看。
+
+### 4.2 写入流程
+
+写入线程收到第一条 `Observe` 后，最多再等 20 ms 或收集到 64 条，合并成一个事务。初扫期间可以显著减少刷盘次数，平时单次保存只增加很短的延迟。
+
+```mermaid
+flowchart TB
+  R["取一批输入"] --> B["BEGIN IMMEDIATE"]
+  B --> K{"input_key 已存在？"}
+  K -->|"是"| A["沿用已有结果"]
+  K -->|"否"| S{"与 paths 行状态和指纹都相同？"}
+  S -->|"是"| T["只更新 last_observed_at"]
+  S -->|"否"| L["取得该路径的 History，执行 observe"]
+  L --> W["写 nodes、node_parents、changes、paths"]
+  T --> P["写 applied_inputs"]
+  W --> P
+  P --> C["COMMIT"]
+  C -->|"成功"| O["返回 Committed，发布 history.changed"]
+  C -->|"失败"| X["回滚，丢弃内存聚合，进入补记"]
+```
+
+一次事务包含一条观察涉及的全部行，不会出现有节点而没有 change 的中间状态。`history.changed` 在提交后发布，`reason` 为 `node` 或 `change`，只更新观察时间时不发布。
+
+`applied_inputs` 用来处理“提交报错但实际已落盘”的情况：重试时先查 `input_key`，已存在就不再执行转换。后续事务会顺带清理已确认的旧键。
+
+### 4.3 恢复聚合
+
+`History` 的字段私有，core 没有从存储装载的接口。server 为每条路径单独持有一个 `History`，需要时用 `observe` 按顺序重放该路径的 change：
+
+```rust
+pub(crate) fn rebuild(rows: &[StoredChange], head: &StoredPath) -> Result<History, RebuildError>;
+```
+
+1. 按 `seq` 升序读取该路径的 change 与所属节点。
+2. 每条 change 还原为观察。标识来源返回库中已有的节点和 change 标识。
+3. 与上一条属于同一节点时，使用不受限的 `SeriesPolicy`，保证追加。属于新节点时使用 `max_changes = 0`，保证新建。
+4. 逐条核对返回的节点标识、change 标识和是否新建。不一致说明库内数据不合规则，该路径停止写入并记录错误，其他路径不受影响。
+5. `current_state` 为 `Unknown` 时，最后补一次 `Unknown` 观察。
+
+重放只使用 core 已有的语义，唯一需要补充的是空 `History` 的构造入口，见[提议 P3](interfaces.md#6-待确认事项)。状态和指纹都没变的观察不需要装载聚合，初扫多数文档都走这条路径。装载结果按 LRU 保留 256 条路径。事务失败时丢弃涉及的聚合，下次从库中重放，避免内存比磁盘超前。
+
+### 4.4 典型结果
+
+| 输入 | 节点与 change |
+| --- | --- |
+| 首次发现 | 新 `Created` 节点，1 条 change |
+| 指纹改变，仍在 series 边界内 | 向当前 `Modified` 节点追加 1 条 change |
+| 指纹改变，超出空闲、跨度或数量上限 | 新 `Modified` 节点 |
+| 同一指纹重复观察 | 无新增，更新最近观察时间 |
+| 已发布的 A → B → A | 两条 `Modified` change。只与当前状态比较，不在全库查找相同指纹 |
+| 变为不可读或确认删除 | 对应节点 1 个，重复时不追加 |
+| 恢复可读，内容相同 | `Restored` 节点，1 条 change |
+| `Unknown` | 只改 `current_state`，保留节点、版本和指纹 |
+
+重启后 series 是否继续，由 core 根据最后一条 change 的时间判断，与是否重启无关。
+
+## 5 滞后与补记
+
+```rust
+pub(crate) struct LagQueue {
+    entries: VecDeque<HistoryInput>,     // up to 4096
+    reason: Option<String>,
+    next_retry: Instant,
+    merged: u64,                         // observations dropped by merging
+}
+```
+
+| 步骤 | 规则 |
+| --- | --- |
+| 进入 | 事务因磁盘满、I/O 错误、只读或数据库不可用而失败时，整批按原顺序进入队列，返回 `Lagged`。此后所有观察都追加到队尾，不越过前面的输入 |
+| 重试 | 间隔依次为 1、2、5、10、30 s，之后保持 30 s。收到新观察时也可以提前尝试，但两次尝试至少间隔 1 s |
+| 补记 | 从队首按批次提交，使用原来的 `key`、`observed_at`、版本和来源。失败则停止，剩余顺序不变 |
+| 完成 | 队列清空后状态恢复为 `synced`，逐路径发布 `history.changed`，并更新清单中的 `HistoryState` |
+| 溢出 | 队列满时，对条目最多的路径只保留最新一条，记录合并数量。所有路径都只剩一条时允许继续增长，上限即文档数 |
+
+补记不产生新的 `DocumentVersion`，也不发布 `document.changed`，因为文档在当时已经发布过。滞后期间阅读、清单和索引不受影响，`workspace.status` 携带 `history.lagged` 警告。
+
+约束冲突属于程序缺陷而不是暂时故障。整批失败且原因为约束冲突时，逐条重试以隔离出错的输入，该输入记入错误日志后放弃，不阻塞其他路径。
+
+`Touch` 在内存中按路径合并，随下一个事务写出，没有其他写入时每 5 s 写一次。它只影响最近观察时间，丢失不影响变化记录，所以不进入补记队列。
+
+## 6 重启与覆盖限制
+
+关闭时先尝试补记一次，再写出 `Touch` 并关闭连接。仍然失败时，日志记录未写入的数量。
+
+补记队列只在内存中，进程退出后丢失。下次启动时，初扫把每篇文档的当前内容与库中最后状态比较：
+
+- 内容相同，只更新观察时间；
+- 内容不同，记录一次 change，`observed_at` 是本次观察的时间，来源为 `InitialScan`；
+- 已经不存在，确认后记录 `Deleted`。
+
+因此下列信息无法恢复，实现和界面都不应暗示可以：
+
+- server 未运行期间的中间版本和准确保存时间；
+- 两次读取之间、没有被读到的短暂内容；
+- 滞后期间被合并或随进程丢失的观察。
+
+文件修改时间和 Git 时间都不用来补造变化。系统时钟回拨时，保留实际记录的时间，顺序以 `seq` 为准。
+
+## 7 后续迁移
+
+| 以后的功能 | 需要的改动 |
+| --- | --- |
+| 历史查询 | 增加只读连接，无需改表 |
+| 写入与溯源 | 新增 `write_ops`、`provenance`、`write_archives`，`changes` 增加可空列 `provenance` |
+| Git | 新增 `path_refs`、`git_refs`，`nodes` 增加可空的锚点列与 `absorbed_by` |
+| 身份关联 | 新增 `identity_links` |
+
+这些改动都提升 `user_version` 和工作区 schema，在持锁后、开放服务前执行。迁移前用 SQLite 在线备份生成副本，失败时恢复。MVP1 只实现版本检查，不实现迁移框架。
+
+## 8 实现顺序与验证
+
+1. `schema.rs`、`open.rs`、`ids.rs`，覆盖新建、重开、损坏隔离和每个改名步骤后的中断。
+2. `replay.rs`。核心测试是性质测试：对随机观察序列，“连续执行”与“每步都从库中重放后再执行”的最终行完全一致。
+3. `writer.rs` 的批次、去重键与事务。
+4. `lag.rs`，在开始事务、写入、提交三处注入失败，检查顺序、去重和恢复。
+5. 接入发布流水线，验证历史拒写时阅读与索引不受影响。
+
+用例见测试设计（`testing.md`）中的 `H` 组。

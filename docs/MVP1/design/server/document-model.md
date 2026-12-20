@@ -6,7 +6,7 @@
 
 **负责人**：ylgd0915
 
-**相关文档**：[server 阶段设计](README.md) · [工作区](workspace.md) · [视图](view.md) · 历史（`history.md`） · [长期观察设计](../../../crates/mdctrl-server/workspace.md#从文件字节到同一份观察) · [core 文档模型](../../../crates/mdctrl-core/document.md)
+**相关文档**：[server 阶段设计](README.md) · [工作区](workspace.md) · [视图](view.md) · [历史](history.md) · [长期观察设计](../../../crates/mdctrl-server/workspace.md#从文件字节到同一份观察) · [core 文档模型](../../../crates/mdctrl-core/document.md)
 
 **目录**
 

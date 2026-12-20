@@ -126,7 +126,7 @@ crates/mdctrl-server/src/
 | [`workspace.md`](workspace.md) | 根、初始化、锁、配置、扫描、监听、路径安全 |
 | [`document-model.md`](document-model.md) | 读取、版本、发布时序、解析调度与缓存、`document.*` 查询 |
 | [`view.md`](view.md) | 布局、视口、定位、链接与投影 |
-| `history.md` | 历史库、观察事务、滞后与补记 |
+| [`history.md`](history.md) | 历史库、观察事务、滞后与补记 |
 | `index.md` | 索引库、增量、任务、重建与切换 |
 | `search-links.md` | 中文检索、文件名查找、链接图、中文检索验证方案 |
 | `testing.md` | 测试用例与验收标准 |
@@ -138,7 +138,7 @@ crates/mdctrl-server/src/
 | --- | --- | --- |
 | core Bus 只在一个分派线程上使用，处理器不等待其他线程 | Bus 是同步单线程模型。等待解析的请求挂起后由结果消息唤醒，避免结果回不来 | [`assembly.md`](assembly.md) |
 | 每个命名空间由自己的服务注册事件处理器，再转交给其他模块的队列 | core 要求注册键以 `ServiceId` 为前缀，这样不需要绕过校验 | [`assembly.md`](assembly.md) |
-| 解析完成到发布之间等待历史提交，最长 1 s | 正常情况下事件能如实携带 `synced`，历史库变慢时按 `lagged` 发布，阅读不受阻 | [`document-model.md`](document-model.md)、`history.md` |
+| 解析完成到发布之间等待历史提交，最长 1 s | 正常情况下事件能如实携带 `synced`，历史库变慢时按 `lagged` 发布，阅读不受阻 | [`document-model.md`](document-model.md)、[`history.md`](history.md) |
 | View 的链接目标由工作区清单判断，索引只补充跨文档锚点 | 没有索引也能阅读和跳转 | [`view.md`](view.md) |
 | 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | `index.md` |
 | 使用 `libsimple` 的 `simple` 分词器，不带词典，查询表达式由 server 生成 | 汉字逐字成词，相邻短语匹配等同于子串匹配，两字词和词内子串都能召回，也不用分发词典 | `search-links.md` |
@@ -176,7 +176,7 @@ crates/mdctrl-server/src/
 | `libsimple` 在 Windows 或 CI 上无法稳定构建 | 中文检索没有默认方案 | 依赖获批后先做微型验证。不通过时切换到 FTS5 `trigram`，两字查询用受限子串扫描，配置值已经存在 |
 | 监听在网络盘和 WSL 挂载盘上不可靠 | 文件变化漏报 | 定期对账，监听失败时改用轮询 |
 | 大文档的解析与高亮耗时 | 阅读或检索变慢 | 交互任务优先，限制文档大小，每个请求有超时 |
-| 历史库损坏 | 历史丢失 | 隔离原库，新建空库并提示历史缺失，阅读不受影响 |
+| 历史库损坏 | 历史丢失 | 隔离原库，新建空库并在日志中记录，阅读不受影响 |
 | 三个方向并行改动 `mdctrl-server` | 合并冲突 | 按第 3 节的目录划分写入范围，共用类型只放在 `dispatch` |
 
 协作边界：
