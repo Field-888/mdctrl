@@ -36,7 +36,7 @@
 | View 宽字符样例 | 中文、全角标点、emoji、组合字符与 server `display_width` |
 | View 样式样例 | 基础 `style_token`、`emphasis` / `strong` / `strikethrough` / `code` 叠加、未知 token |
 | View 诊断样例 | 带 `source_span` 的断链、过期、缺失元数据与 `ViewDiagnostic` |
-| View 媒体样例 | `Pending` / `Ready` / `Failed`、`reserved` / `actual` / `fallback` |
+| View 媒体样例 | `pending` / `ready` / `failed`、`reserved` / `actual` / `fallback` |
 | 事件序列 | 输入、resize、`document.changed`、`media.ready` / `media.failed`、`index.updated` / `health.updated`、`runtime.resync_required`、断线、重连 |
 
 夹具以 protocol 定稿字段的结构化数据保存，不依赖 server 实现；字段变化时先更新夹具再更新断言。
@@ -80,7 +80,7 @@
 
 - 使用内存通道模拟 server，驱动完整事件循环；
 - 输入序列 → 动作 → 请求 → 响应 → 绘制，逐帧断言；
-- 握手与工作区状态：`Ready`、`SharedOnly` 自动补全、`LocalOnly`、`Migrating`、`workspace.not_initialized` 与 `workspace.locked`；
+- 握手与工作区状态：`ready`、`shared_only` 自动补全、`local_only`、`migrating`、`workspace.not_initialized` 与 `workspace.locked`；
 - 覆盖打开、滚动、搜索、健康、跳转、退出；
 - 断线重连与 `runtime.resync_required` 重新同步路径；
 - 媒体就绪后的固定占位替换与局部重绘；
@@ -101,7 +101,7 @@
 | 颜色 | truecolor、256、16、无色 |
 | 背景 | 深色、浅色、未知 |
 | 输入法 | 中文输入、粘贴、组合键 |
-| 图片 | kitty、sixel、iterm2、half-block、无协议 |
+| 图片 | `kitty`、`sixel`、`iterm2`、`half_block`、`none` |
 | 终端像素信息 | 提供 `cell_width_px` / `cell_height_px`、缺失、未知 |
 
 手工验证记录环境、命令、结果与截图路径，不提交截图到仓库。

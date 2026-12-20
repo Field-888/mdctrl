@@ -62,11 +62,11 @@ Command::cargo_bin("mdctrl")
 | 夹具 | 用途 |
 | --- | --- |
 | 最小工作区 | `mdctrl.toml` + 两篇互链文档 |
-| 仅共享配置 / 仅本地状态 | 分别覆盖 `SharedOnly` 自动补全与 `LocalOnly` 启动 |
+| 仅共享配置 / 仅本地状态 | 分别覆盖 `WorkspaceState::SharedOnly` 自动补全与 `WorkspaceState::LocalOnly` 启动 |
 | 嵌套工作区 | 子目录初始化生成新的嵌套根 |
 | 健康问题工作区 | 断链、孤儿、过期、缺失元数据各一例，带 `source_span` 与 `id` |
 | 不可读目录工作区 | 含一个可读、无发现的目录与一个权限拒绝的目录，用于部分检查与 `CoverageReason::PermissionDenied` |
-| 历史滞后工作区 | 触发 `HistoryLagged` 与 `warnings: history.lagged` |
+| 历史滞后工作区 | 触发 `history_lagged` 原因与 `warnings: history.lagged` |
 | 索引状态工作区 | 覆盖缺失、首次构建、带旧库重建、无旧库失败与并发任务 |
 | 中文工作区 | 中英混排、全角标点、长文件名、源码列按 Unicode 标量计数 |
 | 未初始化目录 | `workspace.not_initialized` 与提示 |
@@ -97,10 +97,10 @@ Command::cargo_bin("mdctrl")
 - 索引缺失时 `search` / `find` 返回 `index.unavailable` 与退出码 4；`document.list` 文件树不受影响；
 - `index update` 返回 `Accepted` Job，等待完成后 `search` 能命中新增文档；
 - `check` 在健康问题夹具上返回 5 与预期清单；`source_span`、`id`、`coverage`、`index_coverage` 字段正确；
-- 一个目录可读无发现、另一个不可读时，默认返回 4，人类可读输出和 JSON 均列出未检查范围与 `PermissionDenied`；完整检查无发现时才返回 0；
+- 一个目录可读无发现、另一个不可读时，默认返回 4，人类可读输出和 JSON 均列出未检查范围与 `permission_denied`；完整检查无发现时才返回 0；
 - 完整发现两条 warning、只展示 error 时，列表为空但汇总仍为两条，并提示“当前筛选无结果”；
-- `init` 连续执行两次，逐字节保留已有 `mdctrl.toml` 与 `workspace_id`；在已有工作区子目录中执行 init 生成嵌套根；`SharedOnly` 启动自动补全、`LocalOnly` 使用内置默认配置；
-- `index status` 覆盖 `Missing` + `Building`、`Ready`/`Stale` + `Rebuilding`、失败且旧库可用、`Error` 无旧库等 `state` + 可选 `task` 场景；
+- `init` 连续执行两次，逐字节保留已有 `mdctrl.toml` 与 `workspace_id`；在已有工作区子目录中执行 init 生成嵌套根；`WorkspaceState::SharedOnly` 启动自动补全、`WorkspaceState::LocalOnly` 使用内置默认配置；
+- `index status` 覆盖 `state=missing` + `task.kind=building`、`state=ready`/`stale` + `task.kind=rebuilding`、失败且旧库可用、`state=error` 无旧库等组合；
 - `serve` 启动后 `status` 可连接，关闭后释放锁；`workspace.locked` 返回 3 并带可操作提示；
 - 并发两个 `index rebuild`，其中一个返回 `index.busy` 与退出码 4；
 - 断线场景返回 4 并输出可操作提示。

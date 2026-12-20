@@ -104,12 +104,12 @@ View 提供基础语义 `style_token` 与正交修饰字段，client 映射为�
 
 | 能力 | 探测方式 | 降级 |
 | --- | --- | --- |
-| 颜色数 `color_depth` | `TERM`、`COLORTERM`、能力查询 | `TrueColor` → `Ansi256` → `Ansi16` → `Mono` |
+| 颜色数 `color_depth` | `TERM`、`COLORTERM`、能力查询 | `true_color` → `ansi256` → `ansi16` → `mono` |
 | 真彩色 | `COLORTERM=truecolor` 等 | 近似到调色板 |
 | 背景色 / `theme_mode` | OSC 11 查询 | 超时使用未知或默认主题 |
 | 同步输出 | 能力查询 | 逐帧刷新 |
 | 鼠标 | 终端支持 | 仅键盘 |
-| 图片协议 `image_protocol` | Kitty、Sixel、iTerm2、HalfBlock 探测 | `HalfBlock` → `None` 占位文本 |
+| 图片协议 `image_protocol` | `kitty`、`sixel`、`iterm2`、`half_block` 探测 | `half_block` → `none` 占位文本 |
 | 单元格像素尺寸 | 终端能力查询或用户配置 | 未知时省略，server 使用默认尺寸，client 按 Cell 缩放 |
 | 备用屏幕 | 终端支持 | 主屏幕绘制并保存/恢复 |
 
