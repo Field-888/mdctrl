@@ -96,7 +96,7 @@ pub(crate) enum JobOutcome {
 
 | 原语 | 请求 → 回复 | 读取的数据 | 等待 | 主要错误 | 设计 |
 | --- | --- | --- | --- | --- | --- |
-| `workspace.status` | 空 → `WorkspaceStatus` | 已发布清单、扫描摘要、配置摘要 | 否 | `internal` | workspace（`workspace.md`） |
+| `workspace.status` | 空 → `WorkspaceStatus` | 已发布清单、扫描摘要、配置摘要 | 否 | `internal` | [workspace](workspace.md#8-已发布清单与状态) |
 | `document.list` | `DocumentListRequest` → `DocumentListReply` | 已发布清单 | 否 | `path.rejected`、`protocol.limit_exceeded` | 文档查询（`document-model.md`） |
 | `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
 | `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
@@ -176,8 +176,8 @@ pub(crate) enum JobOutcome {
 
 | 接口 | 提供方 → 使用方 | 用途 | 线程 | 设计 |
 | --- | --- | --- | --- | --- |
-| `WorkspaceHandle::snapshot` | workspace → document、view、index | 已发布清单、覆盖与配置的不可变快照 | 任意 | 清单（`workspace.md`） |
-| `WorkspaceHandle::resolve`、`read` | workspace → assembly、index | 路径边界校验与受控读取 | io | 路径与读取（`workspace.md`） |
+| `WorkspaceHandle::snapshot` | workspace → document、view、index | 已发布清单、覆盖与配置的不可变快照 | 分派线程创建，`Arc` 可传给任意线程 | [清单](workspace.md#8-已发布清单与状态) |
+| `WorkspaceHandle::resolve`、`read` | workspace → assembly、index | 路径边界校验与受控读取 | io | [路径与读取](workspace.md#7-路径与受控读取) |
 | `Fs` | workspace → 测试 | 文件系统替身 | 任意 | 同上 |
 | `PathSlots` | model → assembly | 每路径的当前目标与解析槽 | 分派线程 | 状态机（`document-model.md`） |
 | `ModelCache` | model → document、view、index | DocModel 与 DocLayout 缓存 | 任意 | 缓存（`document-model.md`） |

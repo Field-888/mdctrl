@@ -123,7 +123,7 @@ crates/mdctrl-server/src/
 | --- | --- |
 | [`assembly.md`](assembly.md) | 公共入口、启动与关闭、线程、分派、日志 |
 | [`interfaces.md`](interfaces.md) | 对外提供、需要他人提供和 crate 内部的接口 |
-| `workspace.md` | 根、初始化、锁、配置、扫描、监听、路径安全 |
+| [`workspace.md`](workspace.md) | 根、初始化、锁、配置、扫描、监听、路径安全 |
 | `document-model.md` | 读取、版本、发布时序、解析调度与缓存、`document.*` 查询 |
 | `view.md` | 布局、视口、定位、链接与投影 |
 | `history.md` | 历史库、观察事务、滞后与补记 |

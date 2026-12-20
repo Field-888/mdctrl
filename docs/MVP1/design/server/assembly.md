@@ -107,7 +107,7 @@ pub fn report_to_error_info(report: &ErrorReport) -> ErrorInfo;
 | `EmbeddedClient` | 由 transport 实现，只持有通道。关闭或丢弃它只结束会话，不释放工作区锁 |
 | `shutdown` | 正常退出必须调用。`Drop` 执行同一流程作为保护，失败时只能写日志 |
 
-`init_workspace` 在调用线程上同步执行，结束时释放锁，不创建 Bus、线程和会话。步骤见工作区初始化（`workspace.md`）。
+`init_workspace` 在调用线程上同步执行，结束时释放锁，不创建 Bus、线程和会话。步骤见[工作区初始化](workspace.md#3-初始化)。
 
 ## 3 启动
 

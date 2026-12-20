@@ -1,0 +1,447 @@
+# 工作区、扫描与监听
+
+> 文档状态：草案 · 最后复核：2026-12-20
+
+> 说明根发现、初始化、独占锁、配置、扫描、监听与受控读取，以及对外可见的文档清单。
+
+**负责人**：ylgd0915
+
+**相关文档**：[server 阶段设计](README.md) · [装配与关闭](assembly.md) · 文档与模型（`document-model.md`） · [长期工作区设计](../../../crates/mdctrl-server/workspace.md) · [core 工作区](../../../crates/mdctrl-core/workspace.md)
+
+**目录**
+
+- [1 源码文件](#1-源码文件)
+- [2 根与锁](#2-根与锁)
+- [3 初始化](#3-初始化)
+- [4 配置](#4-配置)
+- [5 扫描](#5-扫描)
+- [6 监听、对账与轮询](#6-监听对账与轮询)
+- [7 路径与受控读取](#7-路径与受控读取)
+- [8 已发布清单与状态](#8-已发布清单与状态)
+- [9 异常与降级](#9-异常与降级)
+- [10 实现顺序与验证](#10-实现顺序与验证)
+
+## 1 源码文件
+
+```text
+src/workspace/
+  mod.rs          WorkspaceHandle、OpenedWorkspace
+  service.rs      workspace 服务：workspace.status、workspace.reconcile
+  root.rs         根发现与标记读取
+  lock.rs         WorkspaceLock
+  init.rs         初始化与补全
+  meta.rs         meta.toml 的读写
+  server_file.rs  server.json
+  config.rs       配置层读取、热加载
+  fs.rs           Fs trait 与标准实现
+  path.rs         ResolvedPath、边界校验
+  read.rs         受控读取
+  rules.rs        include、exclude、忽略规则、硬排除
+  scan.rs         枚举与差分
+  watch.rs        监听线程与提示合并
+  catalog.rs      已发布清单与扫描摘要
+```
+
+## 2 根与锁
+
+### 2.1 根发现
+
+```rust
+pub(crate) struct WorkspaceLocation {
+    /// Canonical absolute path. Never leaves the crate.
+    pub root: PathBuf,
+    pub markers: RootMarkers,
+}
+
+pub(crate) fn discover_root(fs: &dyn Fs, start: &Path) -> Result<WorkspaceLocation, ErrorReport>;
+```
+
+规范化起点后逐级向上，取第一个含 `mdctrl.toml` 文件或 `.mdctrl/` 目录的目录。起点位于某个 `.mdctrl/` 内部时，从该目录的父目录开始查找。到文件系统根仍未找到时返回 `workspace.not_found`。Git 根不参与判断。
+
+`display_name` 取根目录名，根为盘符或 `/` 时取 `workspace`。其余场合都不输出绝对路径。
+
+### 2.2 独占锁
+
+```rust
+pub(crate) struct WorkspaceLock { file: File }
+
+impl WorkspaceLock {
+    pub(crate) fn acquire(local_dir: &Path) -> Result<Self, LockError>;
+    pub(crate) fn leak_until_exit(self);
+}
+```
+
+1. 以读写、可创建、不截断的方式打开 `.mdctrl/lock`，调用 `File::try_lock`。
+2. 返回 `WouldBlock` 时，读取 `server.json` 生成 `workspace.locked`，不等待也不重试。
+3. 取得锁后再用第二个句柄尝试加锁。第二次必须失败，否则说明该卷不支持可靠的独占锁，返回 `workspace.not_writable`，`details.area` 为 `lock`。
+
+锁文件内容为空，始终保留在磁盘上，是否被占用只看操作系统锁。锁覆盖初始化、服务和关闭的全过程。同一进程重复启动也会得到 `workspace.locked`。
+
+### 2.3 server.json
+
+文件格式和原子写入沿用[长期设计](../../../crates/mdctrl-server/workspace.md#serverjson)。embedded 下它只有诊断作用：
+
+- `mode` 固定为 `embedded`，不写 `endpoint`。枚举值写 `snake_case`，与 #19 的结论一致。长期文档示例中的 PascalCase 以后另行修正。
+- 写入失败只记日志，不影响服务。
+- 争锁方最多读取 64 KiB。文件缺失、损坏或 `workspace_id` 与 `meta.toml` 不符时，返回不带持有者信息的 `workspace.locked`。
+- 它不证明谁持有锁，也不能用来判断锁是否失效。
+
+## 3 初始化
+
+### 3.1 `init_workspace`
+
+init 以 `root_hint` 或 `cwd` 指定的目录为根，不向上查找。在已有工作区的子目录执行，会在该子目录创建独立的嵌套工作区，外层扫描随后会跳过它。目录位于 `.mdctrl/` 或 `.git/` 内时返回 `path.rejected`。
+
+持锁后逐项补缺：
+
+| 顺序 | 项 | 已存在时 | 缺失时 |
+| --- | --- | --- | --- |
+| 1 | `.mdctrl/` 与子目录 `history/`、`cache/tmp/`、`sessions/`、`config/`、`logs/` | 只补缺少的子目录，计为 skipped | 创建 |
+| 2 | `.mdctrl/config/local.toml` | 不修改 | 写入只含注释的模板 |
+| 3 | `.gitignore` | 已覆盖 `.mdctrl/` 时不修改，否则在末尾追加一行并沿用原有换行符 | 创建并写入 `.mdctrl/` |
+| 4 | `mdctrl.toml` | 不修改任何字节 | 写入只含注释和空 `[workspace]` 表的模板 |
+| 5 | `.mdctrl/meta.toml` | 校验后保留 | 生成 WorkspaceId，写入 schema 版本 1 |
+
+`meta.toml` 最后写入，它的存在表示初始化已经完成。新文件先写临时文件并刷新，再以“目标不存在才成功”的方式落位：优先使用硬链接加删除临时文件，文件系统不支持时改用 `create_new`。如果期间有人创建了同名文件，保留对方的内容并计为 skipped。
+
+```toml
+# .mdctrl/meta.toml
+workspace_id = "ws-5f0c2a7e9d1b4c3e8a6f7b2d4c1e0f93"
+schema_version = 1
+```
+
+WorkspaceId 为 `ws-` 加 32 位十六进制数，由标准库的随机哈希种子、当前时间与进程号经 SHA-256 得到。它只用于区分工作区，不用于安全目的。重复初始化不会改变它。
+
+### 3.2 启动时的状态判断
+
+| 磁盘证据 | `start_embedded` 的处理 |
+| --- | --- |
+| 两个标记都不存在 | `workspace.not_found` |
+| 有 `mdctrl.toml`，没有 `meta.toml` 和 `history.db` | 视为首次使用或上次初始化中断，补全第 1、2、5 项。不改 `.gitignore`，避免启动时修改受版本控制的文件 |
+| 只有 `.mdctrl/`，没有 `meta.toml` 和 `history.db` | `workspace.not_initialized`，提示运行 `mdctrl init` |
+| 没有 `meta.toml`，但存在 `history.db` | 工作区标识丢失，返回 `workspace.state_invalid`，不生成新标识 |
+| `meta.toml` 无法解析或字段缺失 | `workspace.state_invalid`，保留原文件 |
+| schema 大于 1 | `workspace.schema_unsupported` |
+| schema 等于 1 | 按 `Workspace::classify` 得到 `Ready` 或 `LocalOnly`，正常启动 |
+
+`LocalOnly` 使用默认的共享配置。schema 从 1 开始，MVP1 没有可迁移的旧版本，遇到小于 1 的值按损坏处理。
+
+## 4 配置
+
+### 4.1 读取
+
+```rust
+pub(crate) struct ConfigStore {
+    shared_path: PathBuf,
+    local_path: PathBuf,
+    active: Arc<ActiveConfig>,
+}
+
+pub(crate) struct ActiveConfig {
+    pub effective: EffectiveConfig,
+    pub warnings: Vec<ConfigWarning>,
+    pub shared: Option<ConfigFingerprint>,
+    pub local: Option<ConfigFingerprint>,
+}
+
+impl ConfigStore {
+    pub(crate) fn load(fs: &dyn Fs, root: &Path) -> Result<Self, ErrorReport>;
+    /// Returns `None` when both files are unchanged.
+    pub(crate) fn reload(&mut self, fs: &dyn Fs) -> Result<Option<ConfigDelta>, ErrorReport>;
+}
+```
+
+每层文件上限 1 MiB，必须是 UTF-8。用 `toml` 解析后转换为 protocol 的 `Value`，TOML 日期时间转成字符串，再交给 core 的 `assemble_config`。配置指纹是原始字节的 SHA-256。层约束、默认值、未知键和凭据规则都由 core 决定，server 不重复定义。
+
+### 4.2 热加载
+
+监听提示或对账发现任一文件指纹变化后，重新读取两层并组装。成功才替换 `active` 并发布 `workspace.config_changed`。失败时继续使用旧快照，写日志，并把原因放进 `WorkspaceStatus.config_summary.warnings`，文件修好后自动恢复。启动时没有旧快照可用，直接返回错误。
+
+| 变化的键 | 动作 |
+| --- | --- |
+| `workspace.*`、`index.include_ignored` | 重建扫描规则，执行一次完整对账 |
+| `history.series.*` | 从下一次观察起使用新边界 |
+| `index.weights.*` | 索引发布新的排序版本 |
+| `index.tokenizer` | 索引调度重建 |
+| `index.pinyin` | 只更新提示，不重建 |
+| `logging.*` | 日志线程重新加载 |
+| 其余分区 | MVP1 不使用，仅校验并保留 |
+
+## 5 扫描
+
+### 5.1 规则
+
+| 规则 | 行为 |
+| --- | --- |
+| 硬排除 | 名称不区分大小写地等于 `.mdctrl` 或 `.git` 的目录，配置不能覆盖 |
+| 嵌套根 | 子目录含 `mdctrl.toml` 或 `.mdctrl/` 时整个跳过 |
+| `include` | 工作区相对 glob，默认 `**/*.md` 与 `**/*.markdown`，扩展名匹配不区分大小写 |
+| `exclude` | 优先于 `include`。匹配目录时不再下钻 |
+| Git 忽略 | 读取 `.gitignore` 与 `.git/info/exclude`，不读取用户的全局忽略文件，保证同一仓库在不同机器上结果一致 |
+| `index.include_ignored` | 为 `true` 时不应用 Git 忽略。被忽略的文档同时进入清单和索引，保证检索命中都能打开 |
+| 符号链接 | 默认跳过。开启 `follow_symlinks` 后，真实目标必须位于根内，且不在硬排除目录和嵌套根中。循环目录跳过并记日志 |
+| 隐藏文件 | 不特殊处理，由规则决定 |
+
+枚举使用 `ignore` 的单线程 `WalkBuilder`，关闭默认过滤后逐项开启。根位于 Git 仓库内时使用 `require_git(true)` 与 `parents(true)`，上级目录的规则只读到仓库根为止。不在仓库内时使用 `require_git(false)` 与 `parents(false)`，只看工作区内的 `.gitignore`。硬排除和嵌套根在 `filter_entry` 中判断，因此不会进入这些目录。
+
+### 5.2 枚举结果
+
+```rust
+pub(crate) struct ScanBatch {
+    pub scan_id: u64,
+    pub entries: Vec<ScanEntry>,
+}
+
+pub(crate) struct ScanEntry {
+    pub path: DocumentPath,
+    pub stamp: FileStamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileStamp {
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// Device and inode on Unix. Not available through std on Windows.
+    pub identity: Option<(u64, u64)>,
+}
+
+pub(crate) struct ScanFinished {
+    pub scan_id: u64,
+    pub failed_regions: Vec<FailedRegion>,
+    pub directories: Vec<PathBuf>,
+    pub cancelled: bool,
+}
+```
+
+扫描线程每 256 项发送一批。无法转换成合法 `DocumentPath` 的文件名，例如非 UTF-8 或过长，跳过并记日志。目录枚举失败记为 `FailedRegion`，原因为 `permission_denied` 或 `read_failed`，其他目录继续。
+
+`scan_id` 单调递增。规则变化时旧扫描收到取消信号，带旧编号的批次丢弃。
+
+### 5.3 差分
+
+分派线程把枚举结果和已发布清单比较：
+
+| 情况 | 动作 |
+| --- | --- |
+| 新路径 | 以后台优先级读取，来源为 `InitialScan` 或 `Reconcile` |
+| 已有路径，`FileStamp` 不同 | 重新读取 |
+| 已有路径，`FileStamp` 相同 | 不读取。修改时间距上次读取不足 2 s 时仍重新读取，避免低精度时间戳漏掉变化 |
+| 已有路径未出现，且所在目录枚举成功 | 进入缺失确认 |
+| 已有路径未出现，所在目录或上级枚举失败 | 形成 `Unknown` 观察，保留旧内容 |
+| 已有路径仍存在，但新规则把它排除 | 从清单和索引移除，发布 `workspace.scan_updated`。它没有被删除，所以不写历史，也不发布 `document.changed` |
+
+缺失确认重新列出父目录，以原始文件名逐字节比较，没有同名项才形成 `Deleted` 观察。不能只用 `stat`，因为 Windows 上把 `A.md` 改名为 `a.md` 后，旧名称仍能访问到文件。父目录本身消失时，向上找到最近存在的目录再判断。
+
+### 5.4 覆盖与完成
+
+```rust
+pub(crate) struct ScanProgress {
+    pub state: ScanState,               // Scanning, Ready, Incomplete, Error
+    pub pending_first_reads: usize,
+    pub failed_regions: BTreeMap<String, CoverageReason>,
+    pub updated_at: Timestamp,
+}
+```
+
+文档在自己的首个观察发布后才出现在清单中。一次扫描在枚举结束，且本次新发现的路径都有了首个观察时才算完成。有失败区域时为 `Incomplete`，根目录无法枚举时为 `Error`，其余为 `Ready`。`complete` 只在 `Ready` 时为 `true`，因此它为 `true` 就表示文件树已经完整。
+
+失败区域在后续成功枚举同一目录后清除，相关路径重新读取，从 `Unknown` 恢复。
+
+## 6 监听、对账与轮询
+
+### 6.1 监听范围
+
+| 平台 | 方式 |
+| --- | --- |
+| Windows | 对根目录建立一个递归监听 |
+| Linux | 对每个已枚举的目录建立非递归监听，不监听被排除的目录，避免 `target/`、`node_modules/` 耗尽 inotify 配额 |
+
+Linux 上出现新目录时，先对它建立监听，再对该子树执行一次枚举。这样在建立监听之前写入的文件也能被发现。`.mdctrl/config/` 单独监听，`.mdctrl/` 其余内容的事件直接丢弃。
+
+### 6.2 先监听，再扫描
+
+启动时先建立监听并缓冲提示，再开始初扫。Linux 的初扫边枚举边加监听，每个目录先加监听再列出内容。初扫期间提示照常进入防抖，与扫描触发的读取由同一个路径状态机合并，因此不需要单独的重放阶段，也不会出现两次读取相互覆盖。
+
+```mermaid
+flowchart LR
+  E["系统事件"] --> W["监听线程：归一化为路径集合"]
+  W -->|"每 50 ms 一批"| D["分派线程分类"]
+  D -->|"文档"| B["按路径防抖：安静 150 ms，最迟 1 s"]
+  B --> R["受控读取"]
+  D -->|"目录"| S["子树对账"]
+  D -->|"忽略规则、嵌套根标记"| F["完整对账"]
+  D -->|"配置文件"| C["重新加载配置"]
+  D -->|"其他文件增删"| L["通知索引复查资源链接"]
+  W -->|"溢出或错误"| F
+```
+
+```rust
+pub(crate) enum WatchMessage {
+    Hints { paths: BTreeSet<PathBuf>, directories: BTreeSet<PathBuf> },
+    /// The backend lost events or the bounded buffer overflowed.
+    Overflow,
+    Failed { recoverable: bool },
+}
+```
+
+提示只说明“这里可能变了”，不携带结论。事件种类、顺序和改名配对都不作为依据，实际变化以重新读取或枚举为准：
+
+- 编辑器写临时文件再改名时，目标路径在防抖窗口内只读取一次，临时文件不匹配 `include`，不产生文档。
+- 改名表现为旧路径缺失和新路径出现，两者独立处理，不推断身份关系。
+- 收到删除提示后仍执行缺失确认。窗口内文件重新出现，就当作一次普通修改。
+
+### 6.3 对账
+
+`workspace.reconcile` 执行一次完整枚举和差分，多个触发合并为一次待执行任务。
+
+| 触发 | 读取方式 |
+| --- | --- |
+| 初扫 | 全部读取 |
+| 监听溢出、监听从失败中恢复 | 全部重新读取并比较指纹，因为丢失的事件可能对应相同的时间戳和大小 |
+| 定时对账，监听正常时每 5 min 一次 | 只读取 `FileStamp` 变化的路径 |
+| 忽略规则、配置或嵌套根变化 | 同上 |
+
+### 6.4 轮询
+
+监听建立失败、运行中失效，或根位于网络文件系统、WSL 的 `/mnt/<盘符>` 时启用轮询。间隔取 10 s 与上次枚举耗时 20 倍中的较大值，避免持续占用磁盘。监听失败后每 60 s 尝试重建，成功后执行一次完整读取并恢复正常间隔。网络盘和 WSL 挂载盘上监听与轮询同时使用。
+
+Linux 通过 `/proc/self/mountinfo` 判断文件系统类型。无法判断时按本地盘处理，定时对账仍然兜底。
+
+## 7 路径与受控读取
+
+### 7.1 边界校验
+
+```rust
+pub(crate) struct ResolvedPath {
+    document: DocumentPath,
+    real: PathBuf,
+}
+
+impl WorkspaceHandle {
+    pub(crate) fn resolve(&self, path: &DocumentPath) -> Result<ResolvedPath, ErrorReport>;
+    pub(crate) fn read(&self, path: &ResolvedPath) -> ReadOutcome;
+}
+```
+
+请求中的路径依次经过以下检查：
+
+1. `validate_document_path` 的词法规则，拒绝绝对路径、`..`、盘符、UNC、NUL 与内部目录。
+2. Windows 上另外拒绝含 `:` 的路径段、保留设备名，以及以点或空格结尾的段。这些名称会被系统解释成其他对象。
+3. 拼接到根之后规范化，结果必须仍在根内，且不经过硬排除目录或嵌套根。未开启 `follow_symlinks` 时，路径中任何一段是符号链接或重解析点都拒绝。
+4. 实际文件名必须与请求逐字节一致。Windows 上 `docs/readme.md` 不能用来打开 `docs/README.md`，短文件名同样拒绝，避免同一文件产生两个文档身份。
+5. 必须符合当前扫描规则。
+
+第 1 到 3 步失败返回 `path.rejected`，第 4、5 步失败返回 `document.not_found`。错误中只出现可公开的相对路径。硬链接无法从路径识别，按各自路径视为独立文档，本阶段只读，不会造成越界写入。
+
+### 7.2 读取
+
+```rust
+pub(crate) struct SourceBytes {
+    pub text: Arc<str>,
+    pub fingerprint: DocumentFingerprint,   // "sha256:" + hex of the raw bytes
+    pub size: ByteSize,
+    pub modified_at: Option<Timestamp>,
+    pub stamp: FileStamp,
+    pub read_at: Timestamp,
+}
+
+pub(crate) enum ReadOutcome {
+    Readable(SourceBytes),
+    Unreadable { reason: UnreadableReason, read_at: Timestamp },
+    Missing { read_at: Timestamp },
+    Unknown { reason: CoverageReason, read_at: Timestamp },
+    /// The file kept changing while it was being read.
+    Unstable,
+}
+```
+
+1. 打开文件，从句柄取得元数据。大小超过 8 MiB 时直接返回 `Unreadable`，原因为 `size_limit`。
+2. 读取全部字节，最多读上限加 1 字节，防止读取期间文件增长。
+3. 再次从句柄和路径取得元数据。大小、修改时间或身份有变化就重读，连续 3 次不稳定返回 `Unstable`，由防抖稍后重试。
+4. 计算原始字节的 SHA-256，含 BOM 和实际换行符。
+5. 校验 UTF-8，失败返回 `Unreadable`，原因为 `invalid_utf8`。
+
+| 错误 | 结果 |
+| --- | --- |
+| 文件不存在 | 执行缺失确认，得到 `Missing` 或继续按其他结果处理 |
+| 没有读取权限 | `Unreadable`，原因为 `permission_denied` |
+| 父目录无法访问 | `Unknown` |
+| Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Unstable`。累计 2 s 后返回 `Unreadable`，原因为 `permission_denied` |
+| 其他 I/O 错误 | `Unknown`，原因为 `read_failed` |
+
+读取在 `mdctrl-io` 线程执行，结果以消息送回分派线程。之后的处理见发布时序（`document-model.md`）。
+
+## 8 已发布清单与状态
+
+```rust
+pub(crate) struct Catalog {
+    documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
+    scan: ScanProgress,
+}
+
+pub(crate) struct PublishedDocument {
+    /// Aggregated core document: state, version, size, metadata.
+    pub document: Document,
+    pub observed_at: Timestamp,
+    pub stamp: Option<FileStamp>,
+    pub history: HistoryState,
+    pub parse: ParseState,      // Parsed, or Failed with a reason
+}
+
+pub(crate) struct WorkspaceSnapshot {
+    pub documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
+    pub scan: ScanSummary,
+    pub config: Arc<ActiveConfig>,
+}
+```
+
+清单只由分派线程修改。修改前使用 `Arc::make_mut`，只有查询仍持有旧快照时才复制映射，文档本身始终共享。快照由分派线程创建，随任务传给其他线程，因此不需要全局锁，同一任务看到的内容也不会变化。
+
+`Deleted` 的条目保留在 `Catalog` 中供历史比较，但不进入列表。清单按路径字节序排列，分页直接按偏移切片。翻页期间 `scan_updated_at` 发生变化时，client 应从第一页重新读取。
+
+`workspace.status` 在分派线程上立即回答：
+
+| 字段 | 来源 |
+| --- | --- |
+| `workspace_id`、`schema_version`、`state`、`display_name` | 启动时确定 |
+| `config_summary` | 当前配置的分区与警告，包括热加载失败的原因 |
+| `scan_summary` | `ScanProgress`，`documents` 为列表可见的文档数 |
+| `lock` | 本实例的持有者信息 |
+| `Reply.warnings` | 历史滞后、拼音未支持的提示 |
+
+`workspace.scan_updated` 在扫描状态、失败区域或清单成员变化后发布，250 ms 内合并为一次。
+
+## 9 异常与降级
+
+| 故障 | 结果 | 恢复 |
+| --- | --- | --- |
+| 锁被占用 | `workspace.locked`，尽量附带持有者信息 | 对方退出后重试 |
+| `.mdctrl/` 不可写 | `workspace.not_writable`，指明失败的项 | 修复权限后重试 init |
+| init 中途退出 | 没有 `meta.toml` | 再次 init 从缺失项继续，已有文件不变 |
+| 运行中配置写坏 | 使用旧配置并给出警告 | 文件修好后自动加载 |
+| 部分目录无权访问 | 扫描为 `Incomplete`，已知文档为 `Unknown` | 下次成功枚举 |
+| 监听不可用 | 轮询 | 每 60 s 尝试重建 |
+| 工作区根被删除或卸载 | 扫描为 `Error`，清单全部转为 `Unknown`，不产生删除记录 | 根恢复后完整对账 |
+
+## 10 实现顺序与验证
+
+1. `root.rs`、`lock.rs`、`meta.rs`、`init.rs`，先完成 `init_workspace` 和跨进程争锁测试。
+2. `config.rs` 与 `server_file.rs`。
+3. `fs.rs`、`path.rs`、`read.rs`。
+4. `rules.rs`、`scan.rs`、`catalog.rs`，接通 `workspace.status` 和 `document.list`。
+5. `watch.rs`、对账与轮询。
+
+`Fs` 是唯一的文件系统替身边界，覆盖打开、元数据、列目录、规范化和原子落位：
+
+```rust
+pub(crate) trait Fs: Send + Sync {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>>;
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata>;
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>>;
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+}
+```
+
+内存实现用于读取、差分和缺失确认的单元测试，可以注入权限错误、共享冲突和读取期间变化。扫描、锁与监听依赖真实系统行为，只用临时目录测试。用例见测试设计（`testing.md`）中的 `W` 组。
