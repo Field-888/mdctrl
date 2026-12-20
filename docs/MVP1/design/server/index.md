@@ -1,0 +1,378 @@
+# 索引、任务与重建
+
+> 文档状态：草案 · 最后复核：2026-12-20
+
+> 说明 `index.db` 的结构、增量更新、索引任务、重建切换与中断恢复。检索和链接规则见[检索与链接图](search-links.md)。
+
+**负责人**：ylgd0915
+
+**相关文档**：[server 阶段设计](README.md) · [检索与链接图](search-links.md) · [文档与模型](document-model.md) · [长期索引设计](../../../crates/mdctrl-server/index.md) · [protocol 索引](../../../crates/mdctrl-protocol/domain/index.md)
+
+**目录**
+
+- [1 范围与源码](#1-范围与源码)
+- [2 表结构](#2-表结构)
+- [3 连接与读快照](#3-连接与读快照)
+- [4 增量更新](#4-增量更新)
+- [5 任务与状态](#5-任务与状态)
+- [6 重建与切换](#6-重建与切换)
+- [7 配置变化](#7-配置变化)
+- [8 异常与恢复](#8-异常与恢复)
+- [9 实现顺序与验证](#9-实现顺序与验证)
+
+## 1 范围与源码
+
+索引库位于 `.mdctrl/cache/index.db`，保存全文、源码映射、锚点和链接图，可以随时重建。索引缺失或损坏不影响文件树、阅读和历史。
+
+```text
+src/index/
+  mod.rs          IndexHandle、IndexSnapshot、IndexCommand
+  service.rs      index 服务
+  search.rs       search 服务，复用 IndexHandle
+  schema.rs       建表、user_version
+  open.rs         打开、核验、中断恢复
+  gate.rs         读者登记与换库闸门
+  writer.rs       写入线程、脏集合、批次
+  task.rs         任务互斥、进度、取消
+  rebuild.rs      候选库构建与核验
+  switch.rs       切换记录与文件替换
+  extract.rs      从 DocModel 抽取文本与映射
+  frontmatter.rs  frontmatter 字段定位
+  query.rs        全文检索
+  snippet.rs      片段与高亮
+  find.rs         文件名查找
+  links.rs        链接图写入与查询
+```
+
+## 2 表结构
+
+```sql
+CREATE TABLE index_meta (
+  key   TEXT PRIMARY KEY NOT NULL,
+  value TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE documents (
+  doc_id           INTEGER PRIMARY KEY,
+  path             TEXT NOT NULL UNIQUE,
+  fingerprint      TEXT,
+  title            TEXT,
+  size             INTEGER,
+  frontmatter      TEXT,
+  frontmatter_line INTEGER,
+  indexed_at       INTEGER NOT NULL,
+  stale            INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1))
+) STRICT;
+
+CREATE TABLE coverage_gaps (
+  path        TEXT PRIMARY KEY NOT NULL,
+  reason      TEXT NOT NULL CHECK (reason IN
+    ('PermissionDenied', 'ReadFailed', 'RuleUnavailable', 'HistoryLagged', 'IndexUnavailable')),
+  observed_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE VIRTUAL TABLE fts USING fts5(
+  path, title, headings, body, meta,
+  tokenize = 'simple 0'
+);
+
+CREATE TABLE text_segments (
+  doc_id         INTEGER NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+  field          TEXT NOT NULL CHECK (field IN ('title', 'headings', 'body', 'meta')),
+  seq            INTEGER NOT NULL,
+  text_start     INTEGER NOT NULL,
+  text_end       INTEGER NOT NULL,
+  src_start_line INTEGER NOT NULL,
+  src_start_col  INTEGER NOT NULL,
+  src_end_line   INTEGER NOT NULL,
+  src_end_col    INTEGER NOT NULL,
+  linear         INTEGER NOT NULL CHECK (linear IN (0, 1)),
+  PRIMARY KEY (doc_id, field, seq)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE anchors (
+  doc_id   INTEGER NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+  anchor   TEXT NOT NULL,
+  block_id INTEGER NOT NULL,
+  line     INTEGER NOT NULL,
+  PRIMARY KEY (doc_id, anchor)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE links (
+  link_id        INTEGER PRIMARY KEY,
+  src_doc_id     INTEGER NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+  seq            INTEGER NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN
+    ('Document', 'Resource', 'External', 'Unresolved')),
+  raw_target     TEXT NOT NULL,
+  target_path    TEXT,
+  target_anchor  TEXT,
+  anchor_ok      INTEGER CHECK (anchor_ok IN (0, 1)),
+  src_start_line INTEGER NOT NULL,
+  src_start_col  INTEGER NOT NULL,
+  src_end_line   INTEGER NOT NULL,
+  src_end_col    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX links_by_target ON links(target_path, kind);
+CREATE UNIQUE INDEX links_by_source ON links(src_doc_id, seq);
+```
+
+| 项 | 说明 |
+| --- | --- |
+| `index_meta` | `index_version`、`built_at`、`updated_at`、`tokenizer`、`weights`、`extract_key`、`coverage_complete`、`last_error` |
+| `documents.fingerprint` | 抽取所用内容的指纹。为空表示路径已知但没有可索引的内容，例如不可读或解析失败的新文档。这类文档仍可按文件名找到，也可以作为链接目标 |
+| `documents.frontmatter` | 原始 frontmatter 内容与起始行，用于显示元数据命中的片段，上限 64 KiB |
+| `fts.rowid` | 等于 `doc_id`，行数与 `documents` 一致 |
+| `schema` 版本 | `PRAGMA user_version = 1`，不符时直接重建，不做迁移 |
+| 连接参数 | `foreign_keys = ON`，`synchronous = NORMAL`，日志模式与历史库相同 |
+
+与[长期表结构](../../../crates/mdctrl-server/index.md#表与约束)相比，不建 `pinyin` 列，`model_key` 由库级的 `extract_key` 代替，`frontmatter` 两列为新增。索引可以重建，以后增加列只需提升 `user_version`。
+
+## 3 连接与读快照
+
+```rust
+impl IndexHandle {
+    /// Runs `f` inside one read transaction of the active database.
+    pub(crate) fn read<T>(
+        &self,
+        context: &QueryContext,
+        f: impl FnOnce(&IndexSnapshot<'_>) -> Result<T, ErrorReport>,
+    ) -> Result<T, ErrorReport>;
+
+    /// Returns `None` instead of waiting while a switch is in progress.
+    pub(crate) fn try_read<T>(
+        &self,
+        context: &QueryContext,
+        f: impl FnOnce(&IndexSnapshot<'_>) -> Result<T, ErrorReport>,
+    ) -> Option<Result<T, ErrorReport>>;
+
+    pub(crate) fn status(&self) -> IndexStatus;
+    pub(crate) fn submit(&self, command: IndexCommand) -> Result<(), SubmitError>;
+}
+
+pub(crate) struct IndexSnapshot<'a> {
+    transaction: Transaction<'a>,
+    pub version: IndexVersion,
+    pub weights: IndexWeights,
+    /// Paths and titles of exactly this version, for `search.find`.
+    pub paths: Arc<PathTable>,
+}
+```
+
+- 写入线程独占唯一的写连接，写事务使用 `BEGIN IMMEDIATE`。
+- 每个查询线程保留一个只读连接。一次请求只开一个读事务，先读版本和权重，再读命中、映射与覆盖，所以回复中的所有内容来自同一版本。
+- `PathTable` 随每次提交重建，并与版本一起保存。事务读到的版本与已发布的 `PathTable` 不一致时重新取一次，避免跨版本组合。
+- 没有可读库时，`read` 返回 `index.unavailable`，`details.state` 给出当前状态。
+- `gate.rs` 记录正在读取的请求数。切换时先阻止新读者，再等待已有读者结束。View 使用 `try_read`，切换期间放弃锚点核验而不是等待。
+
+## 4 增量更新
+
+### 4.1 输入
+
+```rust
+pub(crate) enum IndexCommand {
+    Changed { path: DocumentPath, target: IndexTarget },
+    /// Full comparison against a published snapshot.
+    Reconcile { snapshot: Arc<WorkspaceSnapshot> },
+    ResourceHint(BTreeSet<String>),
+    Update { paths: Option<Vec<DocumentPath>>, snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
+    Rebuild { snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
+    Configure(IndexSettings),
+    Stop,
+}
+
+pub(crate) enum IndexTarget {
+    Readable(DocumentFingerprint),
+    /// Keep the old row and mark it stale.
+    Unavailable(CoverageReason),
+    Removed,
+}
+```
+
+`document.changed` 产生 `Changed`。扫描完成产生 `Reconcile`，比较清单与 `documents`：指纹不同的进入脏集合，清单中已确认删除或被规则排除的移除，指纹相同的跳过。启动后第一次对账完成前，已有索引的状态为 `stale`，但可以立即查询。
+
+脏集合以路径为键，同一路径只保留最新目标。
+
+### 4.2 批次
+
+```mermaid
+flowchart TB
+  S["脏集合"] --> T["取一批：最多 64 篇或 32 MiB 源码"]
+  T --> M["按指纹请求 DocModel"]
+  M --> E["抽取文本、映射、锚点、链接"]
+  E --> D["处理期间到达的命令，丢弃已过期的材料"]
+  D --> W["一个事务：替换文档行、重解析受影响链接、更新覆盖、版本加一"]
+  W -->|"提交成功"| P["发布新快照与 index.updated"]
+  W -->|"失败"| K["回滚，路径留在脏集合"]
+```
+
+1. 第一条变化到达后等待 200 ms，没有新变化就开始，连续变化时最迟 1 s 开始。文档变化本身已经过防抖，这里只合并多文件改动。
+2. 通过 `ModelRequester` 请求指定指纹的模型。分派线程先查缓存，没有时以后台优先级读取和解析。文件内容已经不同，则返回 `Superseded`，该路径等待新的 `Changed`。索引线程最多同时等待 8 个模型，等待期间可以响应停止。
+3. 提交前处理命令队列。路径已有更新的指纹时丢弃本次材料，保证迟到的旧模型不会写入。
+4. 单个事务内删除并重写该文档在各表中的行，再按[链接重解析规则](search-links.md#52-写入与重解析)更新受影响的边。
+5. 提交成功后替换 `PathTable`，发布 `index.updated`。队列非空时 `state` 为 `stale`。
+
+`history_state = lagged` 的文档照常处理。
+
+### 4.3 保留与移除
+
+| 清单中的状态 | 索引动作 | 覆盖 |
+| --- | --- | --- |
+| `Present`，抽取成功 | 写入新内容 | 清除该路径缺口 |
+| `Present`，解析失败 | 保留旧内容并标 `stale`，没有旧内容时只写路径 | 缺口原因 `read_failed` |
+| `Unreadable`、`Unknown` | 同上 | 缺口原因来自清单 |
+| `Deleted` 或被规则排除 | 移除 | 清除该路径缺口 |
+
+目录级缺口直接采用扫描的失败区域。`coverage.complete` 仅在没有任何缺口时为 `true`。队列为空但存在缺口时，`state` 仍为 `ready`，缺口通过覆盖信息表达。
+
+## 5 任务与状态
+
+### 5.1 状态
+
+`IndexState` 描述数据，`IndexTask` 描述正在进行的工作，两者独立。
+
+| `state` | 条件 |
+| --- | --- |
+| `missing` | 没有可读库，`index_version` 为 0 |
+| `ready` | 有可读库，已与当前清单对账，脏集合为空 |
+| `stale` | 有可读库，但尚未对账、脏集合非空，或者配置要求重建 |
+| `error` | 没有可读库，且最近一次构建失败 |
+
+有旧库可读时，任务失败不会把状态改为 `error`，只记录 `last_error`。
+
+### 5.2 任务的来源与互斥
+
+| 任务 | `kind` | 归属 | JobId 来源 |
+| --- | --- | --- | --- |
+| 首次建库、配置引起的重建、启动时发现库不可用 | `building` 或 `rebuilding` | server | `IdSource` |
+| 自动增量 | `updating` | server | `IdSource` |
+| `index.update` | `updating`，没有库时为 `building` | 发起会话 | `JobTicket` |
+| `index.rebuild` | `rebuilding`，没有库时为 `building` | 发起会话 | `JobTicket` |
+
+协议规定 `IndexTask.job_id` 必填，所以 server 自有任务也分配 JobId，但它不进入任何会话的 Job 表。会话用该标识查询或取消时，transport 返回 `runtime.job_not_found`。
+
+互斥规则：
+
+- 任意时刻最多一个任务。
+- 全量任务或手动任务正在运行时，新的手动请求返回 `index.busy`，`details` 携带当前 `kind` 与 `job_id`。
+- 只有自动增量在运行时，手动请求可以接管：写入线程在当前批次提交后结束自动任务，再开始手动任务。自动增量随时可能发生，如果也返回 `index.busy`，用户在编辑期间几乎无法手动更新。
+- 自动任务遇到正在运行的手动任务时不另起任务，变化留在脏集合，由手动任务或之后的自动增量处理。
+
+### 5.3 会话与关闭
+
+| 事件 | server 自有任务 | 手动任务 |
+| --- | --- | --- |
+| 尚未握手 | 正常运行 | 不存在 |
+| `runtime.job.cancel` | 不可取消 | 在安全点停止 |
+| 会话关闭 | 继续 | 取消 |
+| server 关闭 | 在安全点停止 | 同左 |
+
+安全点位于两个批次之间、两篇文档的抽取之间、等待模型时，以及写入切换记录之前。切换记录写入后不再响应取消，直到切换完成或回退。增量任务取消后，已提交的批次保留，未处理的路径留在脏集合。重建取消后删除候选库。
+
+### 5.4 进度与结果
+
+`progress.done` 与 `total` 以文档数计，`phase` 依次为 `scanning`、`extracting`、`verifying`、`switching`。首次建库要等扫描完成才能确定清单，在此之前 `phase` 为 `scanning` 且没有 `total`。
+
+`IndexJobResult` 的 `updated` 为写入的文档数，`skipped` 为指纹相同的文档数，`errors` 为无法索引的文档数。个别文档失败不影响任务成功。`index.update` 指定的路径不在清单和索引中时计入 `errors`，路径不合法时整个请求返回 `path.rejected`。
+
+没有可读库时由 server 自动构建。构建失败后按 1、5、15 min 的间隔重试，之后保持 15 min，期间可以手动重建。
+
+## 6 重建与切换
+
+### 6.1 构建候选库
+
+1. 冻结清单快照、抽取键和分词器，在 `cache/tmp/index-{T}.db` 建立候选库，`index_version` 为 0。
+2. 按路径顺序分批抽取和写入。候选库使用 `synchronous = OFF`，中断后直接丢弃，完成时统一刷新。
+3. 批次之间处理命令。新的变化只进入脏集合。权重变化立即在活动库上提交并发布新版本。
+4. 清单中不可读或状态未知的文档，从活动库复制旧内容并标 `stale`。复制后用候选库的锚点与文档集合重新解析链接。
+5. 核验候选库：`PRAGMA integrity_check`，FTS5 的 `integrity-check` 命令，`documents` 与 `fts` 行数一致，外键检查，抽样比较若干文档的检索与反链结果。
+6. 关闭候选库，确认没有日志伴随文件，刷新到磁盘。
+
+构建期间所有查询继续使用活动库。
+
+### 6.2 切换
+
+```mermaid
+sequenceDiagram
+  participant W as 写入线程
+  participant G as 读闸门
+  participant F as 文件
+  W->>W: 写入最终版本与当前权重
+  W->>F: 切换记录 prepared
+  W->>G: 阻止新读者，等待已有读者
+  W->>F: 关闭活动库连接
+  W->>F: index.db 改名为备份
+  W->>F: 候选库改名为 index.db
+  W->>W: 重新打开并核对版本与抽样查询
+  W->>F: 切换记录 completed
+  W->>G: 放行读者
+  W->>W: 发布 index.updated
+  W->>F: 删除备份与切换记录
+```
+
+最终版本为当时活动库的版本加一，没有活动库时为 1。版本只在写入线程的串行点分配，候选库写入的版本在切换记录变为 `completed` 之前不会对外出现。
+
+等待已有读者最多 10 s。超时则放行读者，保留候选库，5 s 后重试，3 次失败后任务失败。新读者在切换期间短暂等待，不返回错误。任何一步失败都关闭已打开的连接，把备份改回 `index.db`，重新打开后再放行。
+
+```json
+{
+  "phase": "prepared",
+  "active_version": 13,
+  "candidate": "tmp/index-1765353600000.db",
+  "candidate_version": 14,
+  "backup": "tmp/index-backup-13.db",
+  "updated_at": "2026-12-20T08:00:00.000Z"
+}
+```
+
+切换记录为 `cache/index.switch.json`，用临时文件加原子替换写入。首次建库没有旧库，省略 `backup`，`active_version` 为 0。
+
+### 6.3 启动恢复
+
+| 磁盘证据 | 动作 |
+| --- | --- |
+| 没有切换记录 | 打开 `index.db`，删除 `tmp/` 中遗留的候选库 |
+| `prepared`，备份存在 | 删除现有 `index.db`，把备份改回，删除候选库和记录 |
+| `prepared`，备份不存在，`active_version` 大于 0 | 改名尚未开始，保留 `index.db`，删除候选库和记录 |
+| `prepared`，`active_version` 为 0 | 尚未发布过任何版本，删除 `index.db` 与候选库，按缺失处理 |
+| `completed` | 打开 `index.db`，删除备份和记录 |
+| 记录无法解析 | 优先核验 `index.db`，不可用时尝试备份，都不可用则按缺失处理 |
+
+打开后执行 `quick_check`，核对 `user_version` 与 `tokenizer`。完整性或 schema 不符时按缺失处理并自动构建。只有分词器不符且旧库仍可查询时，继续提供服务并调度重建。
+
+## 7 配置变化
+
+| 键 | 动作 | 版本 |
+| --- | --- | --- |
+| `index.weights.*` | 活动库上的小事务更新 `weights` | 加一，立即生效 |
+| `index.tokenizer` | 自动重建，期间旧库继续服务 | 切换后加一 |
+| `index.pinyin` | 不改变索引，只影响警告 | 不变 |
+| `index.include_ignored`、`workspace.*` | 等待对账结果，按增量处理 | 每批加一 |
+| 抽取规则或 parser 版本变化 | 打开时发现 `extract_key` 不同，全部文档进入脏集合 | 每批加一 |
+
+权重保存在库内，查询使用所在版本的权重，所以同一 `IndexVersion` 的排序始终不变。
+
+## 8 异常与恢复
+
+| 故障 | 行为 |
+| --- | --- |
+| 增量事务失败 | 回滚，旧版本继续服务。发布 `index.failed`，按 1、5、30 s 重试，之后保持 30 s |
+| 磁盘写满 | 同上。重建时删除候选库并使任务失败 |
+| 活动库在运行中损坏 | 关闭并隔离，状态转为 `missing`，自动构建 |
+| 单篇文档抽取失败 | 记录缺口，其他文档继续 |
+| 分词器扩展加载失败 | 没有可用的默认分词器，状态为 `error`，阅读不受影响，不自动改用其他分词器 |
+| 索引线程退出 | 状态为 `error`，查询返回 `index.unavailable`，重启后恢复 |
+| CLI 单次检索时没有索引 | `index.unavailable`。进程随即关闭，自动构建会被取消，不留下候选库。`hint` 提示先用 `mdctrl open` 完成首次建库 |
+
+最后一种情况只影响从未打开过的工作区。已有索引时，`search` 和 `find` 在启动后立即可用，结果来自上次的版本。CLI 若希望首次检索也能成功，可以轮询 `index.status` 等待构建，这由 clients 方向决定。
+
+## 9 实现顺序与验证
+
+1. `schema.rs`、`open.rs`、`gate.rs`，先用 `trigram` 分词器跑通读写，不依赖 `libsimple` 获批。
+2. `extract.rs` 与 `writer.rs`，实现首次建库和全文检索。
+3. 增量更新与链接重解析。性质测试：对随机的增删改序列，增量结果与全量重建在排除 `doc_id`、`link_id`、时间和版本后逐行相同。
+4. `task.rs` 的互斥、接管与取消。
+5. `rebuild.rs`、`switch.rs`，在每个文件操作前后注入进程退出，核对恢复表。
+6. 配置变化和异常路径。
+
+用例见测试设计（`testing.md`）中的 `I` 组。

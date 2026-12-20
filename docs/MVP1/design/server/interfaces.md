@@ -101,13 +101,13 @@ pub(crate) enum JobOutcome {
 | `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
 | `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
 | `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | [视图](view.md) |
-| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found` | 链接图（`search-links.md`） |
+| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found` | [链接图](search-links.md#5-链接图) |
 | `document.backlinks` | 路径与分页 → `DocumentBacklinks` | 索引快照 | 否 | 同上 | 同上 |
-| `search.query` | `SearchQueryRequest` → `SearchQueryReply` | 索引快照 | 否 | `index.unavailable`、`path.rejected`、`protocol.limit_exceeded` | 全文检索（`search-links.md`） |
-| `search.find` | `SearchFindRequest` → `SearchFindReply` | 索引快照的路径集合 | 否 | 同上 | 文件名查找（`search-links.md`） |
-| `index.status` | 空 → `IndexStatus` | 索引线程发布的状态 | 否 | `internal` | 任务与状态（`index.md`） |
+| `search.query` | `SearchQueryRequest` → `SearchQueryReply` | 索引快照 | 否 | `index.unavailable`、`path.rejected`、`protocol.limit_exceeded` | [全文检索](search-links.md#3-全文检索) |
+| `search.find` | `SearchFindRequest` → `SearchFindReply` | 索引快照的路径集合 | 否 | 同上 | [文件名查找](search-links.md#4-文件名查找) |
+| `index.status` | 空 → `IndexStatus` | 索引线程发布的状态 | 否 | `internal` | [任务与状态](index.md#5-任务与状态) |
 | `index.update` | `IndexUpdateRequest` → `Accepted` | — | Job | `index.busy`、`path.rejected`、`index.failed` | 同上 |
-| `index.rebuild` | 空 → `Accepted` | — | Job | `index.busy`、`index.failed` | 重建与切换（`index.md`） |
+| `index.rebuild` | 空 → `Accepted` | — | Job | `index.busy`、`index.failed` | [重建与切换](index.md#6-重建与切换) |
 
 `index.update` 在没有索引库时执行全量构建，因此两个 Job 原语都不返回 `index.unavailable`。
 
@@ -181,10 +181,10 @@ pub(crate) enum JobOutcome {
 | `Fs` | workspace → 测试 | 文件系统替身 | 任意 | 同上 |
 | `PathSlots` | model → assembly | 每路径的当前目标与解析槽 | 分派线程 | [状态机](document-model.md#4-发布时序) |
 | `ModelCache` | model → document、view、index | DocModel 与 DocLayout 缓存 | 任意 | [缓存](document-model.md#6-缓存与限制) |
-| `ModelRequester` | assembly → index | 索引线程请求指定指纹的模型 | 索引线程阻塞等待 | 索引输入（`index.md`） |
+| `ModelRequester` | assembly → index | 索引线程请求指定指纹的模型 | 索引线程阻塞等待 | [索引输入](index.md#4-增量更新) |
 | `ViewAssembler::assemble` | view → document | 生成 protocol `View` | query | [视图](view.md#2-调用流程) |
 | `HistoryHandle::observe` | history → assembly | 提交观察，结果经消息返回 | 分派线程发送 | [历史](history.md#4-观察事务) |
-| `IndexHandle::{reader, status, submit}` | index → document、view、search 服务 | 读快照、状态、任务提交 | 任意 | 索引（`index.md`） |
+| `IndexHandle::{read, try_read, status, submit}` | index → document、view、search 服务 | 读快照、状态、任务提交 | 任意 | [索引](index.md#3-连接与读快照) |
 | `Clock`、`IdSource` | util → 全部 | 可替换的时间与标识 | 任意 | 测试注入固定值 |
 
 长期设计中 `ViewAssembler` 接收 `&IndexReader` 与 `&HealthFindings`。MVP1 改为可选的读取上下文，没有索引或健康检查时也能生成 View，见[链接与锚点](view.md#5-链接与锚点)。

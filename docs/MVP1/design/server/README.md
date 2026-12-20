@@ -127,8 +127,8 @@ crates/mdctrl-server/src/
 | [`document-model.md`](document-model.md) | 读取、版本、发布时序、解析调度与缓存、`document.*` 查询 |
 | [`view.md`](view.md) | 布局、视口、定位、链接与投影 |
 | [`history.md`](history.md) | 历史库、观察事务、滞后与补记 |
-| `index.md` | 索引库、增量、任务、重建与切换 |
-| `search-links.md` | 中文检索、文件名查找、链接图、中文检索验证方案 |
+| [`index.md`](index.md) | 索引库、增量、任务、重建与切换 |
+| [`search-links.md`](search-links.md) | 中文检索、文件名查找、链接图、中文检索验证方案 |
 | `testing.md` | 测试用例与验收标准 |
 | `tasks.md` | 开发任务与依赖 |
 
@@ -140,9 +140,9 @@ crates/mdctrl-server/src/
 | 每个命名空间由自己的服务注册事件处理器，再转交给其他模块的队列 | core 要求注册键以 `ServiceId` 为前缀，这样不需要绕过校验 | [`assembly.md`](assembly.md) |
 | 解析完成到发布之间等待历史提交，最长 1 s | 正常情况下事件能如实携带 `synced`，历史库变慢时按 `lagged` 发布，阅读不受阻 | [`document-model.md`](document-model.md)、[`history.md`](history.md) |
 | View 的链接目标由工作区清单判断，索引只补充跨文档锚点 | 没有索引也能阅读和跳转 | [`view.md`](view.md) |
-| 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | `index.md` |
-| 使用 `libsimple` 的 `simple` 分词器，不带词典，查询表达式由 server 生成 | 汉字逐字成词，相邻短语匹配等同于子串匹配，两字词和词内子串都能召回，也不用分发词典 | `search-links.md` |
-| frontmatter 的字段坐标由索引模块从原始文本抽取并核验 | render 只提供整段 `frontmatter_span`，按字符串首次出现猜坐标会出错 | `search-links.md` |
+| 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | [`index.md`](index.md) |
+| 使用 `libsimple` 的 `simple` 分词器，不带词典，查询表达式由 server 生成 | 汉字逐字成词，相邻短语匹配等同于子串匹配，两字词和词内子串都能召回，也不用分发词典 | [`search-links.md`](search-links.md) |
+| frontmatter 的字段坐标由索引模块从原始文本抽取并核验 | render 只提供整段 `frontmatter_span`，按字符串首次出现猜坐标会出错 | [`search-links.md`](search-links.md) |
 
 ## 6 依赖提议
 

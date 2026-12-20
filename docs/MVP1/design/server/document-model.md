@@ -277,7 +277,7 @@ impl ModelCache {
 | `document.metadata` | 已发布观察 | 已有观察时不等待 |
 | `document.outline` | 已发布版本的 DocModel | 等待路径稳定且模型可用 |
 | `document.view` | 已发布版本的 DocModel 与布局 | 同上 |
-| `document.links`、`document.backlinks` | 索引快照 | 不等待，见链接图（`search-links.md`） |
+| `document.links`、`document.backlinks` | 索引快照 | 不等待，见[链接图](search-links.md#5-链接图) |
 
 `document.view` 必须等待稳定，因为旧版本的模型可能已经淘汰，而磁盘上已没有旧内容可供重建。统一等待使结果不依赖缓存状态。`document.outline` 使用同样的规则，保证大纲中的坐标可以直接用于随后的 View。
 

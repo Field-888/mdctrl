@@ -6,7 +6,7 @@
 
 **负责人**：ylgd0915
 
-**相关文档**：[server 阶段设计](README.md) · [文档与模型](document-model.md) · 检索与链接图（`search-links.md`） · [长期 View 设计](../../../crates/mdctrl-server/README.md#view-装配与缓存) · [protocol 视图](../../../crates/mdctrl-protocol/domain/view.md) · [render 实现](../../../crates/mdctrl-render/implementation.md)
+**相关文档**：[server 阶段设计](README.md) · [文档与模型](document-model.md) · [检索与链接图](search-links.md) · [长期 View 设计](../../../crates/mdctrl-server/README.md#view-装配与缓存) · [protocol 视图](../../../crates/mdctrl-protocol/domain/view.md) · [render 实现](../../../crates/mdctrl-render/implementation.md)
 
 **目录**
 
@@ -96,7 +96,7 @@ impl ViewAssembler {
 | 终端 Cell | 0 | `display_width` | 布局与栅格化。一个汉字通常占 2 个 Cell |
 | 布局行 | 0 | `start_line` | 视口。与源码行没有固定关系 |
 
-例如源码行 `- 模糊文件名查找、全文索引、中文检索；` 中，“中文检索”的列区间是 `16, 20)`，占 4 个标量、12 个 UTF-8 字节、8 个 Cell。
+例如源码行 `- 模糊文件名查找、全文索引、中文检索；` 中，“中文检索”的列区间是 `[16, 20)`，占 4 个标量、12 个 UTF-8 字节、8 个 Cell。
 
 换算只通过 `SourceMap` 和 `SourceIndex` 进行，server 不自行数列。BOM 不占列，Tab 在源码中占 1 列，组合字符和 emoji 序列中的每个标量各占 1 列。高亮可能落在一个字素簇中间，此时由 client 按完整字素簇显示，协议坐标不变。
 
@@ -148,7 +148,7 @@ pub(crate) fn target_line(
 
 ## 5 链接与锚点
 
-只解析当前视口中出现的链接。目标的文本处理和路径规则与索引共用 `resolve_target`，见[链接解析（`search-links.md`），保证 `ViewLink` 与 `DocumentLink` 分类一致。
+只解析当前视口中出现的链接。目标的文本处理和路径规则与索引共用 `resolve_target`，见[链接解析](search-links.md#51-目标解析)，保证 `ViewLink` 与 `DocumentLink` 分类一致。
 
 | 判断 | 依据 |
 | --- | --- |
