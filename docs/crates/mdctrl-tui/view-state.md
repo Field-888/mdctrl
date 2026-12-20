@@ -114,7 +114,7 @@ stateDiagram-v2
 | 收到 `index.updated` / `health.updated` | 重新查询受影响的派生结果，并按需重新请求 View 更新链接与行内诊断 |
 | 本地滚动 | 命中缓存则立即绘制，未命中则请求 View |
 | 视口尺寸或主题变化 | 重新计算窗格或更新 `theme_mode`，递增代次，丢弃旧尺寸或旧主题的 View 缓存并重新请求 |
-| 文档被外部修改 | 由 `document.changed` 触发，保留滚动位置并请求新版本；`history_state = Lagged` 不阻塞刷新 |
+| 文档被外部修改 | 由 `document.changed` 触发，保留滚动位置并请求新版本；`history_state = lagged` 不阻塞刷新 |
 | 写入成功 | 使用返回的新版本更新状态，不乐观修改正文 |
 
 每个文档视图维护 `generation` 代次：打开文档、视口尺寸变化、主题模式变化与收到失效事件时递增。请求对应 protocol `DocumentViewRequest`，字段包括 `path`、`viewport`、可选 `version`、`theme_mode`、`source_position?`、`source_span?`，并在 `RequestMeta` 中携带 `generation`。`source_position` 与 `source_span` 最多提供一个，同时提供返回 `protocol.invalid_message`。

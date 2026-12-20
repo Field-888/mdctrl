@@ -78,7 +78,7 @@ TUI 支持 embedded 与 daemon 两种连接方式，两者共享同一套协议�
 
 1. 解析启动参数与工作区根标记，从起点目录向上查找最近的含 `mdctrl.toml` 或 `.mdctrl/` 的目录；显式 `mdctrl init` 在会话建立前由 server 执行初始化或迁移；
 2. 探测终端能力并进入备用屏幕，构造 `TerminalProfile`；
-3. 建立或连接 server，完成 `runtime.hello` / Welcome 握手、版本与原语协商和能力协商；`SharedOnly` 由 server 补全本地状态，`LocalOnly` 使用内置默认配置，`Migrating` 在握手前迁移；
+3. 建立或连接 server，完成 `runtime.hello` / Welcome 握手、版本与原语协商和能力协商；`WorkspaceState::SharedOnly` 由 server 补全本地状态，`WorkspaceState::LocalOnly` 使用内置默认配置，`WorkspaceState::Migrating` 在握手前迁移；
 4. 按需订阅事件 scope 与 topic，请求初始 `document.view` 与工作区状态；
 5. 恢复本端视图偏好；
 6. 进入事件循环。
