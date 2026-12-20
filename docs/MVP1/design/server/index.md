@@ -375,4 +375,4 @@ sequenceDiagram
 5. `rebuild.rs`、`switch.rs`，在每个文件操作前后注入进程退出，核对恢复表。
 6. 配置变化和异常路径。
 
-用例见测试设计（`testing.md`）中的 `I` 组。
+用例见[测试设计](testing.md#3-用例)中的 `I` 组。

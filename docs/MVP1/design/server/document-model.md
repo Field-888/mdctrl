@@ -371,4 +371,4 @@ pub(crate) struct PathReady {
 4. `document` 服务的 list、metadata、outline 和等待队列。
 5. 接入 View、历史和索引。
 
-用例见测试设计（`testing.md`）中的 `D` 组。
+用例见[测试设计](testing.md#3-用例)中的 `D` 组。

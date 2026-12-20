@@ -129,8 +129,8 @@ crates/mdctrl-server/src/
 | [`history.md`](history.md) | 历史库、观察事务、滞后与补记 |
 | [`index.md`](index.md) | 索引库、增量、任务、重建与切换 |
 | [`search-links.md`](search-links.md) | 中文检索、文件名查找、链接图、中文检索验证方案 |
-| `testing.md` | 测试用例与验收标准 |
-| `tasks.md` | 开发任务与依赖 |
+| [`testing.md`](testing.md) | 测试用例与验收标准 |
+| [`tasks.md`](tasks.md) | 开发任务与依赖 |
 
 ## 5 关键决策
 
