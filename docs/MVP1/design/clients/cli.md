@@ -384,7 +384,9 @@ MVP1 必需原语与 `TerminalProfile` 的 `Hello`，校验 `Welcome` 后返回�
 
 ## 5 embedded client 与 TUI 适配
 
-`mdctrl-cli::client` 封装嵌入式连接：
+`mdctrl-cli::client` 封装嵌入式连接；`EmbeddedClient` 从 `mdctrl-server` crate 根导入
+（定义在 `transport` 模块），CLI 负责错误映射、输出与退出码，不把 server 内部类型暴露
+给 TUI：
 
 ```rust
 pub struct EmbeddedClientAdapter {

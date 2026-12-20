@@ -12,14 +12,15 @@
 
 ### 1.1 `mdctrl-server::transport` / `policy`
 
-以下为 clients 负责实现的 crate 内公共契约；`ServerOptions`/`ServerRuntime` 与
-assembly 的精确命名待 server 设计与 [#18](https://github.com/Field-888/mdctrl/issues/18)
-确认。
+以下为 clients 负责实现的 crate 内公共契约。[#18](https://github.com/Field-888/mdctrl/issues/18)
+已确认方案一：`mdctrl-server` crate 根导出 `init_workspace`、`start_embedded`、
+`ServerHandle` 与 `EmbeddedClient`（定义在 `transport` 模块）；assembly 提供服务装配、
+启动/关闭并注入 Bus 分派与事件订阅；server 侧细节由 #15 最终明确。
 
 | 接口 | 提供方 → 使用方 | 输入 | 输出与错误 |
 | --- | --- | --- | --- |
 | `init_workspace(InitOptions) -> Result<InitReport, ErrorReport>` | server 入口 → CLI | 根提示与 cwd | 初始化/迁移结果；工作区/IO 错误 |
-| `start_embedded(ServerOptions) -> Result<(ServerHandle, EmbeddedClient), ErrorReport>` | server 入口 → CLI | 根提示、cwd、client 信息 | 持有锁的 server 句柄与 Handshaking 客户端；启动/锁/状态错误 |
+| `start_embedded(ServerOptions) -> Result<(ServerHandle, EmbeddedClient), ErrorReport>` | `mdctrl-server` 根 → CLI | 根提示、cwd | 持有锁的 server 句柄与 Handshaking 客户端；不等待初扫/索引完成；启动/锁/状态错误 |
 | `ServerHandle::shutdown(self) -> Result<(), ErrorReport>` | server → CLI | 无 | 排空、关闭、join、释锁；错误不静默吞掉 |
 | `EmbeddedClient::hello(Hello) -> Result<Welcome, ClientError>` | transport → CLI/TUI 适配器 | Hello | Welcome 或协议/会话错误 |
 | `EmbeddedClient::request<P: Primitive>(P::Request, RequestMeta) -> Result<RequestId, ClientError>` | transport → CLI/TUI 适配器 | typed 请求与元数据 | 分配 RequestId；不阻塞 |
@@ -121,24 +122,24 @@ MVP1 必需原语见 [interfaces 原语表](#22-服务原语)。
 
 | 需要 | 提供方 | 用途 | 状态 |
 | --- | --- | --- | --- |
-| 根发现、锁、初始化/迁移、初始扫描与后台服务启动 | `mdctrl-server` assembly/workspace | `init_workspace`、`start_embedded` 及 `ServerHandle` | 待与 server 设计 #15 确认（[#18](https://github.com/Field-888/mdctrl/issues/18)） |
-| Bus 分派句柄：按原语 ID 调用服务处理器、返回 `ErrorReport`/结果 | `mdctrl-server` assembly + core Bus | transport 映射协议请求 | 需要装配在 transport 启动前注入 |
-| BusEvent → transport 事件来源：订阅 `document.changed`、`workspace.scan_updated`、`index.updated`、`index.failed`、`runtime.job.*` 等 | `mdctrl-server` assembly | event projection/订阅投递 | 事件来源与订阅生命周期需确认 |
+| 根发现、锁、初始化/迁移、服务注册与监听就绪 | `mdctrl-server` assembly/workspace | `init_workspace`、`start_embedded` 及 `ServerHandle` | 已确认（[#18](https://github.com/Field-888/mdctrl/issues/18)）；具体接口与生命周期由 #15 明确 |
+| Bus 分派句柄：按原语 ID 调用服务处理器、返回 `ErrorReport`/结果 | `mdctrl-server` assembly + core Bus | transport 映射协议请求 | 已确认由 assembly 注入；初扫/索引可与握手并行 |
+| BusEvent → transport 事件来源：订阅 `document.changed`、`workspace.scan_updated`、`index.updated`、`index.failed`、`runtime.job.*` 等 | `mdctrl-server` assembly | event projection/订阅投递 | 已确认由 assembly 提供事件订阅能力（#18） |
 | 索引 Job 启动/取消/状态与 `IndexJobResult` 执行语义 | `mdctrl-server` index 服务 | `index.update`/`index.rebuild` Job | 由 server index 实现，transport 只管理 Job 表与协议事件 |
-| `ErrorReport → ErrorInfo` 投影 | `mdctrl-server` error/assembly 或 `core` 错误映射 | CLI 启动/初始化错误、transport Reply | 需要统一入口，避免 CLI 复制投影 |
+| `ErrorReport → ErrorInfo` 投影 | `mdctrl-server` error/assembly 或 `core` 错误映射 | CLI 启动/初始化错误、transport Reply | 已确认由 server 统一投影；CLI 只映射输出/退出码 |
 | 文档/搜索/索引协议处理器与服务注册 | `mdctrl-server` services（`document`、`view`、`index`、`model`） | 通过 `PrimitiveRegistry` 与 Bus 对外提供 | 依赖 server 阶段设计 #15 |
 | 共享宽度/字素簇规则与测试夹具 | `mdctrl-render`/foundation | TUI 本地 UI 宽度与 View 校验一致 | 与 Field-888 确认 ambiguous-width 策略 |
-| 版本/依赖/CI 工具链 | workspace / CI | `cargo fmt/clippy/test/doc` 与文档链接检查 | 依赖确认见 [#17](https://github.com/Field-888/mdctrl/issues/17) |
+| 版本/依赖/CI 工具链 | workspace / CI | `cargo fmt/clippy/test/doc` 与文档链接检查 | 依赖已确认 [#17](https://github.com/Field-888/mdctrl/issues/17)
 
 ## 4 接口协商与兼容规则
 
 - 新增/修改公共接口、依赖或协议语义前，按 [AGENTS.md](../../../../AGENTS.md) 取得
-  人工确认；本设计中的 server 入口签名是**提议**，确认前不编码。
+  人工确认；#17/#18 已确认方案一，server 入口细节以 #15 最终接口为准。
 - client 只依赖 protocol 类型与 server 入口，不直接依赖 server 私有模块；TUI 不依赖
   server。
 - 事件 topic 与 `ErrorCode` 分属不同命名空间；解耦处理，不把事件名当错误码。
-- 枚举 wire 值以 `protocol implementation.md` 的 `snake_case` 为准；现有 clients 文档
-  中的不一致由 [#19](https://github.com/Field-888/mdctrl/issues/19) 跟踪，确认后同步
-  修正。
+- 枚举 wire 值以 `protocol implementation.md` 的 `snake_case` 为准（[#19](https://github.com/Field-888/mdctrl/issues/19)
+  已确认方案一）；Rust 变体与内部类型描述保留 PascalCase，既有 CLI/TUI 文档中的序列化
+  示例与字段取值表由单独 PR 修正。
 - 任一接口变更需同步本文件、[transport-policy.md](transport-policy.md)、
   [tui.md](tui.md) 或 [cli.md](cli.md)，并补充契约测试。

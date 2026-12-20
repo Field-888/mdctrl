@@ -57,15 +57,20 @@ assembly ──> transport ──> policy ──> protocol
 - transport 不直接持有 workspace、index、model 等模块句柄；只调用 assembly 提供的
   `ServerCore`/Bus 分派接口与事件来源。
 - policy 只读取 `PrimitiveRegistry` 与 `SessionContext`，不修改状态。
-- 客户端侧 `EmbeddedClient` 由 transport 模块提供并可由 `mdctrl-cli` 使用；TUI 不依
-  赖本模块，而是通过自己的 `Backend` trait 接收适配。
+- 客户端侧 `EmbeddedClient` 定义在 `transport` 模块，并由 `mdctrl-server` crate 根导出；
+  `start_embedded`、`init_workspace` 与 `ServerHandle` 同样由 crate 根导出。CLI 使用
+  crate 根导出并适配 TUI 的 `Backend`，TUI 保持仅依赖 protocol。
 
 ## 3 启动与嵌入式通道
 
-### 3.1 提议的 server 入口
+### 3.1 已确认的 server 入口
 
-server 组合根提供启动与初始化入口；clients 需要以下 crate 级契约（最终命名与 server
-设计 #15 对齐，见 [Issue #18](https://github.com/Field-888/mdctrl/issues/18)）：
+[Issue #18](https://github.com/Field-888/mdctrl/issues/18) 已确认方案一：`mdctrl-server`
+crate 根导出 `init_workspace`、`start_embedded`、`ServerHandle` 与 `EmbeddedClient`
+（`EmbeddedClient` 定义在 `transport` 模块）。assembly 负责服务装配、启动与关闭，
+向 transport 提供 Bus 分派与事件订阅能力；transport 负责协议事件投影、会话管理与 Job
+生命周期；policy 负责权限校验；错误投影由 server 统一提供。server 侧具体接口与生命
+周期将在 #15 中细化，编码前与 #15 最终接口对齐。
 
 ```rust
 pub struct ServerOptions {
@@ -108,16 +113,19 @@ pub fn start_embedded(options: ServerOptions)
 
 约定：
 
-- `start_embedded` 只接受可服务的根；根发现、锁、状态补全、迁移、初始扫描与索引后
-  台任务由 server 组合根完成；成功返回 `ServerHandle` 与处于 `Handshaking` 的
-  `EmbeddedClient`。
+- `start_embedded` 只接受可服务的根；根发现、锁、状态补全、迁移、服务注册与监听就绪后
+  即可返回 `ServerHandle` 与处于 `Handshaking` 的 `EmbeddedClient`，不等待初始扫描与
+  索引构建完成；初扫与索引在后台运行，`document.list` 以 `scan_complete` 表示覆盖，
+  索引未就绪的查询返回 `index.unavailable`。
 - `init_workspace` 是 `mdctrl init` 的会话前入口，不属于服务原语，不创建会话，不发送
   `Request`。
 - `ServerHandle::shutdown` 进入 Draining、发送 `runtime.session_closing`、取消会话
   Job、关闭连接并等待线程与锁释放；`Drop` 不能静默吞掉错误，正常退出路径必须显式调
   用。
-- 错误统一为 `ErrorReport`；CLI 按 `ErrorInfo` 映射退出码，不解析英文 message。
-- 以上签名为提议，assembly 可用等价接口；必须先通过 Issue 确认后编码。
+- 错误由 server 统一投影为 `ErrorInfo`；CLI 按 `ErrorInfo` 映射输出与退出码，不解析
+  英文 message。
+- #18 已确认方案一；本节的字段与命名以 #15 的最终 server 接口为准，不改变已确认的
+  导出边界与服务就绪语义。
 
 ### 3.2 进程内 channel
 
@@ -184,8 +192,8 @@ pub struct SessionContext {
 
 ### 4.2 `runtime.hello` 流程
 
-1. `start_embedded` 完成根发现、锁、状态恢复、Bus 服务注册与初始扫描；transport 仅
-   在此时开始接受握手。
+1. `start_embedded` 完成根发现、锁、状态恢复、Bus 服务注册与监听就绪；初始扫描与索引
+   构建在后台启动，transport 在服务可服务后即可接受握手，不等待它们完成。
 2. client 构造 `Hello`：
    - `protocol` 为当前 `ProtocolVersion`；
    - `wire_schema_version` 为当前 wire 版本；
@@ -559,9 +567,10 @@ pub fn report_to_error_info(report: ErrorReport) -> ErrorInfo;
 
 ```text
 start_embedded
-  → lock / recover / register services / initial scan
+  → lock / recover / register services / listen ready
+  → background initial scan + index build
   → EmbeddedServer(SessionState::Handshaking) + EmbeddedClient
-  → client runtime.hello
+  → client runtime.hello（不等待初扫/索引完成）
   → Welcome → Active
   → requests / jobs / subscriptions
   → client close 或 ServerHandle::shutdown

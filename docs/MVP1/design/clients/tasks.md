@@ -10,23 +10,23 @@
 
 ## 1 实现前提
 
-在编码开始前完成：
+设计 Issue 已确认，编码前仍需完成：
 
-1. 依赖确认 [#17](https://github.com/Field-888/mdctrl/issues/17)；
-2. server 嵌入式入口、Bus/事件句柄与生命周期接口确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；
-3. 枚举 wire 值文档冲突确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；
+1. 依赖方案 [#17](https://github.com/Field-888/mdctrl/issues/17) 已确认：按 workspace 统一版本与 feature 加入，测试依赖仅作为 `dev-dependencies`；
+2. server 嵌入式入口与接口 [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认：`mdctrl-server` 根导出 `EmbeddedClient` 等入口，具体接口/生命周期以 #15 最终设计为准；
+3. 枚举 wire 值 [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认：固定枚举 wire 使用 `snake_case`，既有 CLI/TUI 文档另开修正 PR；
 4. server/foundation 阶段设计接口在阶段 `interfaces.md` 汇总确认；
-5. 不新增 crate；不改协议语义；新增依赖按审批结果加入 workspace。
+5. 不新增 crate；不改协议语义；初始扫描与索引在后台运行，握手不等待它们完成。
 
 ## 2 开发任务拆分
 
 | 顺序 | 任务与目标 | 实现范围 | 前置依赖 | 测试与验收 |
 | --- | --- | --- | --- | --- |
-| 1 | **依赖与模块骨架**：加入已批准依赖，建立 TUI/CLI/server transport/policy 模块与编译边界 | workspace `Cargo.toml`、各 crate `Cargo.toml`、`src/mod.rs` 骨架 | #17、#18 | `cargo check --workspace`；`cargo clippy --workspace --all-targets -- -D warnings`；依赖许可证/体积记录 |
+| 1 | **依赖与模块骨架**：加入已批准依赖，建立 TUI/CLI/server transport/policy 模块与编译边界 | workspace `Cargo.toml`、各 crate `Cargo.toml`、`src/mod.rs` 骨架 | #17 已确认、#18 已确认 | `cargo check --workspace`；`cargo clippy --workspace --all-targets -- -D warnings`；依赖许可证与体积基线记录 |
 | 2 | **policy 与 embedded 会话**：实现 principal、能力目录、授权、握手、会话状态、请求关联/超时/取消/幂等与 Job 表 | `mdctrl-server/src/policy/*`、`transport/{session,request,job,error}.rs` | #18、协议 DTO/registry | 握手/协商/请求/Job/policy 单元与契约测试；`runtime.*` 错误映射 |
 | 3 | **订阅与事件投递**：订阅表、BusEvent 投影、scope/topic 过滤、有界队列、合并、溢出发 resync、关闭排空 | `transport/{subscription,event}.rs`、`embedded.rs`、assembly 接线 | 2、server 事件来源 | 事件过滤/顺序/溢出/resync/关闭测试；无事件泄漏 |
 | 4 | **CLI 基础与 init/status**：手写参数解析、`CliIo`、JSON 信封/退出码、`init_workspace` 接入、`status` 查询、embedded client 启动/关闭 | `mdctrl-cli/src/{cli,app,client,error,output}/*`、`commands/{init,status}.rs` | 1–3、server 入口 | 参数/信封/退出码快照；`init` 幂等/嵌套根；`status` 字段；锁释放 |
-| 5 | **TUI 基础框架**：终端探测与恢复、同步事件循环、输入解析/模式、Cell Grid/主题/CJK、三栏/响应式布局 | `mdctrl-tui/src/{app,event,input,terminal,theme,state,pane,raster,testkit}*` | 1、CLI 依赖确认 | 无 TTY 事件循环；输入映射；布局/主题/CJK/宽度属性与快照测试 |
+| 5 | **TUI 基础框架**：终端探测与恢复、同步事件循环、输入解析/模式、Cell Grid/主题/CJK、三栏/响应式布局 | `mdctrl-tui/src/{app,event,input,terminal,theme,state,pane,raster,testkit}*` | 1（依赖已确认） | 无 TTY 事件循环；输入映射；布局/主题/CJK/宽度属性与快照测试 |
 | 6 | **TUI 文件树与文档阅读**：`document.list`、`document.view`、`document.outline`、`document.backlinks`、View 缓存、generation/失效刷新 | `state/{tree,view,context,navigation}.rs`、`pane/{file_tree,document,context,status}.rs` | 5、server read 原语 | 打开/滚动/缓存/宽度变化/大纲/反链/导航栈契约与集成测试 |
 | 7 | **TUI 搜索、查找与索引面板**：`search.query`/`search.find`、命中跳转、去抖/过期、`index.status/update/rebuild`、Job 事件与降级 | `state/{search,index}.rs`、`pane/overlay.rs`、事件分发 | 6、server index/search 原语 | 两字/多字搜索、截断、空结果、索引不可用/busy/重建失败、Job 取消与 resync 测试 |
 | 8 | **CLI open/search/find 与 TUI 适配**：`CliBackend` 实现 `Backend`，`open` 生命周期、`search`/`find` 查询与人类/JSON 输出 | `mdctrl-cli/src/tui_backend.rs`、`commands/{open,search,find}.rs`、`output/human.rs` | 4–7 | `assert_cmd` 进程测试；`open` 退出码/锁释放；搜索/查找 JSON 与分析输出快照 |
@@ -55,16 +55,16 @@ PR-7  CLI open/search/find 与 TUI 适配
 PR-8  CI/文档检查、性能与验收收敛
 ```
 
-PR 之间保持 `mvp/1-reading-search` 可构建；若依赖未确认，先提交不引入依赖的接口/
-policy/文档部分或等待确认，不在代码中临时引入未批准依赖。
+PR 之间保持 `mvp/1-reading-search` 可构建；新增依赖按 #17 的确认结论与 workspace
+feature 规则引入，不临时扩大依赖范围。
 
 ## 4 风险与待确认事项
 
 | 风险/待确认 | 影响 | 缓解/跟踪 |
 | --- | --- | --- |
-| 新增依赖尚未批准 | 无法开始 TUI/测试编码 | [#17](https://github.com/Field-888/mdctrl/issues/17)；先做不依赖新库的接口与解析设计 |
-| server 嵌入式入口/事件来源接口未定 | CLI/TUI 无法接通 server | [#18](https://github.com/Field-888/mdctrl/issues/18)；与 ylgd 在阶段接口汇总确认 |
-| 枚举 wire 值与既有 clients 文档示例不一致 | CLI JSON/快照/文档冲突 | [#19](https://github.com/Field-888/mdctrl/issues/19)；以 protocol implementation 为准，确认后单独修正文档 |
+| 新增依赖体积与 feature 影响 | TUI 二进制/构建体积 | [#17](https://github.com/Field-888/mdctrl/issues/17) 已确认；任务 1 建立 `cargo bloat`/release 基线并裁剪 feature |
+| server 嵌入式入口/事件来源细节随 #15 变化 | CLI/TUI 与 server 接线 | [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认方案一；与 ylgd 在 #15 及阶段接口汇总中对齐 |
+| 既有 clients 文档枚举 wire 值不一致 | CLI JSON/快照/文档冲突 | [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认 `snake_case`；另开 CLI/TUI 文档修正 PR，设计/测试按 wire 值编写 |
 | `EventScope::Document` 单路径订阅与文件树刷新 | 当前文档/树刷新遗漏 | TUI 在切换文档时更新订阅；workspace 级 `workspace.scan_updated`/`index.*` 独立订阅；测试覆盖 |
 | 终端 ambiguous-width/emoji 宽度差异 | 本地 UI 对齐、CJK 测试不一致 | 与 foundation 共用宽度夹具；文档宽度始终用 server `display_width`；高风险字符提供测试与回退 |
 | `max_view_lines=500` 与超大视口 | 大终端/小窗格请求被拒 | 按 `Welcome.limits` 裁剪视口高度；`protocol.limit_exceeded` 缩小高度重试 |

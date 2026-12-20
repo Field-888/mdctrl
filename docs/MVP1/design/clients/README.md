@@ -99,25 +99,33 @@ mdctrl-cli ──┘
 
 ## 4 依赖与实现约定
 
-### 4.1 提议新增或复用的依赖
+### 4.1 依赖与体积影响
 
-按 [AGENTS.md](../../../../AGENTS.md) 的要求，新增 crate 或依赖需人工确认；确认前
-下列依赖均为**提议**，由 Issue [#17](https://github.com/Field-888/mdctrl/issues/17)
-跟踪。
+[#17](https://github.com/Field-888/mdctrl/issues/17) 已确认方案一：所列依赖符合
+现有技术选型与测试设计。依赖版本与 feature 由 workspace 统一管理，测试依赖仅作为
+`dev-dependencies` 引入；`unicode-width`、`unicode-segmentation` 与 render 侧保持
+一致；MVP1 不引入异步运行时，CLI 参数解析使用标准库实现。
 
-| 依赖 | 用途 | 许可 | 使用位置 | 状态 |
-| --- | --- | --- | --- | --- |
-| `ratatui` | 终端后端与缓冲区适配；布局与 Cell Grid 自研 | MIT | `mdctrl-tui` | 提议，待确认 |
-| `crossterm` | 终端原始模式、输入事件、能力探测与恢复 | MIT | `mdctrl-tui` | 提议，待确认 |
-| `unicode-width` | 本地 UI 文本宽度与 Cell 计算；文档宽度以 server `display_width` 为准 | MIT/Apache-2.0 | `mdctrl-tui`、测试 | 提议，待确认 |
-| `unicode-segmentation` | 字素簇切分、组合字符与 ZWJ 处理 | MIT/Apache-2.0 | `mdctrl-tui`、测试 | 提议，待确认 |
-| `serde`、`serde_json` | CLI 信封 JSON 与测试夹具；复用 workspace 版本 | MIT/Apache-2.0 | `mdctrl-cli`、测试 | 复用 foundation 提议 |
-| `thiserror` | 库错误类型 | MIT/Apache-2.0 | `mdctrl-tui`、`mdctrl-cli`、`mdctrl-server` | 复用 foundation 提议 |
-| `anyhow` | 二进制入口错误汇总 | MIT/Apache-2.0 | `mdctrl-cli` 的 `main.rs` | 复用 foundation 提议 |
-| `insta` | TUI/CLI 快照测试 | Apache-2.0 | dev-dependencies | 提议，待确认 |
-| `proptest` | 宽度、截断与解析属性测试 | MIT/Apache-2.0 | dev-dependencies | 提议，待确认 |
-| `assert_cmd` | CLI 进程级测试 | MIT/Apache-2.0 | `mdctrl-cli` dev-dependencies | 提议，待确认 |
-| `tempfile` | 测试工作区与临时目录 | MIT/Apache-2.0 | dev-dependencies | 提议，待确认 |
+| 依赖 | 用途 | 许可 | 使用位置 | 体积影响 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| `ratatui` | 终端后端与缓冲区适配；布局与 Cell Grid 自研 | MIT | `mdctrl-tui` | 主要编译体积来源之一；启用默认 feature 前做裁剪评估，任务 1 记录 release 二进制增量与 `cargo bloat` 基线 | 已确认（#17） |
+| `crossterm` | 终端原始模式、输入事件、能力探测与恢复 | MIT | `mdctrl-tui` | 轻量；与 ratatui 共用特性评估，不引入异步运行时 | 已确认（#17） |
+| `unicode-width` | 本地 UI 文本宽度与 Cell 计算；文档宽度以 server `display_width` 为准 | MIT/Apache-2.0 | `mdctrl-tui`、测试 | 小，纯宽度数据；与 render 共用同一版本 | 已确认（#17） |
+| `unicode-segmentation` | 字素簇切分、组合字符与 ZWJ 处理 | MIT/Apache-2.0 | `mdctrl-tui`、测试 | 小，纯算法实现；与 render 共用同一版本 | 已确认（#17） |
+| `serde`、`serde_json` | CLI 信封 JSON 与测试夹具；复用 workspace 版本 | MIT/Apache-2.0 | `mdctrl-cli`、测试 | 复用 workspace/foundation 已有依赖，不新增重复版本；体积影响由 foundation 统一评估 | 已确认（#17） |
+| `thiserror` | 库错误类型 | MIT/Apache-2.0 | `mdctrl-tui`、`mdctrl-cli`、`mdctrl-server` | 小，过程宏仅编译期；复用 workspace | 已确认（#17） |
+| `anyhow` | 二进制入口错误汇总 | MIT/Apache-2.0 | `mdctrl-cli` 的 `main.rs` | 小；仅二进制入口使用 | 已确认（#17） |
+| `insta` | TUI/CLI 快照测试 | Apache-2.0 | dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
+| `proptest` | 宽度、截断与解析属性测试 | MIT/Apache-2.0 | dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
+| `assert_cmd` | CLI 进程级测试 | MIT/Apache-2.0 | `mdctrl-cli` dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
+| `tempfile` | 测试工作区与临时目录 | MIT/Apache-2.0 | dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
+
+体积验证方案：
+
+- 任务 1 记录各目标 release 构建的二进制大小与 `cargo bloat` 主要贡献，形成基线；
+- TUI 依赖启用最小必需 feature，优先裁剪未使用的终端/后端特性；
+- 测试依赖只放 `dev-dependencies`，不进入发布产物；
+- 后续 PR 若造成明显体积回归，需在 PR 中说明原因与裁剪结果。
 
 实现约定：
 
@@ -142,9 +150,9 @@ mdctrl-cli ──┘
 
 | 事项 | 影响 | 跟踪 |
 | --- | --- | --- |
-| 新增依赖确认 | TUI/CLI 与测试的构建依赖 | [#17](https://github.com/Field-888/mdctrl/issues/17) |
-| server 嵌入式启动入口、Bus/事件句柄与生命周期 | `mdctrl-cli` 与 `mdctrl-server` 的公共边界 | [#18](https://github.com/Field-888/mdctrl/issues/18) |
-| protocol implementation 的枚举 wire 值（`snake_case`）与既有 clients 文档示例不一致 | CLI JSON、快照与文档一致性 | [#19](https://github.com/Field-888/mdctrl/issues/19) |
+| 新增依赖确认 | TUI/CLI 与测试的构建依赖 | [#17](https://github.com/Field-888/mdctrl/issues/17) 已确认方案一，本表已补充体积影响说明 |
+| server 嵌入式启动入口、Bus/事件句柄与生命周期 | `mdctrl-cli` 与 `mdctrl-server` 的公共边界 | [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认方案一，按 `mdctrl-server` 根导出 `EmbeddedClient` 调整；细节由 #15 细化 |
+| protocol implementation 的枚举 wire 值（`snake_case`）与既有 clients 文档示例不一致 | CLI JSON、快照与文档一致性 | [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认方案一：wire 值保持 `snake_case`，既有 CLI/TUI 文档另开修正 PR |
 | `EventScope::Document` 仅覆盖单个文档路径；TUI 切换文档时需更新订阅 | 当前文档刷新与事件覆盖 | 在 [transport-policy.md](transport-policy.md) 与本 Issue 评审中确认 |
 | 终端 ambiguous-width 字符与中文宽度 | 本地标签与预览对齐 | 与 foundation 宽度夹具共同确认，见 [tui-rendering.md](tui-rendering.md) |
 
@@ -177,5 +185,5 @@ mdctrl-cli ──┘
 - [x] 提供与需要的接口明确，提案接口已用 Issue 跟踪；
 - [x] 测试方案、验收标准与任务拆分覆盖 MVP1 验收标准；
 - [x] 与现有 crate 技术文档一致；发现的枚举 wire 值冲突已登记 [#19](https://github.com/Field-888/mdctrl/issues/19)；
-- [x] 新增依赖已登记待确认 [#17](https://github.com/Field-888/mdctrl/issues/17)；server 嵌入式入口与跨模块接口已登记 [#18](https://github.com/Field-888/mdctrl/issues/18)；
+- [x] 新增依赖已确认并补充体积影响说明 [#17](https://github.com/Field-888/mdctrl/issues/17)；server 嵌入式入口与跨模块接口已确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；枚举 wire 值已确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；
 - [x] 文档链接、格式与 `docs/MVP1/design/README.md` 的 clients 设计入口已更新；文档状态为 `评审中`。

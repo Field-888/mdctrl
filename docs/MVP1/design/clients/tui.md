@@ -17,8 +17,9 @@ MVP1 的 `mdctrl-tui` 是只读终端客户端：
 - 不解析 Markdown、不重新断行、不读取/写入工作区文件、不实现索引或健康规则；
 - 不包含编辑/保存、插件、Agent/MCP、健康检查面板与媒体实际渲染（见 [MVP1 总体规划](../../README.md#2-功能范围)）。
 
-TUI 的请求使用 protocol 类型；`mdctrl-cli` 负责把 `mdctrl-server::transport::EmbeddedClient`
-适配为 `mdctrl_tui::Backend`（见 [cli.md](cli.md#5-embedded-client-与-tui-适配)）。
+TUI 的请求使用 protocol 类型；`mdctrl-cli` 负责把 `mdctrl-server` crate 根导出的
+`EmbeddedClient` 适配为 `mdctrl_tui::Backend`（见 [cli.md](cli.md#5-embedded-client-与-tui-适配)）；
+TUI 保持仅依赖 protocol。
 
 ## 2 模块与文件组织
 
