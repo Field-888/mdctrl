@@ -251,7 +251,9 @@ flowchart TB
 | `index.update` | `updating`，没有库时为 `building` | 发起会话 | `JobTicket` |
 | `index.rebuild` | `rebuilding`，没有库时为 `building` | 发起会话 | `JobTicket` |
 
-协议规定 `IndexTask.job_id` 必填，所以 server 自有任务也分配 JobId，但它不进入任何会话的 Job 表。会话用该标识查询或取消时，transport 返回 `runtime.job_not_found`。
+按 [P9](interfaces.md#6-服务端决策与协作分工)，所有任务共用一个 `IdSource`。手动任务的标识由 transport 调用 `ServerCore::next_job_id` 取得，通过 `JobTicket` 交给 index。自动任务由 server 分配标识，只通过 `index.status` 报告进度，不进入会话 Job 表，也不发送 `runtime.job.*` 事件。
+
+客户端只为本会话收到过 `Accepted` 且仍可取消的 Job 显示取消入口。单凭 `index.status` 或 `index.busy` 中的 `job_id` 无法判定归属。transport 对自动任务的 `runtime.job.status` 和 `runtime.job.cancel` 均返回 `runtime.job_not_found`，自动任务继续执行。
 
 互斥规则：
 
@@ -373,7 +375,7 @@ sequenceDiagram
 
 ## 9 实现顺序与验证
 
-1. `schema.rs`、`open.rs`、`gate.rs`，先用 `trigram` 分词器跑通读写，不依赖 `libsimple` 获批。
+1. `schema.rs`、`open.rs`、`gate.rs`。`rusqlite` 获批后可用 `trigram` 测试读写流程，实际建库使用 SV-09 验证并确认的分词方案。
 2. `extract.rs` 与 `writer.rs`，实现首次建库和全文检索。
 3. 增量更新与链接重解析。性质测试：对随机的增删改序列，增量结果与全量重建在排除 `doc_id`、`link_id`、时间和版本后逐行相同。
 4. `task.rs` 的互斥与取消。

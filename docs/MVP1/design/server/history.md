@@ -116,7 +116,7 @@ CREATE TABLE applied_inputs (
 
 | 约定 | 内容 |
 | --- | --- |
-| 时间 | UTC 毫秒整数 |
+| 时间 | SQLite `INTEGER` 保存有符号 UTC 毫秒。写入调用 `Timestamp::unix_millis`，重放调用 `Timestamp::from_unix_millis`。越界返回转换错误，不截断或替换为当前时间，见 [P6](interfaces.md#6-服务端决策与协作分工) |
 | 版本 | `paths` 中的三列是最后可读版本。跨重启只比较 `fingerprint`，`revision` 只在同一 `launch_seq` 内有意义 |
 | `history_meta` | `workspace_id`、`id_era`、`launch_seq`、`restored_from` |
 | 标识 | 节点为 `hn{era}-{seq}`，change 为 `hc{era}-{seq}`，`era` 是毫秒时间加 8 位随机十六进制，新建库时生成。对外是不透明字符串 |
@@ -225,13 +225,15 @@ flowchart TB
 pub(crate) fn rebuild(rows: &[StoredChange], head: &StoredPath) -> Result<History, RebuildError>;
 ```
 
-1. 按 `seq` 升序读取该路径的 change 与所属节点。
+1. 先调用 `History::new()` 建立空聚合，再按 `seq` 升序读取该路径的 change 与所属节点。
 2. 每条 change 还原为观察。标识来源返回库中已有的节点和 change 标识。
 3. 与上一条属于同一节点时，使用不受限的 `SeriesPolicy`，保证追加。属于新节点时使用 `max_changes = 0`，保证新建。
 4. 逐条核对返回的节点标识、change 标识和是否新建。不一致说明库内数据不合规则，该路径停止写入并记录错误，其他路径不受影响。
 5. `current_state` 为 `Unknown` 时，最后补一次 `Unknown` 观察。
 
-重放只使用 core 已有的语义，唯一需要补充的是空 `History` 的构造入口，见[提议 P3](interfaces.md#6-待确认事项)。状态和指纹都没变的观察不需要装载聚合，初扫多数文档都走这条路径。装载结果按 LRU 保留 256 条路径。事务失败时丢弃涉及的聚合，下次从库中重放，避免内存比磁盘超前。
+按 [P3](interfaces.md#6-服务端决策与协作分工)，core 的 `History::new()` 调用 `Self::default()`，两者都产生没有路径、节点和 change 的空聚合。server 只用 `observe` 重放，无需单独的反序列化接口。
+
+状态和指纹都没变的观察不需要装载聚合，初扫多数文档都走这条路径。装载结果按 LRU 保留 256 条路径。事务失败时丢弃涉及的聚合，下次从库中重放，避免内存比磁盘超前。
 
 ### 4.4 典型结果
 

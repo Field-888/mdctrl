@@ -40,7 +40,7 @@ src/assembly/
   runtime.rs             分派循环、后续任务队列、定时器
   pipeline.rs            读取、解析、历史、发布的串接
   catalog.rs             原语目录、路由表、一致性检查
-  relay.rs               事件转交
+  relay.rs               事件订阅与严格前缀规则下的转交
   threads.rs             线程登记与停止
   shutdown.rs            ServerHandle 与关闭阶段
 src/logging/
@@ -317,9 +317,9 @@ pub(crate) enum DispatchError {
 
 ### 6.1 逻辑服务
 
-core 规定 `ServiceId` 唯一，且每个命令、查询与事件键都必须以 `ServiceId` 加 `.` 开头。长期模块表中 index 模块处理 `search.*`，多个模块订阅 `document.changed`，按模块直接注册会触发 `NamespaceConflict`。本阶段按命名空间注册服务，一个模块可以提供多个服务：
+`ServiceId` 唯一，命令与查询的键必须以所属 `ServiceId` 加 `.` 开头。index 模块分别以 `index` 和 `search` 注册两组原语。下表最后一列列出各服务命名空间内需要送往 `EventSink` 的事件，跨服务订阅见第 6.2 节。
 
-| `ServiceId` | 所在模块 | 查询 | 命令 | 事件处理器 |
+| `ServiceId` | 所在模块 | 查询 | 命令 | 对外事件 |
 | --- | --- | --- | --- | --- |
 | `workspace` | workspace | `workspace.status` | `workspace.reconcile` | `workspace.config_changed`、`workspace.scan_updated` |
 | `document` | document | `document.list`、`document.metadata`、`document.outline`、`document.view`、`document.links`、`document.backlinks` | — | `document.changed` |
@@ -329,9 +329,14 @@ core 规定 `ServiceId` 唯一，且每个命令、查询与事件键都必须�
 
 `search` 服务与 `index` 服务持有同一个 `IndexHandle`，读取同一份已发布快照。
 
-### 6.2 事件转交
+### 6.2 事件订阅与转交
 
-同一服务对同一 topic 只能注册一个处理器。因此事件所属的服务注册一个转交处理器，由 assembly 在构造时注入接收方：
+按 [P4](interfaces.md#6-服务端决策与协作分工)，不同服务可以订阅同一 topic。每个服务对同一 topic 只注册一次，重复注册返回 `DuplicateEvent`。处理器按注册顺序执行，后续命令在事件分派结束后调度。
+
+- **跨服务订阅**。index 直接订阅 `document.changed`、`workspace.scan_updated` 和 `workspace.config_changed`。事件所属服务负责向 `EventSink` 投递，workspace 还负责将配置变化通知日志队列。
+- **兼容现有 core**。若 core 仍要求事件键携带订阅服务的前缀，assembly 只在事件所属服务上注册 `Relay`，由它将同一事件转交给全部接收方。每次装配只选一种注册方式，避免同一变化被处理两次。
+
+兼容实现如下。
 
 ```rust
 pub(crate) struct Relay<E> {
@@ -357,7 +362,7 @@ impl<E: BusEvent> EventHandler<E> for Relay<E> {
 | `history.changed` | history | `EventSink` |
 | `index.updated`、`index.failed` | index | `EventSink` |
 
-这个方案完全遵守现有注册规则。core 文档同时写了“不同 Service 可各自订阅同一 topic”和“事件键必须带本服务前缀”，两句不能同时成立，已列入[待确认事项](interfaces.md#6-待确认事项)，不阻塞编码。
+`document.changed` 在文档发布后产生。历史观察在发布前已经提交给历史线程，history 不再订阅该事件写入观察。两种订阅方式的接收方和对外语义相同。
 
 ### 6.3 EventSink
 
@@ -524,7 +529,7 @@ impl LogHandle {
 ## 10 实现顺序与验证
 
 1. `dispatch` 契约类型与错误投影，用固定错误值测试每个错误码的 `retryable` 和 `related`。
-2. `assembly/catalog.rs`、`relay.rs` 与一个测试服务，验证跨命名空间注册被拒绝、转交只入队、三方目录不一致时启动失败。
+2. `assembly/catalog.rs`、`relay.rs` 与测试服务。验证跨命名空间的命令和查询被拒绝、同一事件只投递一次、处理器不递归分派、三方目录不一致时启动失败。
 3. 分派循环与线程登记，用可控的假工作线程验证 `WaitForPath` 唤醒、超时、取消和满队列补发。
 4. 启动与关闭。按第 3 节逐项注入故障。启动失败时验证逆序回收与锁释放，降级启动时验证握手、降级状态及正常关闭后的锁释放。
 5. 日志，最后接入真实的领域服务。

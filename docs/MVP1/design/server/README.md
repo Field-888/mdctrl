@@ -15,7 +15,7 @@
 - [3 源码组织](#3-源码组织)
 - [4 文档索引](#4-文档索引)
 - [5 关键决策](#5-关键决策)
-- [6 依赖提议](#6-依赖提议)
+- [6 依赖选型与引入顺序](#6-依赖选型与引入顺序)
 - [7 风险与协作边界](#7-风险与协作边界)
 
 ## 1 目标与范围
@@ -137,30 +137,32 @@ crates/mdctrl-server/src/
 | 决策 | 理由 | 详见 |
 | --- | --- | --- |
 | core Bus 只在一个分派线程上使用，处理器不等待其他线程 | Bus 是同步单线程模型。等待解析的请求挂起后由结果消息唤醒，避免结果回不来 | [`assembly.md`](assembly.md) |
-| 每个命名空间由自己的服务注册事件处理器，再转交给其他模块的队列 | core 要求注册键以 `ServiceId` 为前缀，这样不需要绕过校验 | [`assembly.md`](assembly.md) |
+| 命令与查询按命名空间注册，事件允许跨服务订阅 | 各服务独立接收通知。core 仍校验事件前缀时由 `Relay` 转交 | [事件订阅与转交](assembly.md#62-事件订阅与转交) |
 | 解析完成到发布之间等待历史提交，最长 1 s | 正常情况下事件能如实携带 `synced`，历史库变慢时按 `lagged` 发布，阅读不受阻 | [`document-model.md`](document-model.md)、[`history.md`](history.md) |
 | View 的链接目标由工作区清单判断，索引只补充跨文档锚点 | 没有索引也能阅读和跳转 | [`view.md`](view.md) |
 | 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | [`index.md`](index.md) |
-| 使用 `libsimple` 的 `simple` 分词器，不带词典，查询表达式由 server 生成 | 汉字逐字成词，相邻短语匹配等同于子串匹配，两字词和词内子串都能召回，也不用分发词典 | [`search-links.md`](search-links.md) |
+| 中文检索首选 `libsimple` 的 `simple` 分词器，不带词典，由 server 生成查询表达式 | 以逐字短语匹配支持两字词与词内子串，构建和召回效果由 SV-09 验证 | [中文检索验证方案](search-links.md#6-中文检索验证方案) |
 | frontmatter 的字段坐标由索引模块从原始文本抽取并核验 | render 只提供整段 `frontmatter_span`，按字符串首次出现猜坐标会出错 | [`search-links.md`](search-links.md) |
 
-## 6 依赖提议
+## 6 依赖选型与引入顺序
 
-下表全部是**提议，待人工确认**。clients 方向已确认的依赖不包含 server 的新增项。版本与许可证于 2026-12-20 查自 crates.io，构建时间和二进制体积尚未实测。
+[P1](interfaces.md#6-服务端决策与协作分工) 将依赖分为两批。基础依赖按模块需要从 workspace 引入，已有版本统一复用。`libsimple` 先在 SV-09 的独立工程中验证，记录三平台构建、离线运行、召回、构建耗时与二进制增量。验证失败时按[回退方案](search-links.md#64-回退)评估 `trigram` 与短查询扫描。
 
-| 依赖 | 用途与模块 | 建议版本与 features | 许可证 | 构建与平台 | 替代方案 | 状态 |
+下表记录 server 的选型。新增依赖及公共配置变更仍按 [AGENTS.md](../../../../AGENTS.md) 取得人工确认。版本与许可证于 2026-12-20 查自 crates.io。构建时间和二进制体积尚未实测，接入时在相同工具链和 release 配置下比较引入前后的结果。
+
+| 依赖 | 用途与模块 | 建议版本与 features | 许可证 | 构建与平台 | 替代方案 | 引入顺序 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `rusqlite` | history 与 index 的 SQLite | `0.44`，`bundled` | MIT | 需要 C 编译器。静态编译 SQLite，避免系统库版本差异 | 系统 SQLite，无法保证 FTS5 | 待确认 |
-| `libsimple` | 中文分词，index | `0.10.3`，`default-features = false` | MIT | 构建脚本调用 `patch`、`cmake`、`make` 和 C++14 编译器，Windows 需要另备工具。要求 `rusqlite <=0.44` | FTS5 `trigram`，见第 7 节 | 待确认，需先做微型验证 |
-| `notify` | 文件监听，workspace | `8.2` | CC0-1.0 | 纯 Rust 绑定系统接口。`9.0` 于 2026-12-19 发布，本阶段不采用 | 仅轮询 | 待确认 |
-| `ignore` | 扫描与忽略规则，workspace | `0.4` | Unlicense OR MIT | 纯 Rust | 自行实现 gitignore，成本高 | 待确认 |
-| `toml` | 读取配置，workspace | `1.2` | MIT OR Apache-2.0 | 纯 Rust | 无 | 待确认 |
-| `sha2` | 文档与配置指纹，util | `0.11` | MIT OR Apache-2.0 | 纯 Rust，依赖少 | `blake3`，需要 C 编译器 | 待确认 |
-| `nucleo-matcher` | 文件名模糊匹配，index | `0.3` | MPL-2.0 | 纯 Rust，只用匹配器，不引入 `nucleo` 的线程池 | 自写子序列匹配 | 待确认 |
-| `tracing` | 日志入口，全部模块 | `0.1` | MIT | 纯 Rust | 无 | 待确认 |
-| `tracing-subscriber` | 日志层注册，logging | `0.3`，只开 `std`、`registry` | MIT | 不使用 `tracing-appender`，轮转自行实现 | 自写 `Subscriber` | 待确认 |
-| `serde`、`serde_json`、`thiserror` | 载荷、`server.json`、错误类型 | 沿用 workspace 版本 | MIT OR Apache-2.0 | 纯 Rust | 无 | clients 方向已确认进入 workspace，server 引用待确认 |
-| `tempfile` | 测试目录，dev | 沿用 workspace 版本 | MIT OR Apache-2.0 | 纯 Rust | 无 | 同上 |
+| `rusqlite` | history 与 index 的 SQLite | `0.44`，`bundled` | MIT | 需要 C 编译器。静态编译 SQLite，避免系统库版本差异 | 系统 SQLite，无法保证 FTS5 | 基础依赖 |
+| `libsimple` | 中文分词，index | `0.10.3`，`default-features = false` | MIT | 构建脚本调用 `patch`、`cmake`、`make` 和 C++14 编译器，Windows 需要另备工具。要求 `rusqlite <=0.44` | FTS5 `trigram`，见第 7 节 | SV-09 通过后引入 |
+| `notify` | 文件监听，workspace | `8.2` | CC0-1.0 | 纯 Rust 绑定系统接口。`9.0` 于 2026-12-19 发布，本阶段不采用 | 仅轮询 | 基础依赖 |
+| `ignore` | 扫描与忽略规则，workspace | `0.4` | Unlicense OR MIT | 纯 Rust | 自行实现 gitignore，成本高 | 基础依赖 |
+| `toml` | 读取配置，workspace | `1.2` | MIT OR Apache-2.0 | 纯 Rust | 无 | 基础依赖 |
+| `sha2` | 文档与配置指纹，util | `0.11` | MIT OR Apache-2.0 | 纯 Rust，依赖少 | `blake3`，需要 C 编译器 | 基础依赖 |
+| `nucleo-matcher` | 文件名模糊匹配，index | `0.3` | MPL-2.0 | 纯 Rust，只用匹配器，不引入 `nucleo` 的线程池 | 自写子序列匹配 | 基础依赖 |
+| `tracing` | 日志入口，全部模块 | `0.1` | MIT | 纯 Rust | 无 | 基础依赖 |
+| `tracing-subscriber` | 日志层注册，logging | `0.3`，只开 `std`、`registry` | MIT | 不使用 `tracing-appender`，轮转自行实现 | 自写 `Subscriber` | 基础依赖 |
+| `serde`、`serde_json`、`thiserror` | 载荷、`server.json`、错误类型 | 沿用 workspace 版本 | MIT OR Apache-2.0 | 纯 Rust | 无 | 基础依赖，复用 workspace 版本 |
+| `tempfile` | 测试目录，dev | 沿用 workspace 版本 | MIT OR Apache-2.0 | 纯 Rust | 无 | 基础依赖，仅测试 |
 
 用标准库解决、不新增依赖的部分：
 
@@ -173,7 +175,7 @@ crates/mdctrl-server/src/
 
 | 风险 | 影响 | 处理 |
 | --- | --- | --- |
-| `libsimple` 在 Windows 或 CI 上无法稳定构建 | 中文检索没有默认方案 | 依赖获批后先做微型验证。不通过时切换到 FTS5 `trigram`，两字查询用受限子串扫描，配置值已经存在 |
+| `libsimple` 在 Windows 或 CI 上无法稳定构建 | 中文检索没有默认方案 | 在 SV-09 中比较回退方案，确认默认分词器后再集成，运行时不自动切换 |
 | 监听在网络盘和 WSL 挂载盘上不可靠 | 文件变化漏报 | 定期对账，监听失败时改用轮询 |
 | 大文档的解析与高亮耗时 | 阅读或检索变慢 | 交互任务优先，限制文档大小，每个请求有超时 |
 | 历史库损坏 | 历史丢失 | 隔离原库，新建空库并在日志中记录，阅读不受影响 |
@@ -182,6 +184,6 @@ crates/mdctrl-server/src/
 
 协作边界：
 
-- 协议 DTO 只在 `mdctrl-protocol` 定义，领域规则只在 `mdctrl-core` 定义，解析、布局与宽度规则只在 `mdctrl-render` 定义。本设计需要它们补充的内容列在 [`interfaces.md`](interfaces.md#4-需要其他方向提供的接口)，以提议形式提出。
+- 协议 DTO 只在 `mdctrl-protocol` 定义，领域规则只在 `mdctrl-core` 定义，解析、布局与宽度规则只在 `mdctrl-render` 定义。各接口的提供方、协作提议与验证见[服务端决策与协作分工](interfaces.md#6-服务端决策与协作分工)。
 - transport 负责会话、请求表、Job 表与事件投递，policy 负责授权。server 核心不感知订阅关系。
 - 错误由 `dispatch` 统一投影为 `ErrorInfo`，CLI 只决定文本与退出码。

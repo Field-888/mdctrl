@@ -76,6 +76,8 @@ impl ViewAssembler {
 
 `assemble` 在查询线程上执行，输入全部不可变。长期签名中的 `&IndexReader` 变为可选，`&HealthFindings` 在 MVP1 中不存在。MVP2 接入健康检查时，在 `ViewInputs` 增加一个诊断列表即可。
 
+命中[模型或布局缓存](document-model.md#61-缓存)时，`ViewInput.document` 和 `ViewInput.version` 仍取自本次请求的已发布观察。相对链接从本次文档所在目录解析，避免同内容的两篇文档共用错误的路径或修订号。
+
 | 变化 | 重新计算的部分 |
 | --- | --- |
 | 内容 | 模型、布局、切片 |

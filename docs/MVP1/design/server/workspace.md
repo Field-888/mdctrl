@@ -417,7 +417,9 @@ pub(crate) struct WorkspaceSnapshot {
 | `lock` | 本实例的持有者信息 |
 | `Reply.warnings` | 历史滞后、拼音未支持的提示 |
 
-`workspace.scan_updated` 在扫描状态、失败区域或清单成员变化后发布，250 ms 内合并为一次。
+按 [P7](interfaces.md#6-服务端决策与协作分工)，扫描完成、状态或失败区域变化、可见路径集合变化都会触发 `workspace.scan_updated`。新增、删除、改名和忽略规则引起的增减都按路径集合判断。即使 `documents` 数量相同，改名也要刷新文件树。
+
+分派线程从第一次变化起合并 250 ms，到期发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`。成员变化时同步更新清单的 `scan_updated_at`。client 收到事件后重新读取 `document.list`，无需依赖逐路径订阅。单纯的正文修改由 `document.changed` 通知。
 
 ## 9 异常与降级
 

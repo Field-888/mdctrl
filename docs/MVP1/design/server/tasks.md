@@ -64,24 +64,24 @@ flowchart TB
 
 | 编号 | 名称 | 模块 | 前置 | 外部依赖 | 用例 |
 | --- | --- | --- | --- | --- | --- |
-| SV-01 | 契约与工具 | `dispatch`、`util` | — | protocol、core 类型，`sha2` | A-13 |
+| SV-01 | 契约与工具 | `dispatch`、`util` | — | protocol、core 类型，`sha2`、P6 | A-13、A-16 |
 | SV-02 | 根、锁、初始化与配置 | `workspace` | SV-01 | `toml` | W-01 到 W-06、W-21 |
-| SV-03 | 分派与装配 | `assembly` | SV-01、SV-02 | transport 入口 | A-01 到 A-12、A-15 |
+| SV-03 | 分派与装配 | `assembly` | SV-01、SV-02 | transport 入口、P4、P9 | A-01 到 A-12、A-15 |
 | SV-04 | 扫描与受控读取 | `workspace`、`document` | SV-02、SV-03 | `ignore` | W-07 到 W-14、D-20、W-22（读取） |
-| SV-05 | 观察、解析与缓存 | `model`、`assembly/pipeline.rs`、`document` | SV-04 | render 解析接口 | D-01 到 D-05、D-08 到 D-18、D-21 |
-| SV-06 | View 装配与定位 | `view`、`workspace/link_target.rs` | SV-05 | render 布局接口 | V-01 到 V-11、V-13、S-12、W-22（资源探测） |
-| SV-07 | 基础历史 | `history` | SV-05 | `rusqlite`、P3 | H-01 到 H-05、H-13、D-06、D-19 |
+| SV-05 | 观察、解析与缓存 | `model`、`assembly/pipeline.rs`、`document` | SV-04 | render 解析接口、P8 | D-01 到 D-05、D-08 到 D-18、D-21 |
+| SV-06 | View 装配与定位 | `view`、`workspace/link_target.rs` | SV-05 | render 布局接口、P8 | V-01 到 V-11、V-13、S-12、D-22、W-22（资源探测） |
+| SV-07 | 基础历史 | `history` | SV-05 | `rusqlite`、P3、P6 | H-01 到 H-05、H-13、H-15、D-06、D-19 |
 | SV-08 | 历史滞后与恢复 | `history` | SV-07 | — | H-06 到 H-12、H-14、D-07 |
-| SV-09 | 中文检索微型验证 | 仓库外的临时工程 | — | `rusqlite`、`libsimple` | 验证方案步骤 1 到 4 |
-| SV-10 | 索引建库与抽取 | `index` | SV-05、SV-09 | `rusqlite`、分词扩展 | I-01、I-02、I-17、S-06 |
-| SV-11 | 中文全文检索 | `index` | SV-10 | — | S-01 到 S-10、S-18、I-12、A-08 |
-| SV-12 | 文件名查找 | `index` | SV-10 | `nucleo-matcher` | S-11、I-20 |
+| SV-09 | 中文检索微型验证 | 仓库外的临时工程 | — | `rusqlite`、`libsimple`（P1） | 步骤 1～4、步骤 6 的初测 |
+| SV-10 | 索引建库与抽取 | `index` | SV-05、SV-09 | `rusqlite`、已选分词器、P6 | I-01、I-02、I-17、S-06 |
+| SV-11 | 中文全文检索 | `index` | SV-10 | P5 | S-01 到 S-10、S-18（全文检索）、I-12、A-08 |
+| SV-12 | 文件名查找 | `index` | SV-10 | `nucleo-matcher`、P5 | S-11、S-18（文件名查找）、I-20 |
 | SV-13 | 链接图 | `index` | SV-06、SV-10 | — | S-13 到 S-17、I-21、W-22（索引） |
-| SV-14 | 监听、对账与轮询 | `workspace` | SV-04 | `notify` | W-15 到 W-20 |
-| SV-15 | 增量更新与索引任务 | `index` | SV-10、SV-13 | transport 的 Job 登记 | I-03 到 I-08、I-14 到 I-16 |
+| SV-14 | 监听、对账与轮询 | `workspace` | SV-04 | `notify`、P7 | W-15 到 W-20、W-23 |
+| SV-15 | 增量更新与索引任务 | `index` | SV-10、SV-13 | transport 的 Job 登记、P9 | I-03 到 I-08、I-14 到 I-16、I-22 |
 | SV-16 | 重建与切换 | `index` | SV-15 | — | I-09 到 I-11、I-13、I-18、I-19、V-12 |
 | SV-17 | 日志 | `logging` | SV-03 | `tracing`、`tracing-subscriber` | A-14 |
-| SV-18 | 故障恢复与端到端联调 | 全部 | 其余任务 | TUI、CLI | E-01 到 E-11 |
+| SV-18 | 故障恢复与端到端联调 | 全部 | 其余任务 | TUI、CLI、P2、P5、P7、P9 | E-01 到 E-13、S-18（三个原语联调） |
 
 ## 4 任务说明
 
@@ -102,7 +102,7 @@ flowchart TB
 ### SV-03 分派与装配
 
 - **目标**：`start_embedded` 到 `shutdown` 的完整生命周期。
-- **范围**：Bus 分派线程、`Relay`、原语目录核对、等待队列、线程登记、逆序回收和有序关闭。
+- **范围**：Bus 分派线程、跨服务事件订阅与 `Relay` 兼容路径、原语目录核对、等待队列、线程登记、逆序回收和有序关闭。
 - **非目标**：会话、请求表和订阅，这些属于 transport。
 - **完成条件**：使用测试服务时，启动、取消、超时、关闭和失败回收全部通过，`workspace.status` 可以查询。
 
@@ -146,7 +146,7 @@ flowchart TB
 - **目标**：在投入索引开发前确定分词方案。
 - **范围**：三个平台的构建与加载、离线运行、固定查询集的召回对比、初步性能数据。
 - **非目标**：正式的抽取与定位代码。验证代码不进入主仓库。
-- **完成条件**：在 Issue 中给出环境、数据和结论。不通过时按[回退条件](search-links.md#64-回退)选择方案并重新测试。
+- **完成条件**：在 Issue 中记录三平台验证结果、固定查询集召回、构建耗时、二进制增量和初步性能。未通过时按[回退条件](search-links.md#64-回退)评估替代方案，明确通过验证的分词方案后再进入 SV-10。
 
 ### SV-10 索引建库与抽取
 
@@ -211,12 +211,16 @@ flowchart TB
 
 | 条件 | 影响的任务 | 未满足时可以先做的部分 |
 | --- | --- | --- |
-| protocol 与 core 的基础类型 | 全部 | 仅 SV-09 |
-| 依赖获批（P1） | SV-01、SV-02、SV-04、SV-07、SV-09 到 SV-12、SV-14、SV-17 | 根发现、锁、状态机、分派循环 |
-| render 的 `parse`、`build_doc_model` | SV-05 | 用固定模型测试状态机和缓存 |
-| render 的 `layout`、`render_view` | SV-06 | 投影与视口选择的单元测试 |
-| `History` 构造入口（P3） | SV-07 | schema、打开与损坏处理 |
-| transport 的入口与 Job 登记 | SV-03、SV-15 | 用内存替身实现 `EventSink` 与 `JobSink` |
+| protocol 与 core 的基础类型 | 除 SV-09 外的各任务 | 独立执行 SV-09 |
+| 基础依赖与分词器选型（P1） | 按[依赖表](README.md#6-依赖选型与引入顺序)涉及的模块分批确认 | 先做只用标准库的根发现、锁、状态机与分派循环。SV-09 的独立验证不依赖正式集成 |
+| `request_wait` 完整回复（P2） | SV-18 的 CLI 契约测试 | 直接验证 `ReplySink` 保留业务错误和警告 |
+| `History::new()` 与 `Default`（P3） | SV-07 | schema、打开与损坏处理 |
+| Bus 跨服务订阅（P4） | SV-03 | 现行前缀规则下使用 `Relay` |
+| protocol 拼音警告码（P5） | SV-11、SV-12、SV-18 | 原文匹配与排序，待常量导出后接入警告 |
+| protocol 时间转换（P6） | SV-01、SV-07、SV-10 | 固定时钟与数据库整数夹具 |
+| 清单成员变化通知（P7） | SV-14、SV-18 | 先验证事件合并与清单快照，联调时核对文件树 |
+| render 解析、布局与缓存键（P8） | SV-05、SV-06 | 用固定模型验证状态机，内部 `ModelKey` 可独立实现 |
+| transport 入口、Job 登记与取消（P9） | SV-03、SV-15、SV-18 | 用内存替身实现 `EventSink` 与 `JobSink` |
 | TUI 与 CLI | SV-18 | 直接通过 `EmbeddedClient` 运行集成测试 |
 
-P1 与 P3 的内容见[待确认事项](interfaces.md#6-待确认事项)。P2 只影响 CLI 的警告输出，不阻塞本表任务。
+各项决策、协作方和用例见[服务端决策与协作分工](interfaces.md#6-服务端决策与协作分工)。
