@@ -97,10 +97,10 @@ pub(crate) enum JobOutcome {
 | 原语 | 请求 → 回复 | 读取的数据 | 等待 | 主要错误 | 设计 |
 | --- | --- | --- | --- | --- | --- |
 | `workspace.status` | 空 → `WorkspaceStatus` | 已发布清单、扫描摘要、配置摘要 | 否 | `internal` | [workspace](workspace.md#8-已发布清单与状态) |
-| `document.list` | `DocumentListRequest` → `DocumentListReply` | 已发布清单 | 否 | `path.rejected`、`protocol.limit_exceeded` | 文档查询（`document-model.md`） |
+| `document.list` | `DocumentListRequest` → `DocumentListReply` | 已发布清单 | 否 | `path.rejected`、`protocol.limit_exceeded` | [文档查询](document-model.md#7-查询) |
 | `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
 | `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
-| `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | 视图（`view.md`） |
+| `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | [视图](view.md) |
 | `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found` | 链接图（`search-links.md`） |
 | `document.backlinks` | 路径与分页 → `DocumentBacklinks` | 索引快照 | 否 | 同上 | 同上 |
 | `search.query` | `SearchQueryRequest` → `SearchQueryReply` | 索引快照 | 否 | `index.unavailable`、`path.rejected`、`protocol.limit_exceeded` | 全文检索（`search-links.md`） |
@@ -117,7 +117,7 @@ pub(crate) enum JobOutcome {
 
 | topic | scope | 发布时机 | MVP1 的补充说明 |
 | --- | --- | --- | --- |
-| `document.changed` | `document(path)` | 新观察发布后 | 初扫首次发现也会发布，`reason` 为 `created` 或与历史比较后的结果 |
+| `document.changed` | `document(path)` | 新观察发布后 | 本次启动中首次出现、且内容与历史记录一致的文档不发布，见[发布规则](document-model.md#43-是否发布-documentchanged) |
 | `workspace.scan_updated` | `workspace` | 扫描完成、覆盖变化 | 清单成员变化时也发布，250 ms 内合并，见提议 P7 |
 | `workspace.config_changed` | `workspace` | 配置热加载生效后 | `sections` 只列出有变化的分区 |
 | `index.updated` | `workspace` | 索引批次提交、重建切换完成、权重变化 | — |
@@ -160,7 +160,7 @@ pub(crate) enum JobOutcome {
 | `parse`、`build_doc_model`、`layout`、`render_view` | render | 模型、布局、View | 无法开始 | 已确认 |
 | `DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` | render | 跨线程共享 `Arc` | 必须满足，用编译期断言检查 | 长期设计未写明，请在 #14 中注明 |
 | 宽度与断行夹具 | render | 定位一致性测试 | 使用自建夹具 | 待 #14 提供 |
-| `media` 占位 | server 内 media | MVP1 不调用，见媒体处理（`view.md`） | — | 已对齐长期降级规则 |
+| `media` 占位 | server 内 media | MVP1 不调用，见[媒体处理](view.md#6-媒体与诊断) | — | 已对齐长期降级规则 |
 
 ### 4.2 clients
 
@@ -179,15 +179,15 @@ pub(crate) enum JobOutcome {
 | `WorkspaceHandle::snapshot` | workspace → document、view、index | 已发布清单、覆盖与配置的不可变快照 | 分派线程创建，`Arc` 可传给任意线程 | [清单](workspace.md#8-已发布清单与状态) |
 | `WorkspaceHandle::resolve`、`read` | workspace → assembly、index | 路径边界校验与受控读取 | io | [路径与读取](workspace.md#7-路径与受控读取) |
 | `Fs` | workspace → 测试 | 文件系统替身 | 任意 | 同上 |
-| `PathSlots` | model → assembly | 每路径的当前目标与解析槽 | 分派线程 | 状态机（`document-model.md`） |
-| `ModelCache` | model → document、view、index | DocModel 与 DocLayout 缓存 | 任意 | 缓存（`document-model.md`） |
+| `PathSlots` | model → assembly | 每路径的当前目标与解析槽 | 分派线程 | [状态机](document-model.md#4-发布时序) |
+| `ModelCache` | model → document、view、index | DocModel 与 DocLayout 缓存 | 任意 | [缓存](document-model.md#6-缓存与限制) |
 | `ModelRequester` | assembly → index | 索引线程请求指定指纹的模型 | 索引线程阻塞等待 | 索引输入（`index.md`） |
-| `ViewAssembler::assemble` | view → document | 生成 protocol `View` | query | 视图（`view.md`） |
+| `ViewAssembler::assemble` | view → document | 生成 protocol `View` | query | [视图](view.md#2-调用流程) |
 | `HistoryHandle::observe` | history → assembly | 提交观察，结果经消息返回 | 分派线程发送 | 历史（`history.md`） |
 | `IndexHandle::{reader, status, submit}` | index → document、view、search 服务 | 读快照、状态、任务提交 | 任意 | 索引（`index.md`） |
 | `Clock`、`IdSource` | util → 全部 | 可替换的时间与标识 | 任意 | 测试注入固定值 |
 
-长期设计中 `ViewAssembler` 接收 `&IndexReader` 与 `&HealthFindings`。MVP1 改为可选的读取上下文，没有索引或健康检查时也能生成 View，见链接与锚点（`view.md`）。
+长期设计中 `ViewAssembler` 接收 `&IndexReader` 与 `&HealthFindings`。MVP1 改为可选的读取上下文，没有索引或健康检查时也能生成 View，见[链接与锚点](view.md#5-链接与锚点)。
 
 ## 6 待确认事项
 

@@ -6,7 +6,7 @@
 
 **负责人**：ylgd0915
 
-**相关文档**：[server 阶段设计](README.md) · [装配与关闭](assembly.md) · 文档与模型（`document-model.md`） · [长期工作区设计](../../../crates/mdctrl-server/workspace.md) · [core 工作区](../../../crates/mdctrl-core/workspace.md)
+**相关文档**：[server 阶段设计](README.md) · [装配与关闭](assembly.md) · [文档与模型](document-model.md) · [长期工作区设计](../../../crates/mdctrl-server/workspace.md) · [core 工作区](../../../crates/mdctrl-core/workspace.md)
 
 **目录**
 
@@ -36,6 +36,7 @@ src/workspace/
   fs.rs           Fs trait 与标准实现
   path.rs         ResolvedPath、边界校验
   read.rs         受控读取
+  link_target.rs  链接目标解析，供 view 与 index 共用
   rules.rs        include、exclude、忽略规则、硬排除
   scan.rs         枚举与差分
   watch.rs        监听线程与提示合并
@@ -369,7 +370,7 @@ pub(crate) enum ReadOutcome {
 | Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Unstable`。累计 2 s 后返回 `Unreadable`，原因为 `permission_denied` |
 | 其他 I/O 错误 | `Unknown`，原因为 `read_failed` |
 
-读取在 `mdctrl-io` 线程执行，结果以消息送回分派线程。之后的处理见发布时序（`document-model.md`）。
+读取在 `mdctrl-io` 线程执行，结果以消息送回分派线程。之后的处理见[发布时序](document-model.md#4-发布时序)。
 
 ## 8 已发布清单与状态
 
