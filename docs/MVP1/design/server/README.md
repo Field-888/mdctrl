@@ -121,8 +121,8 @@ crates/mdctrl-server/src/
 
 | 文档 | 内容 |
 | --- | --- |
-| `assembly.md` | 公共入口、启动与关闭、线程、分派、日志 |
-| `interfaces.md` | 对外提供、需要他人提供和 crate 内部的接口 |
+| [`assembly.md`](assembly.md) | 公共入口、启动与关闭、线程、分派、日志 |
+| [`interfaces.md`](interfaces.md) | 对外提供、需要他人提供和 crate 内部的接口 |
 | `workspace.md` | 根、初始化、锁、配置、扫描、监听、路径安全 |
 | `document-model.md` | 读取、版本、发布时序、解析调度与缓存、`document.*` 查询 |
 | `view.md` | 布局、视口、定位、链接与投影 |
@@ -136,8 +136,8 @@ crates/mdctrl-server/src/
 
 | 决策 | 理由 | 详见 |
 | --- | --- | --- |
-| core Bus 只在一个分派线程上使用，处理器不等待其他线程 | Bus 是同步单线程模型。等待解析的请求挂起后由结果消息唤醒，避免结果回不来 | `assembly.md` |
-| 每个命名空间由自己的服务注册事件处理器，再转交给其他模块的队列 | core 要求注册键以 `ServiceId` 为前缀，这样不需要绕过校验 | `assembly.md` |
+| core Bus 只在一个分派线程上使用，处理器不等待其他线程 | Bus 是同步单线程模型。等待解析的请求挂起后由结果消息唤醒，避免结果回不来 | [`assembly.md`](assembly.md) |
+| 每个命名空间由自己的服务注册事件处理器，再转交给其他模块的队列 | core 要求注册键以 `ServiceId` 为前缀，这样不需要绕过校验 | [`assembly.md`](assembly.md) |
 | 解析完成到发布之间等待历史提交，最长 1 s | 正常情况下事件能如实携带 `synced`，历史库变慢时按 `lagged` 发布，阅读不受阻 | `document-model.md`、`history.md` |
 | View 的链接目标由工作区清单判断，索引只补充跨文档锚点 | 没有索引也能阅读和跳转 | `view.md` |
 | 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | `index.md` |
@@ -181,6 +181,6 @@ crates/mdctrl-server/src/
 
 协作边界：
 
-- 协议 DTO 只在 `mdctrl-protocol` 定义，领域规则只在 `mdctrl-core` 定义，解析、布局与宽度规则只在 `mdctrl-render` 定义。本设计需要它们补充的内容列在 `interfaces.md`，以提议形式提出。
+- 协议 DTO 只在 `mdctrl-protocol` 定义，领域规则只在 `mdctrl-core` 定义，解析、布局与宽度规则只在 `mdctrl-render` 定义。本设计需要它们补充的内容列在 [`interfaces.md`](interfaces.md#4-需要其他方向提供的接口)，以提议形式提出。
 - transport 负责会话、请求表、Job 表与事件投递，policy 负责授权。server 核心不感知订阅关系。
 - 错误由 `dispatch` 统一投影为 `ErrorInfo`，CLI 只决定文本与退出码。

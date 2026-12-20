@@ -1,0 +1,531 @@
+# 装配、启动与关闭
+
+> 文档状态：草案 · 最后复核：2026-12-20
+
+> 说明 embedded server 的公共入口、服务注册、线程与分派规则、启动与关闭顺序，以及日志。
+
+**负责人**：ylgd0915
+
+**相关文档**：[server 阶段设计](README.md) · [跨模块接口](interfaces.md) · [core Bus](../../../crates/mdctrl-core/bus.md) · [长期启动与关闭设计](../../../crates/mdctrl-server/README.md#启动与关闭) · [长期日志设计](../../../crates/mdctrl-server/logging.md)
+
+**目录**
+
+- [1 源码文件](#1-源码文件)
+- [2 公共入口](#2-公共入口)
+- [3 启动](#3-启动)
+- [4 线程与通道](#4-线程与通道)
+- [5 分派](#5-分派)
+- [6 服务、原语目录与事件](#6-服务原语目录与事件)
+- [7 错误投影](#7-错误投影)
+- [8 关闭](#8-关闭)
+- [9 日志](#9-日志)
+- [10 实现顺序与验证](#10-实现顺序与验证)
+
+本文的 Rust 代码均为拟议类型，用来固定字段与语义，实现时可以调整可见性和派生。
+
+## 1 源码文件
+
+```text
+src/lib.rs               再导出公共入口
+src/dispatch/
+  mod.rs                 ServerCore、CoreMessage
+  context.rs             DispatchContext、CancelToken、JobTicket
+  output.rs              DispatchOutput、QueryOutput、QueryTask
+  event.rs               ServerEvent、EventSink
+  error.rs               ServerError、ReportError、report_to_error_info
+src/assembly/
+  mod.rs                 start_embedded、init_workspace
+  options.rs             ServerOptions、InitOptions、InitReport、InitItem
+  start.rs               启动阶段与逆序回收
+  runtime.rs             分派循环、后续任务队列、定时器
+  pipeline.rs            读取、解析、历史、发布的串接
+  catalog.rs             原语目录、路由表、一致性检查
+  relay.rs               事件转交
+  threads.rs             线程登记与停止
+  shutdown.rs            ServerHandle 与关闭阶段
+src/logging/
+  mod.rs layer.rs writer.rs rotate.rs redact.rs
+```
+
+## 2 公共入口
+
+crate 根导出 `init_workspace`、`start_embedded`、`ServerHandle`、`EmbeddedClient`、选项与报告类型，以及错误投影函数。导出边界和“可服务即可握手”的语义已在 [#18](https://github.com/Field-888/mdctrl/issues/18#issuecomment-7882773718) 确认，字段由本文细化，与 clients 设计中的草案一致。
+
+```rust
+#[derive(Clone, Debug)]
+pub struct InitOptions {
+    /// Explicit workspace directory. Takes precedence over `cwd`.
+    pub root_hint: Option<PathBuf>,
+    pub cwd: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerOptions {
+    pub root_hint: Option<PathBuf>,
+    /// Start point of the upward root search.
+    pub cwd: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct InitReport {
+    pub state: WorkspaceState,
+    pub workspace_id: WorkspaceId,
+    pub schema_version: WorkspaceSchemaVersion,
+    pub created: Vec<InitItem>,
+    pub skipped: Vec<InitItem>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InitItem {
+    LocalStateDir,
+    LocalConfig,
+    MetaFile,
+    SharedConfig,
+    GitIgnore,
+}
+
+pub fn init_workspace(options: InitOptions) -> Result<InitReport, ErrorReport>;
+
+pub fn start_embedded(
+    options: ServerOptions,
+) -> Result<(ServerHandle, EmbeddedClient), ErrorReport>;
+
+impl ServerHandle {
+    pub fn workspace_id(&self) -> &WorkspaceId;
+    pub fn shutdown(self) -> Result<(), ErrorReport>;
+}
+
+pub fn report_to_error_info(report: &ErrorReport) -> ErrorInfo;
+```
+
+| 项 | 约定 |
+| --- | --- |
+| `root_hint` | init 时是要创建工作区的目录，start 时是查找起点。两者都先规范化为绝对路径，目录不存在返回 `workspace.not_found` |
+| `cwd` | 没有 `root_hint` 时使用。CLI 打开工作区外的文件时，可以把它设为该文件的父目录 |
+| `InitReport` | 只描述本次做了什么，不含绝对路径。CLI 负责转换成文本或 JSON，字段值使用 `snake_case` |
+| `ServerHandle` | 持有工作区锁、分派入口、线程登记和 transport 句柄。它是工作区的唯一所有者 |
+| `EmbeddedClient` | 由 transport 实现，只持有通道。关闭或丢弃它只结束会话，不释放工作区锁 |
+| `shutdown` | 正常退出必须调用。`Drop` 执行同一流程作为保护，失败时只能写日志 |
+
+`init_workspace` 在调用线程上同步执行，结束时释放锁，不创建 Bus、线程和会话。步骤见工作区初始化（`workspace.md`）。
+
+## 3 启动
+
+### 3.1 顺序
+
+```mermaid
+sequenceDiagram
+  participant C as 调用线程
+  participant D as 分派线程
+  participant B as 后台线程
+  participant T as transport
+  C->>C: 1 发现根，取得独占锁，写 server.json
+  C->>C: 2 加载配置，检查 meta.toml，按需补全
+  C->>B: 3 启动日志线程
+  C->>C: 4 打开 history.db 与 index.db
+  C->>D: 5 启动分派线程并移交 StartupBundle
+  D->>D: 6 构造 Bus，注册服务，核对原语目录
+  D->>B: 7 启动 history、index、io、parse、query 线程
+  D->>B: 8 建立监听，失败则登记轮询
+  D->>B: 9 启动初扫
+  D-->>C: 10 Ready
+  C->>T: 11 创建 transport 并接上事件出口
+  T-->>C: EmbeddedClient（Handshaking）
+```
+
+`start_embedded` 在第 11 步后返回，不等待初扫和索引。此时已经满足握手条件：根可服务、持久状态已恢复、处理器已注册、监听或轮询已经安排。
+
+| 阶段 | 失败时的结果 |
+| --- | --- |
+| 1 根与锁 | `workspace.not_found`、`workspace.locked`、`workspace.not_writable` |
+| 2 配置与状态 | `workspace.config_invalid`、`workspace.config_forbidden`、`workspace.schema_unsupported`、`workspace.state_invalid` |
+| 3 日志 | 不影响启动，见[第 9 节](#9-日志) |
+| 4 历史库 | 损坏时隔离并新建空库。连新库也建不了时以 `Lagged` 状态继续启动，阅读可用 |
+| 4 索引库 | 任何失败都不影响启动，状态为 `Missing` 或 `Error`，随后自动重建 |
+| 6 注册与目录 | 属于程序缺陷，返回 `internal` 并退出 |
+| 8 监听 | 改用轮询，不影响启动 |
+| 11 transport | 返回其错误并回收全部资源 |
+
+### 3.2 逆序回收
+
+启动过程把已取得的资源登记到 `StartupGuard`，失败时按相反顺序释放，成功后整体移交给 `ServerHandle`。
+
+```rust
+struct StartupBundle {
+    workspace: OpenedWorkspace,        // root, lock guard stays with the caller
+    history: HistoryDatabase,          // opened or degraded
+    index: IndexDatabase,              // opened, missing or damaged
+    clock: Arc<dyn Clock>,
+    ids: Arc<IdSource>,
+    inbox: Receiver<CoreMessage>,
+    ready: SyncSender<Result<ReadyInfo, ErrorReport>>,
+}
+```
+
+锁守卫始终留在调用线程，最后才释放。Bus 不满足 `Send`，所以必须在分派线程上构造。`StartupBundle` 的字段都满足 `Send`。分派线程在发送 `Ready` 前失败时，先停止自己启动的线程，再把错误交回调用线程。
+
+## 4 线程与通道
+
+| 线程 | 数量 | 工作 | 输入队列 |
+| --- | --- | --- | --- |
+| `mdctrl-dispatch` | 1 | 持有 Bus、已发布清单、路径状态、定时器 | `CoreMessage`，容量 1024 |
+| `mdctrl-scan` | 1 | 枚举目录、应用忽略规则、对账 | 容量 4 |
+| `mdctrl-io` | 2 | 读取文件、计算指纹、校验边界 | 交互与后台两级，后台在途上限 256 个且合计不超过 64 MiB |
+| `mdctrl-parse-N` | 1–4 | 解析、构建 DocModel、抽取元数据 | 交互与后台两级，后台在途上限 64 个 |
+| `mdctrl-query` | 2 | 布局、切片、SQLite 只读查询 | 容量 64 |
+| `mdctrl-watch` | 1 | 接收系统事件，按路径合并 | 路径集合上限 8192，超出记为溢出 |
+| `mdctrl-history` | 1 | 独占 `history.db` 写连接 | 容量 1024 |
+| `mdctrl-index` | 1 | 独占 `index.db` 写连接 | 容量 256，脏路径按集合合并 |
+| `mdctrl-log` | 1 | 写日志文件 | 容量 4096 |
+
+解析线程数为 `available_parallelism − 1`，限制在 1 到 4。其余数值是初始常量，集中定义在 `assembly/threads.rs`，联调后可按实测调整。
+
+死锁由一条规则排除：**分派线程从不阻塞在发送上，其他线程可以阻塞在向分派线程的发送上。** 分派线程使用 `try_send`，目标队列满时把任务留在本地待发队列，收到该线程的完成消息后再补发。工作线程之间不直接通信。
+
+索引线程等待模型时阻塞的是自己，分派线程不等待索引线程，所以不会形成环。
+
+## 5 分派
+
+### 5.1 消息循环
+
+```rust
+pub(crate) enum CoreMessage {
+    Request(RequestMessage),
+    CancelRequest { session_id: SessionId, request_id: RequestId },
+    CloseSession(SessionId),
+    AttachEvents(Box<dyn EventSink>),
+    Worker(WorkerMessage),
+    Shutdown,
+}
+
+fn run(mut runtime: Runtime) {
+    while runtime.is_running() {
+        match runtime.inbox.recv_timeout(runtime.timers.until_next()) {
+            Ok(message) => runtime.handle(message),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => runtime.begin_drain(),
+        }
+        runtime.fire_due_timers();
+        runtime.run_follow_ups();
+        runtime.log_bus_diagnostics();
+    }
+}
+```
+
+`WorkerMessage` 携带扫描批次、读取结果、解析结果、历史提交结果、索引事件、模型请求与线程停止通知。每条消息都带有启动任务时的输入版本，由状态所有者复核后才采用。
+
+`run_follow_ups` 逐条取出后续任务并作为新的 Bus 命令分派。执行中产生的新任务排到队尾，单轮最多处理 256 条，剩余的留到下一轮，避免长时间不接收请求。
+
+### 5.2 查询不等待
+
+Bus 的查询处理器必须同步返回，而 `document.view` 可能要等解析，检索要读 SQLite。因此处理器返回的是一个计划：
+
+```rust
+pub(crate) enum QueryOutput<T> {
+    /// Answered from the published snapshot.
+    Ready(Answer<T>),
+    /// Runs on a query thread with captured immutable inputs.
+    Run(QueryTask<T>),
+    /// Parked until the path is stable and, if requested, its model is loaded.
+    WaitForPath { path: DocumentPath, need_model: bool, resume: Resume<T> },
+}
+
+pub(crate) struct Answer<T> {
+    pub value: T,
+    pub warnings: Vec<Warning>,
+}
+
+pub(crate) type QueryTask<T> =
+    Box<dyn FnOnce(&QueryContext) -> Result<Answer<T>, ErrorReport> + Send>;
+
+pub(crate) type Resume<T> =
+    Box<dyn FnOnce(PathReady) -> Result<QueryTask<T>, ErrorReport>>;
+```
+
+- `Ready` 用于 `document.list`、`document.metadata`、`workspace.status` 和 `index.status`。
+- `Run` 用于检索、查找与链接图。
+- `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。
+
+`QueryContext` 提供截止时间、取消标记和只读连接。任务在开始前、布局前后和每条 SQL 之间检查两者。正在执行的 SQL 由分派线程的定时器通过 SQLite 中断句柄打断。到期返回 `runtime.timeout`，取消返回 `runtime.cancelled`。
+
+### 5.3 命令
+
+命令处理器只做两类事情：修改分派线程持有的状态，或者把工作放进其他线程的队列。Job 命令登记任务后立即返回 `Accepted`。
+
+| 内部命令 | 发起时机 | 处理 |
+| --- | --- | --- |
+| `workspace.reconcile` | 监听溢出、轮询到期、忽略规则或配置变化 | 合并为一次待执行的对账 |
+| `history.observe` | 解析完成并复核通过 | 把观察交给历史线程 |
+| `history.observe_view` | `document.view` 成功 | 更新最近观察，按路径合并 |
+| `history.replay_lagged` | 有滞后观察，定时触发 | 请求历史线程补记 |
+| `index.enqueue` | 文档发布、扫描结束、配置变化 | 把路径并入脏集合 |
+
+### 5.4 ServerCore
+
+transport 只看到 `ServerCore`，不接触 Bus 和领域模块：
+
+```rust
+#[derive(Clone)]
+pub(crate) struct ServerCore { /* inbox sender, catalog, ids */ }
+
+impl ServerCore {
+    pub(crate) fn catalog(&self) -> Arc<PrimitiveRegistry>;
+    pub(crate) fn workspace_info(&self) -> WorkspaceInfo;
+    pub(crate) fn limits(&self) -> RuntimeLimits;
+    pub(crate) fn next_job_id(&self) -> JobId;
+    pub(crate) fn attach_events(&self, sink: Box<dyn EventSink>) -> Result<(), DispatchError>;
+    /// Never blocks. The reply always arrives through `sink` after `Ok(())`.
+    pub(crate) fn dispatch(
+        &self,
+        request: WireRequest,
+        context: DispatchContext,
+        sink: Box<dyn ReplySink>,
+    ) -> Result<(), DispatchError>;
+    pub(crate) fn cancel(&self, session_id: SessionId, request_id: RequestId);
+    pub(crate) fn close_session(&self, session_id: SessionId);
+}
+
+pub(crate) struct DispatchContext {
+    pub session_id: SessionId,
+    pub request_id: RequestId,
+    pub principal: Principal,
+    pub deadline: Instant,
+    /// Present only for `Execution::Job` primitives.
+    pub job: Option<JobTicket>,
+}
+
+pub(crate) trait ReplySink: Send {
+    fn complete(self: Box<Self>, reply: Reply<Value>);
+}
+
+pub(crate) enum DispatchError {
+    Overloaded,
+    Closed,
+}
+```
+
+`dispatch` 在返回 `Ok(())` 后恰好调用一次 `complete`。请求被取消、超时或进入关闭时也会调用，内容为对应错误。`RequestMessage` 被丢弃时，其守卫以 `internal` 完成回复，避免 client 一直等待。
+
+分派线程按截止时间返回 `runtime.timeout`。transport 不需要另设服务端计时器，只处理通道断开。
+
+### 5.5 异常
+
+单篇文档解析中的 panic 在解析线程捕获，按解析失败处理。历史或索引线程 panic 后该线程标记为失效：历史进入持续 `Lagged`，索引进入 `Error`，阅读继续。分派线程 panic 意味着内存状态不可信，守卫会关闭通道并触发排空，不尝试继续服务。
+
+## 6 服务、原语目录与事件
+
+### 6.1 逻辑服务
+
+core 规定 `ServiceId` 唯一，且每个命令、查询与事件键都必须以 `ServiceId` 加 `.` 开头。长期模块表中 index 模块处理 `search.*`，多个模块订阅 `document.changed`，按模块直接注册会触发 `NamespaceConflict`。本阶段按命名空间注册服务，一个模块可以提供多个服务：
+
+| `ServiceId` | 所在模块 | 查询 | 命令 | 事件处理器 |
+| --- | --- | --- | --- | --- |
+| `workspace` | workspace | `workspace.status` | `workspace.reconcile` | `workspace.config_changed`、`workspace.scan_updated` |
+| `document` | document | `document.list`、`document.metadata`、`document.outline`、`document.view`、`document.links`、`document.backlinks` | — | `document.changed` |
+| `history` | history | — | `history.observe`、`history.observe_view`、`history.replay_lagged` | `history.changed` |
+| `index` | index | `index.status` | `index.update`、`index.rebuild`、`index.enqueue` | `index.updated`、`index.failed` |
+| `search` | index | `search.query`、`search.find` | — | — |
+
+`search` 服务与 `index` 服务持有同一个 `IndexHandle`，读取同一份已发布快照。
+
+### 6.2 事件转交
+
+同一服务对同一 topic 只能注册一个处理器。因此事件所属的服务注册一个转交处理器，由 assembly 在构造时注入接收方：
+
+```rust
+pub(crate) struct Relay<E> {
+    sinks: Vec<Box<dyn Fn(&E)>>,
+}
+
+impl<E: BusEvent> EventHandler<E> for Relay<E> {
+    fn handle(&self, event: &E) {
+        for sink in &self.sinks {
+            sink(event);
+        }
+    }
+}
+```
+
+接收方只允许两种动作：把后续任务放进 `FollowUpQueue`，或把 `ServerEvent` 交给 `EventSink`。接收方拿不到 Bus，所以无法递归分派。发布不受命名空间限制，workspace 可以合法发布 `document.changed`。
+
+| 事件 | 发布方 | 转交给 |
+| --- | --- | --- |
+| `workspace.config_changed` | workspace | 索引、日志、`EventSink` |
+| `workspace.scan_updated` | workspace | 索引、`EventSink` |
+| `document.changed` | workspace | 索引、`EventSink` |
+| `history.changed` | history | `EventSink` |
+| `index.updated`、`index.failed` | index | `EventSink` |
+
+这个方案完全遵守现有注册规则。core 文档同时写了“不同 Service 可各自订阅同一 topic”和“事件键必须带本服务前缀”，两句不能同时成立，已列入[待确认事项](interfaces.md#6-待确认事项)，不阻塞编码。
+
+### 6.3 EventSink
+
+```rust
+pub(crate) trait EventSink: Send {
+    /// Must not block and must not call back into `ServerCore`.
+    fn publish(&self, event: ServerEvent);
+}
+
+pub(crate) struct ServerEvent {
+    pub topic: EventTopic,
+    pub scope: EventScope,
+    pub payload: Value,
+}
+```
+
+`ServerEvent` 的载荷已经是 protocol DTO 的编码结果。transport 负责按订阅过滤、合并和排队，也负责 `runtime.*` 事件。事件在状态提交后才发布，顺序与提交顺序一致。attach 之前产生的事件直接丢弃，client 在订阅后读取当前快照即可。
+
+### 6.4 原语目录与路由
+
+启动时由每个服务提供 `ServiceSpec`，其中包含描述符、路由和注册函数：
+
+```rust
+pub(crate) trait Route {
+    fn call(&self, bus: &mut Bus, message: RequestMessage) -> Dispatched;
+}
+
+pub(crate) struct ProtocolQuery<P: Primitive> {
+    id: QueryId,
+    pub payload: P::Request,
+    pub context: RequestScope,
+}
+
+impl<P: Primitive + 'static> BusQuery for ProtocolQuery<P> {
+    type Output = QueryOutput<P::Reply>;
+    fn id(&self) -> QueryId {
+        self.id.clone()
+    }
+}
+```
+
+`Route` 由泛型 `QueryRoute<P>` 和 `JobRoute<P>` 实现，完成解码、分派和编码。编码时校验载荷，序列化后超过 `max_message_bytes` 返回 `protocol.limit_exceeded`。
+
+启动检查要求下面三个集合一致，不一致时启动失败并在错误中列出差异：
+
+1. protocol 域模块 `descriptors()` 中属于 MVP1 的 12 个服务原语；
+2. 路由表的键；
+3. 各服务注册到 Bus 的协议键，由注册包装记录。
+
+MVP1 的 12 个服务原语是 `workspace.status`、六个 `document.*`、两个 `search.*` 和三个 `index.*`。其他域的描述符不进入目录，握手时请求它们会得到 `protocol.unsupported_primitive`。
+
+`runtime.*` 控制原语的描述符也进入目录，供 `runtime.catalog` 和 policy 使用，但没有路由，由 transport 直接处理。transport 若把它们送进 `dispatch`，返回 `protocol.unsupported_primitive`。
+
+## 7 错误投影
+
+```rust
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ServerError {
+    #[error("request timed out")]
+    Timeout,
+    #[error("request was cancelled")]
+    Cancelled,
+    #[error("session is closed")]
+    SessionClosed,
+    #[error("index is unavailable")]
+    IndexUnavailable { state: IndexState },
+    #[error("an index task is already running")]
+    IndexBusy { kind: IndexTaskKind, job_id: JobId },
+    #[error("index task failed: {reason}")]
+    IndexFailed { reason: String },
+    #[error("limit exceeded: {kind:?}")]
+    LimitExceeded { kind: LimitKind },
+    #[error("invalid message: {reason}")]
+    InvalidMessage { reason: String },
+    #[error("internal error")]
+    Internal { #[source] source: BoxedSource },
+}
+```
+
+`ServerError` 实现 `CoreError`，错误码依次为 `runtime.timeout`、`runtime.cancelled`、`runtime.session_closed`、`index.unavailable`、`index.busy`、`index.failed`、`protocol.limit_exceeded`、`protocol.invalid_message` 和 `internal`。领域错误继续使用 core 的 `WorkspaceError`、`DocumentError` 与 `HistoryError`。
+
+处理器调用 core 时会得到 `ErrorReport`，而 Bus 只接受 `BusError`。`ReportError(ErrorReport)` 实现 `CoreError`，`code()` 与 `details()` 取第一条，其余条目写入 `details.related`，再用 `BusError::handler` 包装。这样经过 Bus 后信息不丢失。
+
+`report_to_error_info` 是唯一的投影实现，transport 和 CLI 都使用它：
+
+| 字段 | 来源 |
+| --- | --- |
+| `code` | 第一条错误的 `code()` |
+| `message` | 英文 `Display` 文本，先经脱敏替换绝对路径 |
+| `retryable` | `dispatch/error.rs` 中按 protocol 错误表编写的函数，未列出的错误码为 `false` |
+| `details` | 第一条错误的 `details()`，其余错误按顺序进入 `related` |
+| `hint` | 少数可操作的错误提供，例如 `workspace.not_found` 提示运行 `mdctrl init` |
+
+`source` 链只进日志。警告与错误相互独立，成功和失败的回复都可以携带 `warnings`。
+
+## 8 关闭
+
+### 8.1 顺序
+
+```mermaid
+sequenceDiagram
+  participant H as ServerHandle
+  participant T as transport
+  participant D as 分派线程
+  participant B as 后台线程
+  H->>T: 停止接入，发送 runtime.session_closing
+  H->>D: Shutdown
+  D->>D: 拒绝新请求，以错误结束等待中的请求
+  D->>B: 取消扫描、解析、查询与索引任务
+  B-->>D: 各线程到达安全点后报告停止
+  D->>B: 历史线程提交已接受的观察后停止
+  D-->>H: 分派线程退出，Bus 释放
+  H->>T: 关闭通道并等待线程
+  H->>H: 删除 server.json，排空日志
+  H->>H: 最后释放工作区锁
+```
+
+- server.json 先改为 `draining`，成功关闭后删除。
+- 分派线程在排空期间继续接收工作线程的消息，直到所有线程都报告停止。否则阻塞在发送上的线程无法退出。
+- 等待中的请求返回 `runtime.session_closed`，已完成但未发出的回复由 transport 尽力投递。
+- 写数据库的线程依次完成当前事务、关闭连接、报告停止。索引任务在安全点取消，不安装候选库。
+- 正在运行的解析无法中断，但大小和节点数有上限，等待即可。
+
+### 8.2 超时与异常
+
+`shutdown` 的总等待上限为 30 s。到期仍有线程未停止时：
+
+1. 记录线程名和当前任务类型；
+2. 不关闭该线程使用的数据库，不删除 `server.json`；
+3. 锁文件句柄转为进程生命周期持有，直到进程退出才由系统释放；
+4. 返回 `internal`，`details` 列出未停止的线程名。
+
+取消信号不能证明线程已经停止写入，所以不能提前释放锁。
+
+| 情形 | 处理 |
+| --- | --- |
+| client 关闭或被丢弃 | transport 调用 `close_session`，该会话的请求与 Job 取消，server 继续持锁直到 `shutdown` |
+| CLI 提前返回或 panic | `ServerHandle::drop` 执行同样的关闭流程 |
+| 分派线程异常退出 | 调用方从通道断开得知。`shutdown` 等待其余线程停止，再释放锁 |
+| 进程被终止 | 操作系统释放锁，下次启动按各库的恢复规则处理 |
+
+## 9 日志
+
+文件名、轮转大小、保留天数、字段与脱敏规则直接采用[长期日志设计](../../../crates/mdctrl-server/logging.md)。本节只写 MVP1 的实现方式。
+
+```rust
+pub(crate) struct LogHandle { /* sender, dropped counter, reload handle */ }
+
+pub(crate) fn install(buffer: usize) -> LogHandle;
+impl LogHandle {
+    pub(crate) fn open(&self, dir: &Path, config: &LoggingConfig, instance: &InstanceId);
+    pub(crate) fn reload(&self, config: &LoggingConfig);
+    pub(crate) fn discard(&self);
+    pub(crate) fn flush_and_stop(&self, timeout: Duration) -> bool;
+}
+```
+
+- `tracing` 的全局订阅者每个进程只能安装一次。`install` 使用 `OnceLock` 保证幂等，订阅者把事件写给当前实例的队列，没有实例时丢弃。同一进程先后启动两次 server 可以正常切换文件。宿主已经安装了其他订阅者时不再安装，server 不写日志文件，也不报错。
+- 取锁前的事件进入 256 条的内存缓冲。取锁成功后 `open` 写出缓冲，失败则 `discard`。因此不会有两个进程同时写同一个日志文件。
+- 事件在投递前完成字段过滤和格式化，队列里不保存正文。绝对路径、查询串和 frontmatter 值不允许作为字段，脱敏函数再处理 `message` 与 `source` 文本。
+- 队列满时丢弃新事件并计数，恢复后写一条 `logging.dropped`。磁盘不可写时停止写入，每 60 s 重试一次。日志故障不改变请求结果。
+- server 在任何情况下都不写 stdout 和 stderr，终端属于 TUI 和 CLI。
+
+## 10 实现顺序与验证
+
+1. `dispatch` 契约类型与错误投影，用固定错误值测试每个错误码的 `retryable` 和 `related`。
+2. `assembly/catalog.rs`、`relay.rs` 与一个测试服务，验证跨命名空间注册被拒绝、转交只入队、三方目录不一致时启动失败。
+3. 分派循环与线程登记，用可控的假工作线程验证 `WaitForPath` 唤醒、超时、取消和满队列补发。
+4. 启动与关闭。在每个启动步骤注入失败，检查锁可以立即被重新取得。
+5. 日志，最后接入真实的领域服务。
+
+用例见测试设计（`testing.md`）中的 `A` 组。

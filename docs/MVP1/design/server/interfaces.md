@@ -1,0 +1,206 @@
+# 跨模块接口
+
+> 文档状态：草案 · 最后复核：2026-12-20
+
+> 列出 server 方向提供的接口、需要其他方向提供的接口，以及 crate 内部的关键接口。
+
+**负责人**：ylgd0915
+
+**相关文档**：[server 阶段设计](README.md) · [装配与分派](assembly.md) · [protocol 实现](../../../crates/mdctrl-protocol/implementation.md) · [core 实现](../../../crates/mdctrl-core/implementation.md) · [render 实现](../../../crates/mdctrl-render/implementation.md) · [server 模块划分](../../../crates/mdctrl-server/modules.md)
+
+**目录**
+
+- [1 约定](#1-约定)
+- [2 提供给 clients 的接口](#2-提供给-clients-的接口)
+- [3 服务原语](#3-服务原语)
+- [4 需要其他方向提供的接口](#4-需要其他方向提供的接口)
+- [5 crate 内部接口](#5-crate-内部接口)
+- [6 待确认事项](#6-待确认事项)
+
+## 1 约定
+
+“状态”一栏的取值：
+
+| 取值 | 含义 |
+| --- | --- |
+| 已确认 | Issue 中已有结论，或长期文档已确认 |
+| 协议 | 由 `mdctrl-protocol` 定义，本文只说明 server 的行为 |
+| 内部 | `pub(crate)` 接口，由使用双方在设计评审中对齐 |
+| 提议 | 需要人工确认，编号见[第 6 节](#6-待确认事项) |
+
+固定枚举的 wire 值使用 `snake_case`，Rust 变体使用 PascalCase，依据 [#19](https://github.com/Field-888/mdctrl/issues/19)。文中的 DTO 名称都指 protocol 类型，server 不另外定义。
+
+## 2 提供给 clients 的接口
+
+### 2.1 CLI 使用的公共入口
+
+| 接口与用途 | 输入 | 输出与错误 | 前置条件与生命周期 | 状态 |
+| --- | --- | --- | --- | --- |
+| `init_workspace`：创建或补全工作区 | `InitOptions` | `InitReport`；`workspace.*`、`path.rejected` | 会话前调用，返回时已释放锁 | 已确认（[#18](https://github.com/Field-888/mdctrl/issues/18)），字段见[公共入口](assembly.md#2-公共入口) |
+| `start_embedded`：启动服务 | `ServerOptions` | `ServerHandle` 与处于 Handshaking 的 `EmbeddedClient`；`workspace.*` | 工作区已初始化。不等待初扫与索引 | 已确认，同上 |
+| `ServerHandle::shutdown`：关闭服务 | 无 | 成功时锁已释放；超时返回 `internal` | 每个句柄调用一次，`Drop` 兜底 | 已确认，同上 |
+| `EmbeddedClient`：会话客户端 | 由 transport 定义 | 由 transport 定义 | 关闭它只结束会话，不释放锁 | 已确认由 transport 实现、crate 根导出 |
+| `report_to_error_info`：错误投影 | `&ErrorReport` | `ErrorInfo` | 无状态 | 投影由 server 统一提供已确认，函数名沿用 clients 设计，改为借用参数 |
+
+四个入口和它们的选项、报告类型是 `mdctrl-server` 在 MVP1 的全部公共 API。
+
+### 2.2 transport 与 policy 使用的内部契约
+
+全部定义在 `dispatch` 模块，签名见[装配设计](assembly.md#54-servercore)。
+
+| 接口与用途 | 使用方 | 行为约束 | 状态 |
+| --- | --- | --- | --- |
+| `ServerCore::dispatch`：执行服务原语 | transport | 不阻塞。返回 `Ok` 后恰好回调一次 `ReplySink`。队列满返回 `Overloaded`，对应 `runtime.overloaded` | 内部 |
+| `ServerCore::cancel`：取消请求 | transport | 尽力而为，最终结果仍经 `ReplySink` 返回 | 内部 |
+| `ServerCore::close_session`：会话结束 | transport | 取消该会话的等待请求与 Job | 内部 |
+| `ServerCore::attach_events`：接入事件 | transport | 启动时调用一次。`EventSink::publish` 不得阻塞或回调 `ServerCore` | 内部 |
+| `ServerCore::catalog`：原语目录 | transport、policy | 启动后不变，包含控制原语与 12 个服务原语 | 内部 |
+| `ServerCore::workspace_info`、`limits` | transport | 填写 `Welcome` | 内部 |
+| `ServerCore::next_job_id` | transport | JobId 由同一来源分配，自动索引任务不会与会话 Job 重号 | 内部 |
+| `JobTicket`、`JobSink`：Job 进度与终态 | transport | 见下文 | 内部 |
+
+Job 的分工：transport 持有 `JobRecord` 和 `runtime.job.*` 事件，index 持有执行、互斥、取消与结果。
+
+```rust
+pub(crate) struct JobTicket {
+    pub job_id: JobId,
+    pub cancel: CancelToken,
+    pub sink: Arc<dyn JobSink>,
+}
+
+pub(crate) trait JobSink: Send + Sync {
+    fn running(&self);
+    fn progress(&self, progress: JobProgress);
+    fn finish(&self, outcome: JobOutcome);
+}
+
+pub(crate) enum JobOutcome {
+    Succeeded(Value),
+    Failed(ErrorInfo),
+    Cancelled,
+}
+```
+
+1. transport 分配 JobId，登记暂存记录，再调用 `dispatch`。
+2. index 接受任务时回复 `Accepted`，拒绝时回复 `index.busy` 或其他错误。transport 收到拒绝后删除暂存记录，不发布 Job 事件。
+3. 执行可能在回复送达前就开始，所以 `JobSink` 的调用可能早于 `Accepted`。transport 先把它们记在暂存记录里，`Accepted` 发出后再发布事件。
+4. `finish` 恰好调用一次。取消请求只设置 `CancelToken`，终态以 `finish` 为准。
+
+### 2.3 控制原语
+
+下列原语由 transport 直接处理，不经过 `ServerCore::dispatch` 和 Bus：`runtime.hello`、`runtime.ping`、`runtime.status`、`runtime.catalog`、`runtime.subscribe`、`runtime.unsubscribe`、`runtime.cancel`、`runtime.job.status`、`runtime.job.cancel`。policy 在分派服务原语之前授权。路径越界和符号链接检查属于业务校验，由 server 执行。
+
+## 3 服务原语
+
+### 3.1 查询与命令
+
+| 原语 | 请求 → 回复 | 读取的数据 | 等待 | 主要错误 | 设计 |
+| --- | --- | --- | --- | --- | --- |
+| `workspace.status` | 空 → `WorkspaceStatus` | 已发布清单、扫描摘要、配置摘要 | 否 | `internal` | workspace（`workspace.md`） |
+| `document.list` | `DocumentListRequest` → `DocumentListReply` | 已发布清单 | 否 | `path.rejected`、`protocol.limit_exceeded` | 文档查询（`document-model.md`） |
+| `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
+| `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
+| `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | 视图（`view.md`） |
+| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found` | 链接图（`search-links.md`） |
+| `document.backlinks` | 路径与分页 → `DocumentBacklinks` | 索引快照 | 否 | 同上 | 同上 |
+| `search.query` | `SearchQueryRequest` → `SearchQueryReply` | 索引快照 | 否 | `index.unavailable`、`path.rejected`、`protocol.limit_exceeded` | 全文检索（`search-links.md`） |
+| `search.find` | `SearchFindRequest` → `SearchFindReply` | 索引快照的路径集合 | 否 | 同上 | 文件名查找（`search-links.md`） |
+| `index.status` | 空 → `IndexStatus` | 索引线程发布的状态 | 否 | `internal` | 任务与状态（`index.md`） |
+| `index.update` | `IndexUpdateRequest` → `Accepted` | — | Job | `index.busy`、`path.rejected`、`index.failed` | 同上 |
+| `index.rebuild` | 空 → `Accepted` | — | Job | `index.busy`、`index.failed` | 重建与切换（`index.md`） |
+
+`index.update` 在没有索引库时执行全量构建，因此两个 Job 原语都不返回 `index.unavailable`。
+
+分页统一按以下规则处理：`limit` 大于 1000 返回 `protocol.limit_exceeded`，`limit` 为 0 返回空页并给出 `truncated`。`path` 与 `prefix` 按字节前缀匹配，空串视为省略。需要限定目录时，client 传入以 `/` 结尾的前缀，例如 `docs/`。前缀只允许末尾有一个 `/`，其余部分按 `DocumentPath` 规则校验。
+
+### 3.2 事件
+
+| topic | scope | 发布时机 | MVP1 的补充说明 |
+| --- | --- | --- | --- |
+| `document.changed` | `document(path)` | 新观察发布后 | 初扫首次发现也会发布，`reason` 为 `created` 或与历史比较后的结果 |
+| `workspace.scan_updated` | `workspace` | 扫描完成、覆盖变化 | 清单成员变化时也发布，250 ms 内合并，见提议 P7 |
+| `workspace.config_changed` | `workspace` | 配置热加载生效后 | `sections` 只列出有变化的分区 |
+| `index.updated` | `workspace` | 索引批次提交、重建切换完成、权重变化 | — |
+| `index.failed` | `workspace` | 构建、更新或重建失败 | 自动任务没有会话 Job，`job_id` 填 server 分配的标识 |
+| `history.changed` | `workspace` | 新节点或 change 提交 | clients 在 MVP1 不使用 |
+
+文件树依赖 `workspace.scan_updated` 刷新，而 `document.changed` 只投递给订阅了该路径的 client。监听发现新文件或确认删除时，清单成员已经变化，因此也要发布前者，否则文件树不会更新。
+
+### 3.3 警告
+
+| `Warning.code` | 出现在 | 含义 |
+| --- | --- | --- |
+| `history.lagged` | `workspace.status` | 有观察尚未写入历史库 |
+| `index.pinyin_unsupported` | `search.query`、`search.find`、`workspace.status` | 配置启用了 `pinyin`，本阶段不支持，结果按原文匹配。新增警告码，见提议 P5 |
+
+配置中的未知键和疑似凭据通过 `WorkspaceStatus.config_summary.warnings` 返回。
+
+### 3.4 目录、授权与处理器的一致性
+
+| 检查 | 时机 | 结果 |
+| --- | --- | --- |
+| 描述符、路由、Bus 注册三方一致 | 启动时 | 不一致则启动失败 |
+| 描述符 `policy` 与授权结果一致 | 契约测试 | 12 个服务原语对 User 全部允许，`index.update` 与 `index.rebuild` 对非 User 主体拒绝 |
+| `Execution::Job` 的原语都带 `JobTicket` | 分派时 | 缺失返回 `internal` |
+| 描述符声明的事件都有发布点 | 契约测试 | 按 3.2 节逐项触发 |
+
+## 4 需要其他方向提供的接口
+
+### 4.1 foundation
+
+| 需要的内容 | 提供方 | server 的用法 | 缺少时的处理 | 状态 |
+| --- | --- | --- | --- | --- |
+| 基础值、域 DTO、描述符、`codec`、`Validate` | protocol | 全部原语 | 无法开始，对应 [#14](https://github.com/Field-888/mdctrl/issues/14) | 已确认的长期设计 |
+| `Timestamp` 与 UTC 毫秒互转 | protocol | 观察时间、事件、数据库列 | 在 `util/clock.rs` 自行实现格式化与解析 | 提议 P6 |
+| `Workspace::classify`、`validate_document_path`、`assemble_config` | core | 启动、路径、配置 | 无法开始 | 已确认 |
+| `Document::{from_observation, observe, summary, check_exact_version}` | core | 已发布清单 | 无法开始 | 已确认 |
+| `TagSet::classify`、`DocumentLifecycle::normalize`、`DocumentLink::classify` | core | 元数据与链接 | 无法开始 | 已确认 |
+| 空 `History` 的构造入口 | core | 从库中重放以恢复聚合 | 历史持久化无法实现 | 提议 P3 |
+| `Bus` 与注册契约 | core | 分派 | 无法开始 | 已确认，文字澄清见提议 P4 |
+| `parse`、`build_doc_model`、`layout`、`render_view` | render | 模型、布局、View | 无法开始 | 已确认 |
+| `DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` | render | 跨线程共享 `Arc` | 必须满足，用编译期断言检查 | 长期设计未写明，请在 #14 中注明 |
+| 宽度与断行夹具 | render | 定位一致性测试 | 使用自建夹具 | 待 #14 提供 |
+| `media` 占位 | server 内 media | MVP1 不调用，见媒体处理（`view.md`） | — | 已对齐长期降级规则 |
+
+### 4.2 clients
+
+| 需要的内容 | 用法 | 约束 | 状态 |
+| --- | --- | --- | --- |
+| `transport::start(ServerCore) -> Result<(TransportHandle, EmbeddedClient), ErrorReport>` | `start_embedded` 最后一步 | 启动自己的线程，接上 `EventSink` | 内部，入口名待对齐 |
+| `TransportHandle::{begin_drain, stop}` | 关闭流程 | `begin_drain` 停止接入并发送 `runtime.session_closing`，`stop` 关闭通道并等待线程 | 内部 |
+| policy 授权 | 在 `dispatch` 之前完成 | server 核心不重复判断 principal | 已确认 |
+| 请求截止时间 | `DispatchContext.deadline` | 由 `timeout_ms` 与上限计算 | 内部 |
+| `request_wait` 返回 `Reply<P::Reply>` | CLI 读取 `warnings` | 见提议 P2 | 提议 |
+
+## 5 crate 内部接口
+
+| 接口 | 提供方 → 使用方 | 用途 | 线程 | 设计 |
+| --- | --- | --- | --- | --- |
+| `WorkspaceHandle::snapshot` | workspace → document、view、index | 已发布清单、覆盖与配置的不可变快照 | 任意 | 清单（`workspace.md`） |
+| `WorkspaceHandle::resolve`、`read` | workspace → assembly、index | 路径边界校验与受控读取 | io | 路径与读取（`workspace.md`） |
+| `Fs` | workspace → 测试 | 文件系统替身 | 任意 | 同上 |
+| `PathSlots` | model → assembly | 每路径的当前目标与解析槽 | 分派线程 | 状态机（`document-model.md`） |
+| `ModelCache` | model → document、view、index | DocModel 与 DocLayout 缓存 | 任意 | 缓存（`document-model.md`） |
+| `ModelRequester` | assembly → index | 索引线程请求指定指纹的模型 | 索引线程阻塞等待 | 索引输入（`index.md`） |
+| `ViewAssembler::assemble` | view → document | 生成 protocol `View` | query | 视图（`view.md`） |
+| `HistoryHandle::observe` | history → assembly | 提交观察，结果经消息返回 | 分派线程发送 | 历史（`history.md`） |
+| `IndexHandle::{reader, status, submit}` | index → document、view、search 服务 | 读快照、状态、任务提交 | 任意 | 索引（`index.md`） |
+| `Clock`、`IdSource` | util → 全部 | 可替换的时间与标识 | 任意 | 测试注入固定值 |
+
+长期设计中 `ViewAssembler` 接收 `&IndexReader` 与 `&HealthFindings`。MVP1 改为可选的读取上下文，没有索引或健康检查时也能生成 View，见链接与锚点（`view.md`）。
+
+## 6 待确认事项
+
+| 编号 | 提议 | 推荐方案 | 影响 | 是否阻塞 |
+| --- | --- | --- | --- | --- |
+| P1 | server 新增依赖 | 批准[依赖表](README.md#6-依赖提议)，`libsimple` 在微型验证通过后再进入主线 | 工作区、历史、索引、日志的实现 | 阻塞对应模块编码 |
+| P2 | `request_wait` 的返回类型 | 改为 `Result<Reply<P::Reply>, ClientError>` | 当前签名只返回 `P::Reply`，CLI 拿不到 `warnings`，也无法区分业务错误与通道错误 | 阻塞 CLI 的警告输出，不阻塞 server |
+| P3 | `History` 的构造入口 | 提供 `History::new()` 或 `Default` | server 用 `observe` 重放已存的 change 恢复聚合，不需要另一套恢复接口 | 阻塞历史持久化 |
+| P4 | Bus 的事件订阅前缀规则 | 二选一：保留前缀要求并删去“不同 Service 可各自订阅同一 topic”，或规定前缀只约束命令与查询 | 本设计按更严格的规则实现，两种结论都能兼容 | 不阻塞 |
+| P5 | 警告码 `index.pinyin_unsupported` | 由 `domain::index::warnings` 导出 | 总体规划要求显式启用拼音时给出提示，现有警告码没有合适的 | 不阻塞，client 按通用警告显示即可 |
+| P6 | `Timestamp::from_unix_millis` 与 `unix_millis` | 放在 protocol | core 的 series 比较也需要同样的换算 | 不阻塞 |
+| P7 | `workspace.scan_updated` 的发布时机 | 明确 `documents` 数量或清单成员变化也属于摘要变化 | 文件树随监听刷新 | 不阻塞 |
+| P8 | `DocModelKey` 是否含修订号 | 缓存键只用指纹、parser 版本和解析选项版本 | render 文档的键含完整 `DocumentVersion`，内容改回旧版时无法命中缓存。server 内部先用自己的键类型 | 不阻塞 |
+| P9 | 自动索引任务的 JobId | `IndexTask.job_id` 填 server 分配的标识，会话用它查询 Job 时返回 `runtime.job_not_found` | client 不应为不属于本会话的任务提供取消按钮 | 不阻塞 |
+
+前三项需要在编码前确认。确认前，相关内容都按提议处理，本设计不修改其他方向的文件。
