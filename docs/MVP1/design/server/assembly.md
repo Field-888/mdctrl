@@ -1,6 +1,6 @@
 # 装配、启动与关闭
 
-> 文档状态：评审中 · 最后复核：2026-12-20
+> 文档状态：已确定 · 最后复核：2026-12-20
 
 > 说明 embedded server 的公共入口、服务注册、线程与分派规则、启动与关闭顺序，以及日志。
 
@@ -95,7 +95,7 @@ impl ServerHandle {
     pub fn shutdown(self) -> Result<(), ErrorReport>;
 }
 
-pub fn report_to_error_info(report: &ErrorReport) -> ErrorInfo;
+pub fn report_to_error_info(report: ErrorReport) -> ErrorInfo;
 ```
 
 | 项 | 约定 |
@@ -119,8 +119,8 @@ sequenceDiagram
   participant D as 分派线程
   participant B as 后台线程
   participant T as transport
-  C->>C: 1 发现根，取得独占锁，写 server.json
-  C->>C: 2 加载配置，检查 meta.toml，按需补全
+  C->>C: 1 发现根，取得独占锁
+  C->>C: 2 预检本地状态，加载配置，按需补全后写 server.json
   C->>B: 3 启动日志线程
   C->>C: 4 打开 history.db 与 index.db
   C->>D: 5 启动分派线程并移交 StartupBundle
@@ -138,12 +138,13 @@ sequenceDiagram
 | 阶段 | 失败时的结果 |
 | --- | --- |
 | 1 根与锁 | `workspace.not_found`、`workspace.locked`、`workspace.not_writable` |
-| 2 配置与状态 | `workspace.config_invalid`、`workspace.config_forbidden`、`workspace.schema_unsupported`、`workspace.state_invalid` |
+| 2 配置与状态 | 按[工作区状态表](workspace.md#32-启动时的状态判断)预检。配置错误返回 `workspace.config_invalid` 或 `workspace.config_forbidden`，补全失败返回 `workspace.not_writable`。仅 `server.json` 写入失败时继续启动 |
 | 3 日志 | 不影响启动，见[第 9 节](#9-日志) |
-| 4 历史库 | 损坏时隔离并新建空库。连新库也建不了时以 `Lagged` 状态继续启动，阅读可用 |
+| 4 历史库 | 按[历史库打开规则](history.md#3-打开与损坏处理)处理。标识不符、版本过新或多个待安装库时返回 `workspace.state_invalid`。损坏时隔离并新建空库，暂时不可写时以 `Lagged` 状态继续启动 |
 | 4 索引库 | 任何失败都不影响启动，状态为 `Missing` 或 `Error`，随后自动重建 |
-| 6 注册与目录 | 属于程序缺陷，返回 `internal` 并退出 |
+| 5～7 分派、注册与工作线程 | 线程创建失败或目录不一致时返回 `internal` 并回收已启动的线程 |
 | 8 监听 | 改用轮询，不影响启动 |
+| 9～10 初扫与就绪通知 | 无法调度初扫或就绪通道断开时返回 `internal` 并回收资源。扫描中的枚举失败由 `ScanSummary` 报告 |
 | 11 transport | 返回其错误并回收全部资源 |
 
 ### 3.2 逆序回收
@@ -525,7 +526,7 @@ impl LogHandle {
 1. `dispatch` 契约类型与错误投影，用固定错误值测试每个错误码的 `retryable` 和 `related`。
 2. `assembly/catalog.rs`、`relay.rs` 与一个测试服务，验证跨命名空间注册被拒绝、转交只入队、三方目录不一致时启动失败。
 3. 分派循环与线程登记，用可控的假工作线程验证 `WaitForPath` 唤醒、超时、取消和满队列补发。
-4. 启动与关闭。在每个启动步骤注入失败，检查锁可以立即被重新取得。
+4. 启动与关闭。按第 3 节逐项注入故障。启动失败时验证逆序回收与锁释放，降级启动时验证握手、降级状态及正常关闭后的锁释放。
 5. 日志，最后接入真实的领域服务。
 
 用例见[测试设计](testing.md#3-用例)中的 `A` 组。

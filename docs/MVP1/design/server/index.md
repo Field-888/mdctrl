@@ -1,6 +1,6 @@
 # 索引、任务与重建
 
-> 文档状态：评审中 · 最后复核：2026-12-20
+> 文档状态：已确定 · 最后复核：2026-12-20
 
 > 说明 `index.db` 的结构、增量更新、索引任务、重建切换与中断恢复。检索和链接规则见[检索与链接图](search-links.md)。
 
@@ -122,7 +122,7 @@ CREATE UNIQUE INDEX links_by_source ON links(src_doc_id, seq);
 | `index_meta` | `index_version`、`built_at`、`updated_at`、`tokenizer`、`weights`、`extract_key`、`coverage_complete`、`last_error` |
 | `documents.fingerprint` | 抽取所用内容的指纹。为空表示路径已知但没有可索引的内容，例如不可读或解析失败的新文档。这类文档仍可按文件名找到，也可以作为链接目标 |
 | `documents.frontmatter` | 原始 frontmatter 内容与起始行，用于显示元数据命中的片段，上限 64 KiB |
-| `fts.rowid` | 等于 `doc_id`，行数与 `documents` 一致 |
+| `fts.rowid` | 等于 `doc_id`，每次提交时与 `documents` 一一对应。新路径按[链接图写入顺序](search-links.md#52-写入与重解析)在同一事务内补齐两张表 |
 | `schema` 版本 | `PRAGMA user_version = 1`，不符时直接重建，不做迁移 |
 | 连接参数 | `foreign_keys = ON`，`synchronous = NORMAL`，日志模式与历史库相同 |
 
@@ -161,8 +161,9 @@ pub(crate) struct IndexSnapshot<'a> {
 
 - 写入线程独占唯一的写连接，写事务使用 `BEGIN IMMEDIATE`。
 - 只读连接由 `gate.rs` 的连接池持有，数量与查询线程相同，请求期间借出。切换时写入线程可以把空闲连接一并关闭，否则 Windows 上无法改名。
-- 一次请求只开一个读事务，先读版本和权重，再读命中、映射与覆盖，所以回复中的所有内容来自同一版本。
-- `PathTable` 随每次提交重建，并与版本一起保存。事务读到的版本与已发布的 `PathTable` 不一致时重新取一次，避免跨版本组合。
+- 查询先取得已发布的 `Arc<PathTable>`，再开启读事务读取版本与权重。版本一致才构造 `IndexSnapshot` 并调用 `f`，直到回复所需的命中、映射与覆盖全部读完，始终保留同一个事务和路径表。
+- 若版本不一致，结束本次读事务、归还连接并退出读者登记，重新获取路径表并开启新事务。每次重试都检查取消和截止时间。`try_read` 遇到不一致直接返回 `None`。重试只发生在调用 `f` 之前。
+- 写入线程在每次提交或换库成功后发布同版本的 `PathTable`，随后才通知订阅者。仅权重变化时可以复用路径数据，版本号仍随提交更新。
 - 没有可读库时，`read` 返回 `index.unavailable`，`details.state` 给出当前状态。
 - `gate.rs` 记录正在读取的请求数。切换时先阻止新读者，再等待已有读者结束。View 使用 `try_read`，切换期间放弃锚点核验而不是等待。
 
@@ -190,7 +191,7 @@ pub(crate) enum IndexTarget {
 }
 ```
 
-`document.changed` 产生 `Changed`。扫描完成产生 `Reconcile`，比较清单与 `documents`：指纹不同的进入脏集合，清单中已确认删除或被规则排除的移除，指纹相同的跳过。启动后第一次对账完成前，已有索引的状态为 `stale`，但可以立即查询。
+`document.changed` 产生 `Changed`。扫描完成产生 `Reconcile`，比较清单与 `documents`。指纹不同的进入脏集合，已确认删除或被规则排除的移除。指纹相同且抽取配置有效时只跳过抽取，仍按第 4.3 节更新覆盖和 `stale` 标记。启动后第一次对账完成前，已有索引的状态为 `stale`，但可以立即查询。
 
 脏集合以路径为键，同一路径只保留最新目标。
 
@@ -210,7 +211,7 @@ flowchart TB
 1. 第一条变化到达后等待 200 ms，没有新变化就开始，连续变化时最迟 1 s 开始。文档变化本身已经过防抖，这里只合并多文件改动。
 2. 通过 `ModelRequester` 请求指定指纹的模型。分派线程先查缓存，没有时以后台优先级读取和解析。文件内容已经不同，则返回 `Superseded`，该路径等待新的 `Changed`。索引线程最多同时等待 8 个模型，等待期间可以响应停止。
 3. 提交前处理命令队列。路径已有更新的指纹时丢弃本次材料，保证迟到的旧模型不会写入。
-4. 单个事务内删除并重写该文档在各表中的行，再按[链接重解析规则](search-links.md#52-写入与重解析)更新受影响的边。
+4. 在同一事务中按[链接重解析规则](search-links.md#52-写入与重解析)登记新路径、更新文档与 FTS 行、替换抽取材料并重算受影响的边。已有路径更新时沿用原 `doc_id`。
 5. 提交成功后替换 `PathTable`，发布 `index.updated`。队列非空时 `state` 为 `stale`。
 
 `history_state = lagged` 的文档照常处理。
@@ -224,7 +225,7 @@ flowchart TB
 | `Unreadable`、`Unknown` | 同上 | 缺口原因来自清单 |
 | `Deleted` 或被规则排除 | 移除 | 清除该路径缺口 |
 
-目录级缺口直接采用扫描的失败区域。`coverage.complete` 仅在没有任何缺口时为 `true`。队列为空但存在缺口时，`state` 仍为 `ready`，缺口通过覆盖信息表达。
+目录级缺口采用扫描的 `failed_regions`。按路径段边界匹配旧库中的文档，即使本轮清单没有列出它们，也要保留缺口内的旧条目并标记 `stale`。已确认删除或被规则排除的条目仍移除。目录恢复后逐项复查，内容未变且可读时清除过期标记。`coverage.complete` 仅在没有任何缺口时为 `true`。队列为空但存在缺口时，`state` 仍为 `ready`，缺口通过覆盖信息表达。
 
 ## 5 任务与状态
 
@@ -285,7 +286,7 @@ flowchart TB
 1. 冻结清单快照、抽取键和分词器，在 `cache/tmp/index-{T}.db` 建立候选库，`index_version` 为 0。
 2. 按路径顺序分批抽取和写入。候选库使用 `synchronous = OFF`，中断后直接丢弃，完成时统一刷新。
 3. 批次之间处理命令。新的变化只进入脏集合。权重变化立即在活动库上提交并发布新版本。
-4. 清单中不可读或状态未知的文档，从活动库复制旧内容并标 `stale`。复制后用候选库的锚点与文档集合重新解析链接。
+4. 按第 4.3 节合并清单和旧库中的路径，包含本轮未枚举到的失败区域内的旧条目。对需要保留的每条路径，复制旧文本、源码映射、锚点和出链材料，按候选库的 `doc_id` 重建关联，标记 `stale` 并写入覆盖缺口。没有旧材料时只保留已知路径及其 FTS 占位行。分词器变化时用原文本重新建词项，无法可靠转换则中止重建，保留活动库。最后按候选库的完整文档集合重新解析链接。
 5. 核验候选库：`PRAGMA integrity_check`，FTS5 的 `integrity-check` 命令，`documents` 与 `fts` 行数一致，外键检查，抽样比较若干文档的检索与反链结果。
 6. 关闭候选库，确认没有日志伴随文件，刷新到磁盘。
 
@@ -306,6 +307,7 @@ sequenceDiagram
   W->>F: 候选库改名为 index.db
   W->>W: 重新打开并核对版本与抽样查询
   W->>F: 切换记录 completed
+  W->>W: 发布同版本的 PathTable
   W->>G: 放行读者
   W->>W: 发布 index.updated
   W->>F: 删除备份与切换记录

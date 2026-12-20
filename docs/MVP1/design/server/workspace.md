@@ -1,6 +1,6 @@
 # 工作区、扫描与监听
 
-> 文档状态：评审中 · 最后复核：2026-12-20
+> 文档状态：已确定 · 最后复核：2026-12-20
 
 > 说明根发现、初始化、独占锁、配置、扫描、监听与受控读取，以及对外可见的文档清单。
 
@@ -93,7 +93,9 @@ impl WorkspaceLock {
 
 init 以 `root_hint` 或 `cwd` 指定的目录为根，不向上查找。在已有工作区的子目录执行，会在该子目录创建独立的嵌套工作区，外层扫描随后会跳过它。目录位于 `.mdctrl/` 或 `.git/` 内时返回 `path.rejected`。
 
-持锁后逐项补缺：
+`init_workspace` 与 `start_embedded` 共用持锁预检。取锁前只允许按需创建 `.mdctrl/` 和 `lock`。持锁后重新读取标记与 `meta.toml`，按[状态表](#32-启动时的状态判断)检查标识和 schema，再补目录、写配置或更新 `server.json`。无法检查文件是否存在时不得当作缺失。
+
+若 `meta.toml` 缺失而 `history.db` 或待安装的 `history.db.ready-*` 仍在，两个入口均返回 `workspace.state_invalid`，保留原文件。已有元数据损坏或 schema 不受支持时也在补缺前返回相应错误。显式 init 通过预检后按下表补缺：
 
 | 顺序 | 项 | 已存在时 | 缺失时 |
 | --- | --- | --- | --- |
@@ -101,7 +103,7 @@ init 以 `root_hint` 或 `cwd` 指定的目录为根，不向上查找。在已�
 | 2 | `.mdctrl/config/local.toml` | 不修改 | 写入只含注释的模板 |
 | 3 | `.gitignore` | 已覆盖 `.mdctrl/` 时不修改，否则在末尾追加一行并沿用原有换行符 | 创建并写入 `.mdctrl/` |
 | 4 | `mdctrl.toml` | 不修改任何字节 | 写入只含注释和空 `[workspace]` 表的模板 |
-| 5 | `.mdctrl/meta.toml` | 校验后保留 | 生成 WorkspaceId，写入 schema 版本 1 |
+| 5 | `.mdctrl/meta.toml` | 校验后保留 | 仅在预检确认没有历史库或待安装库时生成 WorkspaceId，写入 schema 版本 1 |
 
 `meta.toml` 最后写入，它的存在表示初始化已经完成。新文件先写临时文件并刷新，再以“目标不存在才成功”的方式落位：优先使用硬链接加删除临时文件，文件系统不支持时改用 `create_new`。如果期间有人创建了同名文件，保留对方的内容并计为 skipped。
 
@@ -118,9 +120,9 @@ WorkspaceId 为 `ws-` 加 32 位十六进制数，由标准库的随机哈希种
 | 磁盘证据 | `start_embedded` 的处理 |
 | --- | --- |
 | 两个标记都不存在 | `workspace.not_found` |
-| 有 `mdctrl.toml`，没有 `meta.toml` 和 `history.db` | 视为首次使用或上次初始化中断，补全第 1、2、5 项。不改 `.gitignore`，避免启动时修改受版本控制的文件 |
-| 只有 `.mdctrl/`，没有 `meta.toml` 和 `history.db` | `workspace.not_initialized`，提示运行 `mdctrl init` |
-| 没有 `meta.toml`，但存在 `history.db` | 工作区标识丢失，返回 `workspace.state_invalid`，不生成新标识 |
+| 有 `mdctrl.toml`，没有 `meta.toml`、历史库和待安装库 | 视为首次使用或上次初始化中断，补全第 1、2、5 项。不改 `.gitignore`，避免启动时修改受版本控制的文件 |
+| 只有 `.mdctrl/`，没有 `meta.toml`、历史库和待安装库 | `workspace.not_initialized`，提示运行 `mdctrl init` |
+| 没有 `meta.toml`，但存在 `history.db` 或 `history.db.ready-*` | 工作区标识丢失，返回 `workspace.state_invalid`，不生成新标识 |
 | `meta.toml` 无法解析或字段缺失 | `workspace.state_invalid`，保留原文件 |
 | schema 大于 1 | `workspace.schema_unsupported` |
 | schema 等于 1 | 按 `Workspace::classify` 得到 `Ready` 或 `LocalOnly`，正常启动 |
@@ -261,7 +263,7 @@ Linux 上出现新目录时，先对它建立监听，再对该子树执行一�
 
 ### 6.2 先监听，再扫描
 
-启动时先建立监听并缓冲提示，再开始初扫。Linux 的初扫边枚举边加监听，每个目录先加监听再列出内容。初扫期间提示照常进入防抖，与扫描触发的读取由同一个路径状态机合并，因此不需要单独的重放阶段，也不会出现两次读取相互覆盖。
+启动时先建立监听并缓冲提示，再开始初扫。Linux 的初扫边枚举边加监听，每个目录先加监听再列出内容。初扫期间提示照常进入防抖。扫描、监听与交互读取共用[按路径分配的读取代次](document-model.md#41-三个步骤)，过期结果不能覆盖新目标。
 
 ```mermaid
 flowchart LR
@@ -332,7 +334,9 @@ impl WorkspaceHandle {
 4. 实际文件名必须与请求逐字节一致。Windows 上 `docs/readme.md` 不能用来打开 `docs/README.md`，短文件名同样拒绝，避免同一文件产生两个文档身份。
 5. 必须符合当前扫描规则。
 
-第 1 到 3 步失败返回 `path.rejected`，第 4、5 步失败返回 `document.not_found`。错误中只出现可公开的相对路径。硬链接无法从路径识别，按各自路径视为独立文档，本阶段只读，不会造成越界写入。
+第 1 到 3 步失败返回 `path.rejected`，第 4、5 步失败返回 `document.not_found`。错误中只出现可公开的相对路径。
+
+文档读取与资源探测都要[核验文件身份和别名](../../../crates/mdctrl-server/workspace.md#实现验证)。按已打开的句柄检查文件身份和硬链接数，不能仅靠规范化路径判定。若存在多个硬链接，只有能确认全部别名均在允许范围内时才按各自路径处理。发现指向内部文件的别名或无法确认边界时返回 `path.rejected`，扫描跳过该项，资源探测不把它当作有效目标。
 
 ### 7.2 读取
 
@@ -351,12 +355,14 @@ pub(crate) enum ReadOutcome {
     Unreadable { reason: UnreadableReason, read_at: Timestamp },
     Missing { read_at: Timestamp },
     Unknown { reason: CoverageReason, read_at: Timestamp },
+    /// The opened file failed the identity or alias check.
+    Rejected,
     /// The file kept changing while it was being read.
     Unstable,
 }
 ```
 
-1. 打开文件，从句柄取得元数据。大小超过 8 MiB 时直接返回 `Unreadable`，原因为 `size_limit`。
+1. 打开文件，从句柄取得元数据，完成第 7.1 节的身份复核后才读取内容。大小超过 8 MiB 时直接返回 `Unreadable`，原因为 `size_limit`。
 2. 读取全部字节，最多读上限加 1 字节，防止读取期间文件增长。
 3. 再次从句柄和路径取得元数据。大小、修改时间或身份有变化就重读，连续 3 次不稳定返回 `Unstable`，由防抖稍后重试。
 4. 计算原始字节的 SHA-256，含 BOM 和实际换行符。
@@ -364,6 +370,7 @@ pub(crate) enum ReadOutcome {
 
 | 错误 | 结果 |
 | --- | --- |
+| 句柄身份复核失败 | `Rejected`，按第 7.1 节处理。结束该路径的首读等待，不将拒绝访问记为删除 |
 | 文件不存在 | 执行缺失确认，得到 `Missing` 或继续按其他结果处理 |
 | 没有读取权限 | `Unreadable`，原因为 `permission_denied` |
 | 父目录无法访问 | `Unknown` |

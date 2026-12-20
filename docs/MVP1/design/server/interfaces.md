@@ -1,6 +1,6 @@
 # 跨模块接口
 
-> 文档状态：评审中 · 最后复核：2026-12-20
+> 文档状态：已确定 · 最后复核：2026-12-20
 
 > 列出 server 方向提供的接口、需要其他方向提供的接口，以及 crate 内部的关键接口。
 
@@ -40,7 +40,7 @@
 | `start_embedded`：启动服务 | `ServerOptions` | `ServerHandle` 与处于 Handshaking 的 `EmbeddedClient`；`workspace.*` | 工作区已初始化。不等待初扫与索引 | 已确认，同上 |
 | `ServerHandle::shutdown`：关闭服务 | 无 | 成功时锁已释放；超时返回 `internal` | 每个句柄调用一次，`Drop` 兜底 | 已确认，同上 |
 | `EmbeddedClient`：会话客户端 | 由 transport 定义 | 由 transport 定义 | 关闭它只结束会话，不释放锁 | 已确认由 transport 实现、crate 根导出 |
-| `report_to_error_info`：错误投影 | `&ErrorReport` | `ErrorInfo` | 无状态 | 投影由 server 统一提供已确认，函数名沿用 clients 设计，改为借用参数 |
+| `report_to_error_info`：错误投影 | `ErrorReport` | `ErrorInfo` | 按值接收报告，无状态 | server 负责投影已确认。签名沿用 clients 草案，公共 API 定稿前由双方确认 |
 
 四个入口和它们的选项、报告类型是 `mdctrl-server` 在 MVP1 的全部公共 API。
 

@@ -1,6 +1,6 @@
 # 文档观察、解析与查询
 
-> 文档状态：评审中 · 最后复核：2026-12-20
+> 文档状态：已确定 · 最后复核：2026-12-20
 
 > 说明一次读取如何变成可见的文档版本，以及解析调度、缓存和 `document.*` 查询的读取规则。
 
@@ -58,7 +58,9 @@ src/assembly/
 
 ```rust
 pub(crate) struct PathSlot {
-    /// Latest accepted read. Rewritten by every read result.
+    /// Only the latest scheduled read can replace the target.
+    pending_read: Option<u64>,
+    /// Latest accepted read.
     target: Option<Target>,
     running: Option<ParseRun>,
     /// Sent to history and awaiting its result. Never withdrawn.
@@ -94,14 +96,15 @@ pub(crate) enum SlotAction {
 }
 
 impl PathSlot {
-    pub(crate) fn accept_read(&mut self, base: &Baseline, target: Target, priority: Priority) -> SlotAction;
+    pub(crate) fn begin_read(&mut self, generation: u64);
+    pub(crate) fn accept_read(&mut self, generation: u64, base: &Baseline, target: Target, priority: Priority) -> SlotAction;
     pub(crate) fn parse_finished(&mut self, run_id: u64, parsed: ParsedDocument) -> SlotAction;
     pub(crate) fn history_finished(&mut self, ack: HistoryAck) -> Vec<SlotAction>;
     pub(crate) fn is_stable(&self, base: &Baseline) -> bool;
 }
 ```
 
-`PathSlot` 只在路径有未完成工作时存在，稳定后从映射中移除，所以空闲文档不占用额外内存。每条路径最多有一个正在运行的解析和一个待解析目标。
+`PathSlot` 只在路径有未完成工作时存在。路径稳定且没有待返回的有效读取时才移除槽。每条路径最多有一个正在运行的解析和一个待解析目标。
 
 ## 4 发布时序
 
@@ -114,8 +117,8 @@ sequenceDiagram
   participant P as 解析线程
   participant H as 历史线程
   participant X as 索引与订阅者
-  IO->>D: 读取结果
-  Note over D: ① 改写当前目标，与比较基准比较
+  IO->>D: 读取代次与结果
+  Note over D: ① 核对代次，改写当前目标，与比较基准比较
   D->>P: 内容不同，提交解析
   P-->>D: DocModel 与元数据
   Note over D: ② 复核仍为当前目标，分配修订号，形成观察，安装模型
@@ -125,7 +128,9 @@ sequenceDiagram
   D->>X: document.changed
 ```
 
-**① 接受读取结果。** 先无条件改写当前目标，再决定动作：
+**① 接受读取结果。** 分派线程为每次实际调度的读取分配本次启动内唯一、递增的 `generation`，在入队前通过 `begin_read` 登记为该路径的 `pending_read`。初扫、对账、监听、交互请求和索引补取共用这一规则。合并到已有读取的请求沿用原代次。
+
+结果返回时先按路径查找已有的槽。槽已移除、代次不匹配或路径已被新规则排除时丢弃结果，不重建槽、不改目标、不更新观察时间。缺失确认、错误和 `Unstable` 也经过同一检查。只有当前代次能清除 `pending_read`，其中 `Unstable` 安排重试。初扫等待的是路径的首次发布，读取被替代时由新代次接续。有效结果改写当前目标后，再决定动作：
 
 | 读取结果 | 动作 |
 | --- | --- |
@@ -352,6 +357,7 @@ pub(crate) struct PathReady {
 
 | 情形 | 结果 |
 | --- | --- |
+| 初扫读取 B 暂停，监听读取 C 先返回，B 后到 | 只接受 C。即使 C 已发布、槽已移除，B 也不能成为新目标 |
 | 同一内容重复读取或重复查看 | 合并更新最近观察时间，没有新的修订号、change 和事件 |
 | 模型被淘汰后查看 | 重新读取并解析，内容未变时不产生观察 |
 | 变为不可读后恢复，内容相同 | `unreadable` 与 `restored` 各发布一次，版本不变 |

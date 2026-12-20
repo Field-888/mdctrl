@@ -1,6 +1,6 @@
 # 开发任务
 
-> 文档状态：评审中 · 最后复核：2026-12-20
+> 文档状态：已确定 · 最后复核：2026-12-20
 
 > 把 server 方向拆成可以独立实现、测试、提交和验收的任务，并给出建议顺序。
 
@@ -41,6 +41,7 @@ flowchart TB
   T10 --> T11["SV-11 全文检索"]
   T10 --> T12["SV-12 文件名查找"]
   T10 --> T13["SV-13 链接图"]
+  T06 --> T13
   T11 --> M2(["里程碑 2：检索与跳转"])
   T12 --> M2
   T13 --> M2
@@ -64,21 +65,21 @@ flowchart TB
 | 编号 | 名称 | 模块 | 前置 | 外部依赖 | 用例 |
 | --- | --- | --- | --- | --- | --- |
 | SV-01 | 契约与工具 | `dispatch`、`util` | — | protocol、core 类型，`sha2` | A-13 |
-| SV-02 | 根、锁、初始化与配置 | `workspace` | SV-01 | `toml` | W-01 到 W-06 |
+| SV-02 | 根、锁、初始化与配置 | `workspace` | SV-01 | `toml` | W-01 到 W-06、W-21 |
 | SV-03 | 分派与装配 | `assembly` | SV-01、SV-02 | transport 入口 | A-01 到 A-12、A-15 |
-| SV-04 | 扫描与受控读取 | `workspace`、`document` | SV-02、SV-03 | `ignore` | W-07 到 W-14、D-20 |
-| SV-05 | 观察、解析与缓存 | `model`、`assembly/pipeline.rs`、`document` | SV-04 | render 解析接口 | D-01 到 D-05、D-08 到 D-18 |
-| SV-06 | View 装配与定位 | `view`、`workspace/link_target.rs` | SV-05 | render 布局接口 | V-01 到 V-11、V-13、S-12 |
+| SV-04 | 扫描与受控读取 | `workspace`、`document` | SV-02、SV-03 | `ignore` | W-07 到 W-14、D-20、W-22（读取） |
+| SV-05 | 观察、解析与缓存 | `model`、`assembly/pipeline.rs`、`document` | SV-04 | render 解析接口 | D-01 到 D-05、D-08 到 D-18、D-21 |
+| SV-06 | View 装配与定位 | `view`、`workspace/link_target.rs` | SV-05 | render 布局接口 | V-01 到 V-11、V-13、S-12、W-22（资源探测） |
 | SV-07 | 基础历史 | `history` | SV-05 | `rusqlite`、P3 | H-01 到 H-05、H-13、D-06、D-19 |
-| SV-08 | 历史滞后与恢复 | `history` | SV-07 | — | H-06 到 H-12、D-07 |
+| SV-08 | 历史滞后与恢复 | `history` | SV-07 | — | H-06 到 H-12、H-14、D-07 |
 | SV-09 | 中文检索微型验证 | 仓库外的临时工程 | — | `rusqlite`、`libsimple` | 验证方案步骤 1 到 4 |
 | SV-10 | 索引建库与抽取 | `index` | SV-05、SV-09 | `rusqlite`、分词扩展 | I-01、I-02、I-17、S-06 |
 | SV-11 | 中文全文检索 | `index` | SV-10 | — | S-01 到 S-10、S-18、I-12、A-08 |
-| SV-12 | 文件名查找 | `index` | SV-10 | `nucleo-matcher` | S-11 |
-| SV-13 | 链接图 | `index` | SV-06、SV-10 | — | S-13 到 S-17 |
+| SV-12 | 文件名查找 | `index` | SV-10 | `nucleo-matcher` | S-11、I-20 |
+| SV-13 | 链接图 | `index` | SV-06、SV-10 | — | S-13 到 S-17、I-21、W-22（索引） |
 | SV-14 | 监听、对账与轮询 | `workspace` | SV-04 | `notify` | W-15 到 W-20 |
 | SV-15 | 增量更新与索引任务 | `index` | SV-10、SV-13 | transport 的 Job 登记 | I-03 到 I-08、I-14 到 I-16 |
-| SV-16 | 重建与切换 | `index` | SV-15 | — | I-09 到 I-11、I-13、I-18、V-12 |
+| SV-16 | 重建与切换 | `index` | SV-15 | — | I-09 到 I-11、I-13、I-18、I-19、V-12 |
 | SV-17 | 日志 | `logging` | SV-03 | `tracing`、`tracing-subscriber` | A-14 |
 | SV-18 | 故障恢复与端到端联调 | 全部 | 其余任务 | TUI、CLI | E-01 到 E-11 |
 

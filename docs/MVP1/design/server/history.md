@@ -1,6 +1,6 @@
 # 基础历史
 
-> 文档状态：评审中 · 最后复核：2026-12-20
+> 文档状态：已确定 · 最后复核：2026-12-20
 
 > 说明 MVP1 如何在 `history.db` 中保存文档观察，以及写入失败后的滞后与补记。
 
@@ -252,20 +252,23 @@ pub(crate) fn rebuild(rows: &[StoredChange], head: &StoredPath) -> Result<Histor
 
 ```rust
 pub(crate) struct LagQueue {
-    entries: VecDeque<HistoryInput>,     // up to 4096
+    entries: VecDeque<HistoryInput>,     // hard limit: 4096
+    reconcile_required: bool,
     reason: Option<String>,
     next_retry: Instant,
-    merged: u64,                         // observations dropped by merging
+    merged: u64,                         // inputs dropped by compaction
+    deferred: u64,                       // inputs deferred to reconciliation
 }
 ```
 
 | 步骤 | 规则 |
 | --- | --- |
-| 进入 | 事务因磁盘满、I/O 错误、只读或数据库不可用而失败时，整批按原顺序进入队列，返回 `Lagged`。此后所有观察都追加到队尾，不越过前面的输入 |
+| 进入 | 事务因磁盘满、I/O 错误、只读或数据库不可用而失败时，按原顺序逐条入队，返回 `Lagged`。后续观察按到达顺序处理，容量不足时应用下述溢出规则 |
 | 重试 | 由分派线程的定时器发送 `ReplayLagged`。数据库处于 `Unavailable` 时先重新打开或新建。间隔依次为 1、2、5、10、30 s，之后保持 30 s。收到新观察时也可以提前尝试，但两次尝试至少间隔 1 s |
 | 补记 | 从队首按批次提交，使用原来的 `key`、`observed_at`、版本和来源。失败则停止，剩余顺序不变 |
-| 完成 | 队列清空后状态恢复为 `synced`，逐路径发布 `history.changed`，并更新清单中的 `HistoryState` |
-| 溢出 | 队列满时，对条目最多的路径只保留最新一条，记录合并数量。所有路径都只剩一条时允许继续增长，上限即文档数 |
+| 溢出 | 4096 条为硬上限。加入下一条会超限时，按路径只保留最新输入，保留项之间的先后顺序不变。若仍超限，保留原队列，置 `reconcile_required = true`，本条及其后的观察交由全量对账恢复，累计并记录合并与未入队数量 |
+| 对账 | 有对账标记时先按序补完队列，再请分派线程按已发布清单与历史库已知路径做全量对账。分批比较状态和指纹，复用缺失确认及覆盖规则。对账期间有新观察时再对账一轮，写入失败时保留标记并退避重试 |
+| 完成 | 队列清空且无需继续对账时恢复为 `synced`，逐路径更新清单中的 `HistoryState`，按提交结果发布 `history.changed` |
 
 补记不产生新的 `DocumentVersion`，也不发布 `document.changed`，因为文档在当时已经发布过。滞后期间阅读、清单和索引不受影响，`workspace.status` 携带 `history.lagged` 警告。
 
@@ -287,7 +290,7 @@ pub(crate) struct LagQueue {
 
 - server 未运行期间的中间版本和准确保存时间；
 - 两次读取之间、没有被读到的短暂内容；
-- 滞后期间被合并或随进程丢失的观察。
+- 滞后期间被合并、超出队列容量或随进程丢失的中间观察。
 
 文件修改时间和 Git 时间都不用来补造变化。系统时钟回拨时，保留实际记录的时间，顺序以 `seq` 为准。
 
