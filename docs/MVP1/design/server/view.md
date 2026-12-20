@@ -1,6 +1,6 @@
 # 视图装配与源码定位
 
-> 文档状态：草案 · 最后复核：2026-12-20
+> 文档状态：评审中 · 最后复核：2026-12-20
 
 > 说明 DocModel 如何变成 protocol `View`，以及检索命中、链接、锚点和反链如何定位到布局行。
 
@@ -61,7 +61,8 @@ pub(crate) enum Locate {
 pub(crate) struct LinkContext {
     pub snapshot: Arc<WorkspaceSnapshot>,
     pub resources: Arc<dyn ResourceProbe>,
-    pub anchors: Option<Arc<IndexSnapshot>>,
+    /// Read through `try_read`, so a switch never blocks the view.
+    pub index: Option<IndexHandle>,
 }
 
 impl ViewAssembler {

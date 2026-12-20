@@ -1,6 +1,6 @@
 # 文档观察、解析与查询
 
-> 文档状态：草案 · 最后复核：2026-12-20
+> 文档状态：评审中 · 最后复核：2026-12-20
 
 > 说明一次读取如何变成可见的文档版本，以及解析调度、缓存和 `document.*` 查询的读取规则。
 
@@ -148,8 +148,8 @@ sequenceDiagram
 | 历史线程的结果 | 发布时的 `history_state` |
 | --- | --- |
 | 事务已提交 | `synced` |
-| 写入失败，或队列已满，观察进入补记队列 | `lagged` |
-| 1 s 内没有结果 | 先按 `lagged` 发布。之后提交成功时更新清单中的状态，由 `history.changed` 通知，不重复发布 `document.changed` |
+| 写入失败，观察进入补记队列 | `lagged` |
+| 1 s 内没有结果，包括历史队列已满、命令仍在待发 | 先按 `lagged` 发布。之后提交成功时更新清单中的状态，由 `history.changed` 通知，不重复发布 `document.changed` |
 
 ### 4.3 是否发布 `document.changed`
 
@@ -167,7 +167,7 @@ sequenceDiagram
 
 ### 4.4 离线期间的删除
 
-历史线程在启动时提供已记录路径及其状态。初扫完成后，历史中为 `Present` 或 `Unreadable`、但没有被枚举到的路径，如果所在区域枚举成功，就执行[缺失确认](workspace.md#53-差分)并形成 `Deleted` 观察。`observed_at` 为本次确认的时间，不推测实际删除时刻。所在区域枚举失败时保持原状。文件存在但被规则排除时不写历史。
+历史线程在启动时提供已记录路径及其状态。初扫完成后，历史中状态不是 `Deleted`、但没有被枚举到的路径，如果所在区域枚举成功，就执行[缺失确认](workspace.md#53-差分)并形成 `Deleted` 观察。`observed_at` 为本次确认的时间，不推测实际删除时刻。所在区域枚举失败时保持原状。文件存在但被规则排除时不写历史。
 
 ## 5 解析调度
 
@@ -307,7 +307,7 @@ pub(crate) struct PathReady {
 4. 路径稳定后检查状态：`Deleted` 返回 `document.not_found`，`Unreadable` 返回 `document.unreadable`，`Unknown` 返回 `document.state_unknown`。
 5. 带 `version` 时只比较指纹，不同则返回 `document.version_mismatch`，详情为已发布的完整版本。
 6. 模型已被淘汰时重新读取并解析。读到的内容已经变化，就按 ① 处理为新目标并继续等待。
-7. 把模型、清单快照和索引快照交给查询线程，生成 View。
+7. 把模型、清单快照和索引句柄交给查询线程，生成 View。
 8. 成功后调度 `history.observe_view`，更新最近观察时间。处理器本身不修改任何状态。
 
 等待受请求截止时间约束，到期返回 `runtime.timeout`，解析继续进行，完成后下次请求直接命中。文件持续变化时请求可能一直等到超时，client 收到 `document.changed` 后重试即可。

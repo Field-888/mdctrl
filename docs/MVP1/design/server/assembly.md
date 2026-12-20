@@ -1,6 +1,6 @@
 # 装配、启动与关闭
 
-> 文档状态：草案 · 最后复核：2026-12-20
+> 文档状态：评审中 · 最后复核：2026-12-20
 
 > 说明 embedded server 的公共入口、服务注册、线程与分派规则、启动与关闭顺序，以及日志。
 
@@ -246,7 +246,7 @@ pub(crate) type Resume<T> =
 - `Run` 用于检索、查找与链接图。
 - `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。
 
-`QueryContext` 提供截止时间、取消标记和只读连接。任务在开始前、布局前后和每条 SQL 之间检查两者。正在执行的 SQL 由分派线程的定时器通过 SQLite 中断句柄打断。到期返回 `runtime.timeout`，取消返回 `runtime.cancelled`。
+`QueryContext` 提供截止时间、取消标记和 SQLite 中断句柄的登记位置，索引连接由 `IndexHandle` 借出。任务在开始前、布局前后和每条 SQL 之间检查两者。正在执行的 SQL 由分派线程的定时器通过 SQLite 中断句柄打断。到期返回 `runtime.timeout`，取消返回 `runtime.cancelled`。
 
 ### 5.3 命令
 
