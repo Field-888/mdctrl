@@ -1,6 +1,6 @@
 # TUI 交互方案
 
-> 文档状态：评审中 · 最后复核：2026-12-18
+> 文档状态：评审中 · 最后复核：2026-12-22
 
 > MVP1 的交互围绕“找—读—跳转”：文件树与搜索找文档，文档面板读内容，大纲、反链、链接与导航栈负责跳转。
 
@@ -130,8 +130,11 @@ pub struct TreeNode {
   按路径稳定排序/分组；
 - `TreeNode.is_dir` 由返回的路径层级构建；不向 server 发送目录存在性探测；
 - `scan_complete = false` 时在文件树顶部显示“扫描覆盖有限”提示，仍展示已知文档；
-- `workspace.scan_updated` 到达后重新拉取当前可见前缀和根页；保留展开/选中状态，
-  路径消失时选择回退到最近可见父级/文档；
+- `workspace.scan_updated` 在可见路径集合变化时到达（新增、删除、改名、忽略规则；即使
+  文档总数不变，改名也触发；server 在 250 ms 内合并）。收到后重新拉取当前可见前缀和
+  根页；保留仍存在路径的展开/选中状态，路径消失时选择回退到最近可见父级/文档；
+- `document.list` 分页过程中若 `scan_updated_at` 变化，丢弃旧页并从第一页重读，不跨
+  扫描版本拼接页；
 - `document.changed` 到达时对相关路径标记过期或更新；文档删除后从树中移除并清空当前
   文档（若打开的是被删文档）。
 
@@ -209,6 +212,10 @@ pub enum SearchResponse {
     Find(SearchFindReply),
 }
 ```
+
+- `search.query` 与 `search.find` 的 `Reply.warnings`（如显式启用拼音时的
+  `index.pinyin_unsupported`）通过通用 warning 提示展示，不影响结果列表与选中项，也
+  不视为错误。
 
 ### 5.2 文件名查找
 
@@ -294,8 +301,8 @@ MVP1 的 CLI 不提供 `index` 命令（MVP2），索引操作入口位于 TUI �
 
 ```rust
 pub struct IndexPanelState {
-    pub status: Option<IndexStatus>,
-    pub job: Option<IndexTaskView>,
+    pub status: Option<IndexStatus>,                  // 自动/手动当前任务进度的来源
+    pub manual_jobs: HashMap<JobId, IndexTaskView>,   // 仅本会话 Accepted 的手动 Job
     pub confirming_rebuild: bool,
     pub loading: bool,
     pub error: Option<ErrorInfo>,
@@ -311,30 +318,43 @@ pub struct IndexTaskView {
 }
 ```
 
+- `status.task` 是当前任务进度的唯一来源：自动建库/自动增量与手动任务都通过它展示；
+  自动任务不在 `manual_jobs`，不订阅 `Job` scope，也不发送 `runtime.job.*` 事件。
+- `manual_jobs` 只在收到本会话 `index.update`/`index.rebuild` 的 `Accepted` 后插入，用于
+  消费 Job 事件、展示终态与判定归属。只有 `job_id` 在 `manual_jobs` 且状态为
+  `Queued`/`Running` 时才显示取消入口；`index.status.task.job_id` 或 `index.busy` 的
+  `details.job_id` 不能单独作为取消依据。
+
 ### 7.2 操作流程
 
 1. 启动或打开面板时调用 `index.status`；展示 `state`、可选 `task`、`index_version`、
-   `documents`、`coverage` 与 `last_error`。
-2. `u` 调用 `index.update(paths: None)`；返回 `Accepted { job_id }` 后记录 Job 并订阅
-   `Job(job_id)`；`r` 先进入确认覆盖层，确认后调用 `index.rebuild()`；`c` 调用
-   `runtime.job.cancel`。
-3. 收到 `runtime.job.progress` 更新 `progress`；`runtime.job.completed` /
-   `failed` / `cancelled` 更新终态；随后重新调用 `index.status`，并在
-   `index.updated` / `index.failed` 到达时刷新状态、搜索与反链。
-4. 索引缺失：`state=missing`、`task.kind=building` 时显示首次构建进度；没有任务时提示按
-   `u` 建立索引；文件树通过 `document.list` 继续可用，搜索/反链显示不可用。
+   `documents`、`coverage` 与 `last_error`；`task` 可能是自动任务或手动任务。
+2. `u` 调用 `index.update(paths: None)`；返回 `Accepted { job_id }` 后写入 `manual_jobs`
+   并订阅 `Job(job_id)`；`r` 先进入确认覆盖层，确认后调用 `index.rebuild()`；`c` 仅在
+   当前 `job_id` 属于 `manual_jobs` 且状态为 `Queued`/`Running` 时调用
+   `runtime.job.cancel`，自动任务不显示取消入口。
+3. 收到 `runtime.job.progress` 更新对应手动 Job 的 `progress`；
+   `runtime.job.completed` / `failed` / `cancelled` 更新手动 Job 终态；随后重新调用
+   `index.status`，并在 `index.updated` / `index.failed` 到达时刷新状态、搜索与反链。
+4. 索引缺失：`state=missing`、`task.kind=building` 时显示首次构建进度；该任务通常为
+   server 自动任务，只从 `index.status` 展示进度，不显示取消入口；没有任务时提示按 `u`
+   建立索引；文件树通过 `document.list` 继续可用，搜索/反链显示不可用。
 5. 重建：旧索引可读时继续展示旧搜索结果/反链并标“索引滞后”；`index.rebuild` 期间
    不重复提交；成功切换后刷新 `IndexVersion` 与结果；失败保留旧索引/旧结果，显示
    `last_error` 与 `index.failed`。
 6. 错误处理：
-   - `index.busy`：显示已有任务与 `job_id`，不排队、不重复提交；
+   - `index.busy`：显示已有任务的 `kind` 与 `job_id`，不排队、不重复提交；仅当
+     `job_id` 在本会话 `manual_jobs` 中且可取消时显示取消入口，自动任务只展示进度；
    - `index.failed`：显示失败原因；有旧索引时继续阅读与旧结果，无旧索引时搜索不可
      用；
    - `index.unavailable`：搜索/反链面板显示不可用，阅读与文件树可用；
    - `protocol.limit_exceeded`：提示结果/请求超限并调整分页；
-   - `runtime.job_not_found`：Job 被淘汰或会话变更，刷新 `index.status` 收敛状态。
-7. `runtime.resync_required` 到达时：按 scope 重新查询 `index.status` 与当前
-   `runtime.job.status`；若 Job 未知则清除本地任务并刷新索引状态。
+   - `runtime.job_not_found`：若为已淘汰或会话变更的手动 Job，清除对应 `manual_jobs`
+     记录并刷新 `index.status`；若来自自动任务 JobId，仅刷新 `index.status`，保留其
+     `task` 进度，不把自动任务当失败。
+7. `runtime.resync_required` 到达时：重新查询 `index.status`（保留自动任务进度）与
+   `manual_jobs` 中各手动 Job 的 `runtime.job.status`；未知手动 Job 从 `manual_jobs`
+   清除，自动任务不调用 `runtime.job.status`。
 
 ### 7.3 事件与终态
 
@@ -346,14 +366,17 @@ pub struct IndexTaskView {
 | `runtime.job.completed` | 读取 `JobInfo.result`（`IndexJobResult`），刷新索引状态/搜索/反链 |
 | `runtime.job.failed` | 显示 `ErrorInfo`，保留旧索引语义，刷新状态 |
 | `runtime.job.cancelled` | 提示已取消，刷新状态并允许再次操作 |
-| `index.updated` / `index.failed` | 更新 `IndexStatus`，使搜索/反链过期，必要时重取当前 View |
+| `index.updated` / `index.failed` | 更新 `IndexStatus`，使搜索/反链过期，必要时重取当前 View；自动任务完成也通过这里收敛 |
+
+`runtime.job.*` 只对 `manual_jobs` 中的本会话手动任务生效；自动任务不会收到这些事件，
+其进度只由 `index.status.task` 更新。
 
 ## 8 只读刷新与空状态
 
 - 文档被外部修改：`document.changed` 触发当前 View 刷新，保留滚动位置和源位置；版本
   变化导致旧选择/高亮失效时提示并清除；`history_state=lagged` 仅显示警告，不阻止阅读。
-- 文件新增/删除/重命名：`workspace.scan_updated` 或 `document.changed` 触发文件树
-  刷新；当前文档删除显示空态，不静默重用旧正文。
+- 文件新增/删除/重命名：`workspace.scan_updated`（含数量不变的改名）触发文件树刷新；
+  `document.changed` 用于正文变化；当前文档删除显示空态，不静默重用旧正文。
 - 反链/搜索结果过期：按 `IndexVersion` 重新查询，旧结果不覆盖新结果；索引不可用/重建
   时展示明确差异，不把“索引不可用”误报为“无结果”。
 - 空态文案：
@@ -368,13 +391,15 @@ pub struct IndexTaskView {
 
 ## 9 测试重点
 
-- 文件树：分页、扫描覆盖不完整、展开/折叠、刷新后保持选择、删除当前文档；
+- 文件树：分页、扫描覆盖不完整、展开/折叠、刷新后保持选择、删除当前文档、数量不变
+  的改名触发刷新、`scan_updated_at` 变化重置分页；
 - 阅读：滚动/翻页、缓存、`max_view_lines`、诊断标记、媒体占位；
 - 大纲/反链：定位跳转、索引缺失降级、`IndexVersion` 过期；
 - 搜索：去抖、过期响应丢弃、空结果/截断/错误、`highlights` 首个区间跳转、空
-  `highlights` 从起点打开、`find` 无坐标行为；
+  `highlights` 从起点打开、`find` 无坐标行为、`index.pinyin_unsupported` 警告不影响结果；
 - 导航栈：压栈/后退/前进、失败不压栈、锚点解析、版本变化后的行为；
-- 索引面板：首次构建、更新、重建确认、进度、失败回退、`index.busy`、取消与
+- 索引面板：首次构建（自动）、手动更新、重建确认、进度、失败回退、`index.busy`、
+  自动任务无取消入口、仅本会话可取消手动 Job 可取消、`runtime.job_not_found` 与
   `runtime.resync_required`；
 - 空态与错误文案：覆盖不完整、无结果、索引不可用、文档删除。
 

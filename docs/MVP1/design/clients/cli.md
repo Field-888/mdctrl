@@ -1,6 +1,6 @@
 # CLI 设计
 
-> 文档状态：评审中 · 最后复核：2026-12-18
+> 文档状态：评审中 · 最后复核：2026-12-22
 
 > MVP1 的 CLI 是 embedded server 的薄入口：解析参数、启动/连接 server、调用原语、输出结果并映射退出码。
 
@@ -132,7 +132,9 @@ mdctrl search <query> [--limit <n>] [--path <prefix>] [--json]
 - 人类可读输出：`<path>:<line>  <title/片段>` 分组摘要，末尾显示结果数、截断与
   `IndexVersion`；位置由 `SearchSnippet.source_span` 派生，`highlights` 在终端高亮；
 - 空结果 `ok=true`、退出码 0；`index.unavailable` 退出码 4；`path.rejected`/工作区
-  错误退出码 3；用法错误 2；连接/协议/内部错误 1。
+  错误退出码 3；用法错误 2；连接/协议/内部错误 1；
+- 若 `index.pinyin` 显式启用，`Reply.warnings` 中的 `index.pinyin_unsupported` 写入
+  信封/stderr，查询仍按原文匹配并返回结果，不改变 `ok` 与退出码。
 
 ### 2.5 `find`
 
@@ -146,6 +148,8 @@ mdctrl find <pattern> [--limit <n>] [--path <prefix>] [--json]
 - JSON `data` 使用 protocol `SearchFindReply`（`hits`、`page`、`index_version`）；
 - 人类输出：相对路径与可选标题，保持 server 顺序；
 - `index.unavailable` 退出码 4；`path.rejected`/工作区错误退出码 3；空结果退出码 0；
+- `index.pinyin` 显式启用时，`Reply.warnings` 中的 `index.pinyin_unsupported` 写入
+  信封/stderr，文件名查找仍按原文匹配，不改变结果、`ok` 与退出码；
 - 文件树浏览属于 TUI；CLI `find` 不降级为扫描文件系统。
 
 ### 2.6 `status`
@@ -171,7 +175,9 @@ mdctrl status [--json]
   错误；不输出绝对路径；
 - 若 `workspace.status` 失败，直接按工作区错误退出；若 `index.status` 失败，返回
   `ok=false`、对应 `ErrorInfo`（通常 `index.unavailable`，退出码 4），`data` 不伪造
-  索引状态。
+  索引状态；
+- `workspace.status` 在显式启用 `index.pinyin` 时可携带 `index.pinyin_unsupported`
+  警告；按 `warnings` 输出，不影响 `ok` 与退出码。
 
 ### 2.7 `help` 与 `version`
 
@@ -218,11 +224,16 @@ struct CliEnvelope<T> {
   `Reply.data` 放入 `data`，`Reply.error` 放入 `error`，`Reply.warnings` 放入
   `warnings`；
 - `ok` 表示命令是否成功完成；成功时 `error=null`；失败时 `error` 必填；
-- `warnings` 独立于 `ok`/`error`（例如 `history.lagged`），不改变退出码；人类模式写入
-  stderr，JSON 模式保留在信封；
+- `warnings` 独立于 `ok`/`error`（例如 `history.lagged`、`index.pinyin_unsupported`），
+  不改变退出码；人类模式写入 stderr，JSON 模式保留在信封；
 - `error` 使用协议 `ErrorInfo` 形状：`{ "code", "message", "retryable", "details"?,
   "hint"? }`；`code` 保持协议错误码（如 `workspace.not_initialized`、
   `index.unavailable`、`index.busy`），不做本地化改写；
+- `request_wait` 返回 `Ok(Reply)` 时，即使 `ok=false`（含服务端 `runtime.timeout`）也按
+  Reply 映射信封，保留 server `ErrorInfo` 与 `warnings`；仅 `Err(ClientError)` 走本地失败
+  路径（无 server Reply/warnings）。本地等待超时合成 `runtime.timeout` 的 `ErrorInfo`
+  （`retryable=true`、`details` 标记 `origin: "client_wait"`、message/hint 标明本地等待
+  超时），退出码 4；服务端超时保留原 `ErrorInfo` 且不加本地标记；
 - MVP1 不引入 CLI 级业务错误码；错误映射只做 protocol/startup/server 错误分类。
 
 ### 3.3 退出码
@@ -256,7 +267,8 @@ struct CliEnvelope<T> {
 - `find`：每行相对路径与可选标题；末尾显示结果数/截断；
 - `status`：键值对，含工作区状态、扫描覆盖、索引状态/版本/任务、错误摘要；
 - `init`：显示创建项、跳过项与工作区状态（不输出绝对路径/敏感内容）；
-- 错误统一写 stderr：`error[<code>]: <message>`，可选 `hint`；不依赖颜色；
+- 错误统一写 stderr：`error[<code>]: <message>`，可选 `hint`；警告也写 stderr，不改变
+  退出码；不依赖颜色；
 - 人类输出不承诺逐字稳定，字段/错误码与退出码稳定；快照测试固定示例文本。
 
 ## 4 模块、类型与执行流程
@@ -373,12 +385,17 @@ MVP1 必需原语与 `TerminalProfile` 的 `Hello`，校验 `Welcome` 后返回�
 
 - 启动失败：`workspace.not_found`/`workspace.not_initialized`/`workspace.locked`/
   `workspace.not_writable` 等由 server 入口返回，CLI 映射退出码 3；
-- 请求失败：`Reply.error` 保留原 code；`Reply.warnings` 逐条放入信封/ stderr；不把
-  部分 `data` 当成成功；
-- 连接/关闭：`EmbeddedClient` 返回断开/关闭错误时停止等待并映射退出码 4 或 1；
+- 请求失败：`request_wait` 返回 `Ok(reply)` 时保留 `Reply.error` 原 code 与
+  `Reply.warnings`，逐条放入信封/stderr；不把部分 `data` 当成成功；
+- 服务端超时与本地等待超时：服务端 `runtime.timeout` 是合法 `Reply`（`ok=false`），
+  保留 server `ErrorInfo`、warnings 与退出码 4；本地等待超时是 `Err(ClientError::Timeout)`，
+  无 server Reply/warnings，合成 `runtime.timeout` 的本地 `ErrorInfo`
+  （`retryable=true`、`details` 标记 `origin: "client_wait"`、message/hint 标明本地等待
+  超时），退出码 4；`ClientError::Disconnected` 退出码 4，`Protocol`/`InvalidState` 退出码 1；
 - 超时/取消：CLI 的一次性请求使用 `request_wait` 超时（默认 30 s，受 protocol
   `RequestMeta.timeout_ms` 上限约束）；收到 SIGINT/SIGTERM 时恢复默认信号退出或取消
-  当前请求，退出码 130；不输出虚假成功信封；
+  当前请求，退出码 130；不输出虚假成功信封；`--verbose` 记录超时来源（server reply 或
+  本地等待）；
 - 输出错误（stdout 断开/SIGPIPE）停止写入，不把断管当业务失败；
 - 任何 panic 在 `main` 层捕获/记录诊断并返回 1，不泄露敏感数据。
 
@@ -411,10 +428,13 @@ impl EmbeddedClientAdapter {
         &mut self,
         request: P::Request,
         timeout: Duration,
-    ) -> Result<P::Reply, ClientError>;
+    ) -> Result<Reply<P::Reply>, ClientError>;
     pub fn close(self) -> Result<(), ClientError>;
 }
 ```
+
+`EmbeddedClientAdapter::wait` 直接委托 `EmbeddedClient::request_wait`，保留完整
+`Reply`（含 error/warnings）；只有 `ClientError` 才转为 `CliFailure`。
 
 `mdctrl-cli::tui_backend::CliBackend` 实现 `mdctrl_tui::Backend`：
 
@@ -439,10 +459,12 @@ impl EmbeddedClientAdapter {
   `--json-stream`、`--limit` 边界；
 - 命令处理：`init` 幂等/嵌套根/已有 `mdctrl.toml` 字节保留；`status` 字段；`search`/
   `find` 路径前缀与索引不可用；`open` 退出码；
-- 输出：JSON 信封 schema、错误对象、warnings、stdout/stderr 隔离、颜色/TTY 差异、
-  SIGPIPE；
-- 退出码映射：工作区/数据/协议/中断/用法；
-- embedded client：握手、请求超时、取消、关闭清理、锁释放；
+- 输出：JSON 信封 schema、错误对象、warnings（含 `index.pinyin_unsupported`）、
+  stdout/stderr 隔离、颜色/TTY 差异、SIGPIPE；
+- 退出码映射：工作区/数据/协议/中断/用法；服务端超时与本地等待超时的输出与退出码区分；
+- 命令警告：显式启用 `index.pinyin` 时 `search`/`find`/`status` 保留警告且不改变结果、
+  `ok` 与退出码；
+- embedded client：握手、完整 `Reply` 与 `ClientError` 区分、超时、取消、关闭清理、锁释放；
 - CLI 进程集成：`assert_cmd` + 临时工作区；不依赖真实 TTY/网络。
 
 详细测试层次与 CI 见 [ci-testing.md](ci-testing.md)。

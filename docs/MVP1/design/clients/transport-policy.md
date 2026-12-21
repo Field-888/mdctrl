@@ -1,6 +1,6 @@
 # 传输、会话与策略设计
 
-> 文档状态：评审中 · 最后复核：2026-12-18
+> 文档状态：评审中 · 最后复核：2026-12-22
 
 > MVP1 的 embedded server 与 client 通过进程内 typed channel 通信；transport 负责握手、会话、请求与事件，policy 负责原语与能力边界。
 
@@ -261,7 +261,7 @@ impl EmbeddedClient {
         payload: P::Request,
         meta: RequestMeta,
         timeout: Duration,
-    ) -> Result<P::Reply, ClientError>;
+    ) -> Result<Reply<P::Reply>, ClientError>;
     pub fn poll(&mut self, timeout: Duration) -> Result<Option<ServerMessage>, ClientError>;
     pub fn cancel(&mut self, id: RequestId) -> Result<(), ClientError>;
     pub fn subscribe(
@@ -279,12 +279,16 @@ impl EmbeddedClient {
 - `request` 只负责分配会话内 `RequestId`、编码并发送，不阻塞事件循环；TUI 用它发送
   非阻塞请求，并通过 `poll` 接收响应/事件。
 - `request_wait` 供 CLI 一次性命令使用；内部等待匹配的 `Response`，同时保存未匹配
-  事件到本地待处理队列，避免丢失。
+  事件到本地待处理队列，避免丢失。收到合法 `Response` 时一律返回 `Ok(Reply<T>)`，
+  包括 `ok=false`、业务错误、`Reply.warnings` 与服务端 `runtime.timeout`；只有本地等待
+  到期、通道断开或未取得合法回复时才返回 `Err(ClientError)`。
 - `poll` 非阻塞或带超时返回下一条服务端消息；TUI 每帧以零超时或帧预算调用。
 - `cancel` 发送 `runtime.cancel`；Job 使用 `job_cancel`。取消是尽力而为，最终以原请求
   响应或 Job 终态为准。
 - `ClientError` 区分 `Protocol(ErrorInfo)`、`Disconnected`、`Timeout` 与
-  `InvalidState`；protocol 错误保留 `code` 与 `retryable`，供 TUI/CLI 分层处理。
+  `InvalidState`；`Timeout` 仅表示本地等待到期，不能与服务端
+  `Reply.error.code = runtime.timeout` 混同；protocol 错误保留 `code` 与 `retryable`，
+  供 TUI/CLI 分层处理。
 
 ### 5.2 请求表与关联
 
@@ -322,8 +326,9 @@ server 处理顺序：
    `Reply<T>`。
 7. 记录/释放请求槽：Unary 请求在响应发出后释放；Job 在返回 `Accepted { job_id }`
    后释放请求槽，由 Job 表继续跟踪。
-8. 用时超过 `RequestMeta.timeout_ms` 或默认超时：返回 `runtime.timeout`；请求后续结果
-   丢弃并记录诊断，已进入提交阶段的写入按服务规则收尾（MVP1 只读路径不涉及写入）。
+8. 用时超过 `RequestMeta.timeout_ms` 或默认超时：server 仍以合法 `Reply` 返回
+   `ok=false` 与 `runtime.timeout`；请求后续结果丢弃并记录诊断，已进入提交阶段的写入
+   按服务规则收尾（MVP1 只读路径不涉及写入）。client 收到后保留为 `Ok(reply)`。
 9. 客户端 `runtime.cancel`：仅作用于本会话在途 `RequestId`；受理返回 `CancelResult`，
    最终原请求以 `runtime.cancelled` 或正常结果结束；未知/已完成返回
    `runtime.request_not_found`。
@@ -354,18 +359,21 @@ pub struct JobTable {
 }
 ```
 
-- `index.update` / `index.rebuild` 是 MVP1 的 Job 原语；服务原语返回
-  `Accepted { job_id }` 后立即释放请求槽。
+- `index.update` / `index.rebuild` 是 MVP1 的会话 Job 原语；服务原语返回
+  `Accepted { job_id }` 后立即释放请求槽。按 #23 P9，只有本会话手动任务进入 Job 表；
+  自动建库与自动增量由 server 持有，共用同一 JobId 分配器，但不登记到会话 Job 表，
+  也不发送 `runtime.job.*` 事件；其进度只通过 `index.status.task` 展示。
 - Job 状态迁移：`Queued → Running → Succeeded | Failed`；取消请求进入 `Cancelling`，
   安全点后变为 `Cancelled`，竞态以 server 实际终态为准。
 - 进度事件由 Job 表节流并合并，最新进度保留；事件 topic 为 `runtime.job.queued`、
   `runtime.job.progress`、`runtime.job.cancelling`、`runtime.job.completed`、
-  `runtime.job.failed`、`runtime.job.cancelled`，scope 为 `Job(job_id)`。
-- `runtime.job.status` 返回 `JobInfo`；`runtime.job.cancel` 请求取消；未知 Job 返回
-  `runtime.job_not_found`。
+  `runtime.job.failed`、`runtime.job.cancelled`，scope 为 `Job(job_id)`，仅覆盖手动 Job。
+- `runtime.job.status` 返回 `JobInfo`；`runtime.job.cancel` 请求取消；未知 Job、自动任务
+  的 JobId 或已淘汰记录返回 `runtime.job_not_found`，自动任务继续执行。
 - Job 结果通过 `codec::decode_job_result::<P>(job)` 解码为 `IndexJobResult`；终态
   记录保留最近 64 个，淘汰后查询返回未知 Job。
-- 会话关闭取消运行中的 Job；已完成的终态结果随会话释放。
+- 会话关闭仅取消运行中的手动 Job；自动任务由 server 持有并继续执行；已完成的手动终态
+  结果随会话释放。
 
 ## 6 订阅与事件投递
 
@@ -426,10 +434,10 @@ MVP1 相关事件与 scope：
 | Topic | Scope | 客户端用途 |
 | --- | --- | --- |
 | `document.changed` | `Document(path)` | 当前文档失效、刷新 View/大纲/反链；`history_state=lagged` 作为警告 |
-| `workspace.scan_updated` | `Workspace` | 刷新文件树、扫描覆盖提示与状态栏 |
+| `workspace.scan_updated` | `Workspace` | 可见路径集合变化（含数量不变的改名，250 ms 合并）后刷新文件树、分页、扫描覆盖提示与状态栏 |
 | `workspace.config_changed` | `Workspace` | MVP1 仅刷新状态/提示；config 查询不在必需集 |
-| `index.updated` / `index.failed` | `Workspace` | 刷新搜索/反链/索引状态与 View 诊断 |
-| `runtime.job.*` | `Job(job_id)` | 索引任务进度、终态与失败提示 |
+| `index.updated` / `index.failed` | `Workspace` | 刷新搜索/反链/索引状态与 View 诊断；自动任务完成也更新 `index.status` |
+| `runtime.job.*` | `Job(job_id)` | 仅本会话手动索引任务进度、终态与失败提示；自动任务见 `index.status.task` |
 | `runtime.resync_required` | 运行时控制事件（会话级；载荷列出受影响 scopes） | 按 scope 重新同步客户端状态 |
 | `runtime.session_closing` | `Session` | 退出或显示服务关闭提示 |
 | `media.ready` / `media.failed` | `Document(path)` | MVP1 只保留占位/降级语义，不调用 `media.read` |
@@ -437,6 +445,10 @@ MVP1 相关事件与 scope：
 scope 匹配使用协议 `EventScope` 的精确语义：`Document(path)` 只匹配该路径，
 `Workspace`/`Index`/`Session` 无 id，`Job(job_id)` 只匹配该 Job。订阅不自动扩展到
 其他文档路径，TUI 必须在切换文档时显式更新订阅。
+
+`workspace.scan_updated` 沿用现有载荷，client 不按文档数是否变化决定刷新；收到事件即
+重读当前可见前缀与根页。分页请求若遇到 `scan_updated_at` 变化，丢弃旧页并从第一页
+重读。
 
 ## 7 Policy 设计
 
@@ -538,8 +550,10 @@ User 可订阅上述事件，跨工作区或未注册 topic 不进入投递队�
 - policy 拒绝 → `permission.denied`；
 - 事件处理器/投影失败记本地诊断，不回滚已提交业务结果，不改变已发送的成功响应；事件
   发送失败关闭会话；
-- `Reply.warnings`（例如 `history.lagged`）独立于 `ok` 与 `error`，不转换为
-  `ErrorInfo`。
+- `Reply.warnings`（例如 `history.lagged`、`index.pinyin_unsupported`）独立于 `ok` 与
+  `error`，不转换为 `ErrorInfo`；`index.pinyin_unsupported` 由 protocol
+  `domain::index::warnings` 导出，显式启用 `index.pinyin` 时随 `search.query`、
+  `search.find`、`workspace.status` 的正常回复返回，仍按原文匹配。
 
 `error.rs` 提供：
 
@@ -587,10 +601,15 @@ start_embedded
 - 握手：版本 major/minor、required/optional 原语与能力、TerminalProfile、重复
   hello、握手超时；
 - 会话：in-flight 限制、重复 RequestId、乱序响应、generation 回传、超时、取消竞
-  态、幂等键；
-- Job：Accepted 释放请求槽、进度节流、取消、失败、会话关闭取消、终态保留与淘汰；
+  态、幂等键；`request_wait` 对带 warning/业务错误/服务端超时的合法回复保持
+  `Ok(reply)`，本地等待超时与断开返回 `Err(ClientError)`；
+- Job：Accepted 释放请求槽、进度节流、取消、失败、会话关闭取消手动 Job、终态保留与
+  淘汰；自动任务不进入 Job 表、无 `runtime.job.*` 事件、`runtime.job.status` /
+  `runtime.job.cancel` 返回 `runtime.job_not_found`；
 - 订阅/事件：scope/topic 过滤、同 scope 顺序、进度合并、队列溢出
-  `runtime.resync_required`、重连重新订阅；
+  `runtime.resync_required`、重连重新订阅；`workspace.scan_updated` 覆盖数量不变改名与
+  分页 `scan_updated_at` 变化；
+- 警告：`index.pinyin_unsupported` 在搜索、查找、状态的正常回复中独立保留；
 - policy：User 允许列表、未知原语、能力缺失、非 User 主体、事件订阅过滤；
 - 错误：`ErrorReport` 多错误投影、warnings 独立、协议错误码映射；
 - 关闭：Draining、连接关闭、线程 join、锁释放与异常路径。

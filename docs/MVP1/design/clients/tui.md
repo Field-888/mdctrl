@@ -1,6 +1,6 @@
 # TUI 事件循环与状态设计
 
-> 文档状态：评审中 · 最后复核：2026-12-18
+> 文档状态：评审中 · 最后复核：2026-12-22
 
 > TUI 只持有视图与交互状态：同步事件循环驱动输入、后端消息与重绘，文档内容与布局始终来自 server。
 
@@ -172,7 +172,8 @@ pub enum BackendError {
 - `UiRequest`/`BackendMessage` 是 TUI 内部边界，不进入 wire；CLI 适配器把它们映射为
   protocol 请求与响应/事件。
 - `BackendReply` 保留 `Reply.data`、`Reply.error`、`Reply.warnings`；`error` 存在时
-  `data` 可以为空，`warnings` 独立于成功/失败（如 `history.lagged`）。
+  `data` 可以为空，`warnings` 独立于成功/失败（如 `history.lagged`、
+  `index.pinyin_unsupported`）；警告按通用提示显示，不改变操作结果。
 - `RequestId` 由后端/会话生成并返回；TUI 在本地 `pending` 表保存请求上下文（查询
   令牌、generation、路径、视口等）。`generation` 只在 document.view 响应用于校验。
 - `Backend::send` 不阻塞；`poll` 非阻塞或等待至多 `timeout`；`cancel` 尽力取消；
@@ -312,8 +313,9 @@ TUI 在握手完成后建立第一组订阅：
   `index.updated`、`index.failed`、`health.updated` 等 workspace 级通知；
 - `Index` scope（如 server 按 scope 投递）：与 workspace 级索引事件兼容；
 - `Document(path)` scope：只针对当前打开的文档订阅 `document.changed` 及媒体事件；
-- `Job(job_id)` scope：在收到 `Accepted` 后订阅当前索引任务，终态后保留近期事件或
-  取消订阅。
+- `Job(job_id)` scope：仅在收到本会话手动 `index.update`/`index.rebuild` 的 `Accepted`
+  后订阅；自动任务不在会话 Job 表，只通过 `index.status.task` 展示进度，不订阅 Job
+  scope，也不收到 `runtime.job.*` 事件。
 
 会话保存订阅 ID：
 
@@ -333,11 +335,11 @@ struct Subscriptions {
 | 事件 | 客户端动作 |
 | --- | --- |
 | `document.changed` | 若是当前文档：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/链接；`history_state=lagged` 显示警告但不阻塞阅读。若是其他路径：刷新文件树/当前搜索结果的过期标记 |
-| `workspace.scan_updated` | 更新扫描覆盖提示；刷新文件树（`document.list`）与状态栏 |
-| `index.updated` | 更新 `IndexStatus` 缓存；标记搜索结果/反链过期，按需重新查询；更新 View 的行内诊断/链接可重新请求当前 View |
+| `workspace.scan_updated` | 可见路径集合变化（含数量不变的改名，250 ms 合并）后刷新文件树（`document.list`）、分页与扫描覆盖提示；不按文档数判断是否刷新 |
+| `index.updated` | 更新 `IndexStatus` 缓存；标记搜索结果/反链过期，按需重新查询；自动任务完成也通过此处收敛；更新 View 的行内诊断/链接可重新请求当前 View |
 | `index.failed` | 更新索引状态与 `last_error`；保留旧索引/旧结果，显示失败提示 |
-| `runtime.job.*` | 更新 `IndexTaskView`、进度、终态；`completed/failed/cancelled` 后查询 `index.status`，按结果刷新搜索/反链 |
-| `runtime.resync_required` | 按 scopes 重新查询：`workspace.status`、`index.status`、当前 View、文件树、当前 Job；保留订阅关系，不重放旧事件 |
+| `runtime.job.*` | 仅更新本会话手动 Job 的进度、终态；`completed/failed/cancelled` 后查询 `index.status`，按结果刷新搜索/反链 |
+| `runtime.resync_required` | 按 scopes 重新查询：`workspace.status`、`index.status`、当前 View、文件树与当前手动 Job（自动任务由 `index.status` 收敛）；保留订阅关系，不重放旧事件 |
 | `runtime.session_closing` | 停止新请求，提示服务关闭，走终端恢复并返回 `ServerClosed` |
 | `media.ready` / `media.failed` | MVP1 仅记录占位状态；不调用 `media.read`；若当前 View 有该资源且需要更新占位，可用当前 `document_version` 请求一次 View |
 | 未知 topic | 忽略并记录诊断，不影响已有状态 |
@@ -465,14 +467,19 @@ DocumentViewRequest {
 | `protocol.limit_exceeded` | 缩小 viewport 高度/结果 limit 或提示缩小查询；View 缩小高度重试 | 继续运行 |
 | `index.unavailable` | 搜索/反链面板显示“索引不可用”；文件树、阅读与导航仍可用 | 继续运行 |
 | `index.busy` | 索引面板显示当前任务与 `job_id`，不重复提交；提示稍后重试 | 继续运行 |
+| `runtime.job_not_found` | 自动任务 JobId 不经 `runtime.job.*` 查询；若本地已接受的手动 Job 记录失效，则清除记录并重查 `index.status`，保留自动任务进度 | 继续运行 |
 | `index.failed` | 保留旧索引/旧搜索结果，显示失败与 `last_error` | 继续运行 |
 | `runtime.timeout` / `runtime.overloaded` | 只读查询退避一次；保留旧 View/结果；不自动重试重建 | 继续运行 |
 | `path.rejected` | 拒绝跳转/打开，提示工作区边界 | 继续运行 |
 | 终端探测/绘制失败 | 尝试恢复终端；记录诊断 | 返回 `TuiError::Terminal` |
 | 渲染 panic | panic hook 恢复终端后输出诊断，避免终端损坏 | 非零退出 |
 
-错误码与退出码映射由 CLI 负责；TUI 不自行把业务/协议错误转换成 CLI 退出码。具体
-`history.lagged` 显示为可关闭警告，不使搜索/View 失败。
+错误码与退出码映射由 CLI 负责；TUI 不自行把业务/协议错误转换成 CLI 退出码。
+`BackendReply.warnings` 按通用 warning 处理：`history.lagged` 显示为可关闭警告，不使
+搜索/View 失败；显式启用 `index.pinyin` 时 `search.query`、`search.find` 与
+`workspace.status` 的 `index.pinyin_unsupported` 只作提示，仍展示原文匹配结果，不视为
+错误，也不改变操作结果或退出码。自动任务只通过 `index.status.task` 展示进度，不显示
+取消入口；仅本会话已接受且状态仍可取消的手动 Job 显示取消入口。
 
 ## 9 测试重点
 
@@ -481,6 +488,9 @@ DocumentViewRequest {
 - 状态：模式切换、覆盖层回退、导航栈边界、缓存失效；
 - 请求代次：latest/exact、generation、宽度不匹配、版本变化、错误重试；
 - 订阅/事件：文档切换订阅、乱序、`runtime.resync_required`、索引/文档事件独立过期；
+  `workspace.scan_updated` 数量不变改名刷新；自动任务无 `runtime.job.*`；
+- 警告/Job：`index.pinyin_unsupported` 提示不阻塞；自动任务仅 `index.status` 进度，手动
+  Job 取消入口条件；
 - 错误：每类错误码的降级与终端恢复；panic hook；无 TTY 测试后端。
 
 布局、栅格化、交互与 CI 测试分别见 [tui-rendering.md](tui-rendering.md)、

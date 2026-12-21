@@ -1,6 +1,6 @@
 # MVP1 clients 阶段设计
 
-> 文档状态：评审中 · 最后复核：2026-12-18
+> 文档状态：评审中 · 最后复核：2026-12-22
 
 > 在 MVP1 中交付 embedded 形态的 TUI、CLI、server 内 transport/policy 与 CI，完成“找—读—跳转”的只读客户端路径。
 
@@ -106,6 +106,13 @@ mdctrl-cli ──┘
 `dev-dependencies` 引入；`unicode-width`、`unicode-segmentation` 与 render 侧保持
 一致；MVP1 不引入异步运行时，CLI 参数解析使用标准库实现。
 
+server 侧依赖选型与引入顺序按 [#23](https://github.com/Field-888/mdctrl/issues/23) P1
+确认：clients 直接依赖维持 #17 结论，不直接依赖 `libsimple`、`rusqlite` 等 server
+依赖；`libsimple` 仅在 SV-09 独立验证 Windows、Linux、WSL 的构建、离线运行、召回与体积，
+验证通过并获人工确认后才加入 workspace；若回退 FTS5 `trigram`/短查询扫描，clients
+协议不变。`mdctrl-cli` 嵌入 server，其 release 体积基线包含 server 依赖，仍在任务 1
+记录。
+
 | 依赖 | 用途 | 许可 | 使用位置 | 体积影响 | 状态 |
 | --- | --- | --- | --- | --- | --- |
 | `ratatui` | 终端后端与缓冲区适配；布局与 Cell Grid 自研 | MIT | `mdctrl-tui` | 主要编译体积来源之一；启用默认 feature 前做裁剪评估，任务 1 记录 release 二进制增量与 `cargo bloat` 基线 | 已确认（#17） |
@@ -150,10 +157,11 @@ mdctrl-cli ──┘
 
 | 事项 | 影响 | 跟踪 |
 | --- | --- | --- |
-| 新增依赖确认 | TUI/CLI 与测试的构建依赖 | [#17](https://github.com/Field-888/mdctrl/issues/17) 已确认方案一，本表已补充体积影响说明 |
-| server 嵌入式启动入口、Bus/事件句柄与生命周期 | `mdctrl-cli` 与 `mdctrl-server` 的公共边界 | [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认方案一，按 `mdctrl-server` 根导出 `EmbeddedClient` 调整；细节由 #15 细化 |
+| 新增依赖确认 | TUI/CLI 与测试的构建依赖 | [#17](https://github.com/Field-888/mdctrl/issues/17) 已确认方案一，本表已补充体积影响说明；server 侧依赖按 [#23](https://github.com/Field-888/mdctrl/issues/23) P1 确认，`libsimple` 独立验证通过后才加入 workspace |
+| server 嵌入式启动入口、Bus/事件句柄与生命周期 | `mdctrl-cli` 与 `mdctrl-server` 的公共边界 | [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认方案一，按 `mdctrl-server` 根导出 `EmbeddedClient` 调整；细节由 #15/#22 细化 |
+| 跨模块接口与技术决策（P1～P9） | CLI/TUI 契约、文件树刷新、拼音警告与自动任务展示 | [#23](https://github.com/Field-888/mdctrl/issues/23) 已确认 clients 项 P1/P2/P5/P7/P9；结论见 [interfaces.md](interfaces.md#5-跨方向确认结果) |
 | protocol implementation 的枚举 wire 值（`snake_case`）与既有 clients 文档示例不一致 | CLI JSON、快照与文档一致性 | [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认方案一：wire 值保持 `snake_case`，既有 CLI/TUI 文档另开修正 PR |
-| `EventScope::Document` 仅覆盖单个文档路径；TUI 切换文档时需更新订阅 | 当前文档刷新与事件覆盖 | 在 [transport-policy.md](transport-policy.md) 与本 Issue 评审中确认 |
+| `EventScope::Document` 仅覆盖单个文档路径；TUI 切换文档时需更新订阅 | 当前文档刷新与事件覆盖 | TUI 切换文档时更新订阅；按 [#23](https://github.com/Field-888/mdctrl/issues/23) P7，`workspace.scan_updated` 覆盖数量不变改名，见 [tui-interaction.md](tui-interaction.md#32-加载与刷新) |
 | 终端 ambiguous-width 字符与中文宽度 | 本地标签与预览对齐 | 与 foundation 宽度夹具共同确认，见 [tui-rendering.md](tui-rendering.md) |
 
 ## 6 验收对应
@@ -185,5 +193,5 @@ mdctrl-cli ──┘
 - [x] 提供与需要的接口明确，提案接口已用 Issue 跟踪；
 - [x] 测试方案、验收标准与任务拆分覆盖 MVP1 验收标准；
 - [x] 与现有 crate 技术文档一致；发现的枚举 wire 值冲突已登记 [#19](https://github.com/Field-888/mdctrl/issues/19)；
-- [x] 新增依赖已确认并补充体积影响说明 [#17](https://github.com/Field-888/mdctrl/issues/17)；server 嵌入式入口与跨模块接口已确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；枚举 wire 值已确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；
+- [x] 新增依赖已确认并补充体积影响说明 [#17](https://github.com/Field-888/mdctrl/issues/17)；server 嵌入式入口与跨模块接口已确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；枚举 wire 值已确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；跨方向决策 P1/P2/P5/P7/P9 已确认并落写设计 [#23](https://github.com/Field-888/mdctrl/issues/23)；
 - [x] 文档链接、格式与 `docs/MVP1/design/README.md` 的 clients 设计入口已更新；文档状态为 `评审中`。
