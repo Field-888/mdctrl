@@ -1,6 +1,6 @@
 # MVP1 core 阶段设计
 
-> 文档状态：草案 · 最后复核：2026-12-22
+> 文档状态：草案 · 最后复核：2026-12-23
 
 **维护人**：Field-888
 
@@ -33,7 +33,7 @@ flowchart LR
     B["Bus"]
     E["Error"]
   end
-  R["mdctrl-render<br/>元数据、标签、生命周期、链接语义"]
+  R["mdctrl-render<br/>元数据、标签、生命周期"]
   S["mdctrl-server<br/>I/O、持久化、调度、ID、协议投影"]
 
   P --> W
@@ -56,7 +56,7 @@ MVP1 的 core 范围包括四块领域能力与统一错误模型：
 | 模块 | MVP1 实现内容 | 主要使用方 |
 | --- | --- | --- |
 | Workspace | 根标记与状态分类、路径词法校验、配置模型与组装、配置警告 | server 启动、配置加载、路径校验 |
-| Document | 文档状态与观察合并、元数据、标签、生命周期、链接分类、摘要、exact 版本检查 | server 文档发布与投影；render 元数据与链接规则 |
+| Document | 文档状态与观察合并、元数据、标签、生命周期、链接分类、摘要、exact 版本检查 | server 文档发布与投影；render 元数据与标签/生命周期规则 |
 | History | 最小观察聚合、`History::new` / `Default`、Modified series、`observe` 与按既有 ID 重放 | server 基础历史写入与恢复 |
 | Bus | 内部标识、命令/查询/事件注册、Service/Registrar/Registration、事件队列与同步分派 | server 组合根、服务注册与运行时分派 |
 | Error | `CoreError`、`ErrorReport`、模块错误枚举与错误码映射 | server 错误投影、日志与 client 错误展示 |
@@ -192,7 +192,7 @@ impl ErrorReport {
 | --- | --- | --- |
 | `WorkspaceError` | `NotFound`、`NotInitialized`、`Locked`、`ConfigInvalid`、`ConfigConflict`、`ConfigForbidden`、`SchemaUnsupported`、`SchemaMigrationFailed`、`StateInvalid`、`NotWritable`、`PathRejected` | `workspace.not_found`、`workspace.not_initialized`、`workspace.locked`、`workspace.config_invalid`、`workspace.config_conflict`、`workspace.config_forbidden`、`workspace.schema_unsupported`、`workspace.schema_migration_failed`、`workspace.state_invalid`、`workspace.not_writable`、`path.rejected` |
 | `DocumentError` | `NotFound`、`Unreadable`、`StateUnknown`、`VersionMismatch` | `document.not_found`、`document.unreadable`、`document.state_unknown`、`document.version_mismatch` |
-| `HistoryError` | `NotFound`、`NodeNotFound`、`ProvenanceNotFound`、`Unavailable` | `history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable`；MVP1 观察路径不产生查询/溯源错误，`Unavailable` 由 server 历史存储边界使用 |
+| `HistoryError` | `NotFound`、`NodeNotFound`、`ProvenanceNotFound`、`Unavailable` | `history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable`；MVP1 观察路径不产生查询/溯源错误，`Unavailable` 只由 server 历史存储边界与后续查询路径使用，不进入 MVP1 协议回复 |
 | `BusError` | `DuplicateCommand`、`DuplicateQuery`、`DuplicateEvent`、`NamespaceConflict`、`UnknownCommand`、`UnknownQuery`、`HandlerFailed`、`TypeMismatch`、`InvalidId`、`InvalidRegistration`、`RegistrationClosed` | `HandlerFailed` 保留原 `CoreError` 的码与 details；其余内部注册/分派错误映射为 `internal` |
 
 错误上下文只包含工作区相对路径、版本、标识、配置层与点分隔键路径，不包含绝对外部路径、凭据、环境变量或进程句柄。`WorkspaceError::Locked` 使用可投影的 `LockHolder { pid, mode, started_at, protocol_version }`；`DocumentError::VersionMismatch` 在存在当前版本时携带 `current`；`HistoryError::Unavailable { reason, source }` 把底层来源保留在 source 链，不进入公开 details。`BusError::HandlerFailed` 通过透明源包装保留处理器错误，其 `code()` 与 `details()` 委托原始 `CoreError`，不会把领域错误降级为 `internal`。
@@ -201,7 +201,7 @@ impl ErrorReport {
 
 ### 4.1 模型、根与状态分类
 
-Workspace 表达工作区身份、根路径、状态、schema 版本与有效配置。core 中的 `WorkspaceRoot` 只保存由 server 规范化后的绝对路径并校验其为非空绝对路径；文件发现、标记读取、加锁、初始化和迁移由 server 执行，core 只接收输入并做分类与校验。
+Workspace 表达工作区身份、根路径、状态、schema 版本与有效配置。core 中的 `WorkspaceRoot` 只保存由 server 规范化后的绝对路径并校验其为非空绝对路径；文件发现、标记读取、加锁、初始化和迁移由 server 执行，core 只接收输入并做分类与校验。`display_name` 不进入 core 的 `Workspace` 模型，由 server 从工作区根目录名派生并同时投影到 `WorkspaceInfo` 与 `WorkspaceStatus`，不暴露绝对路径。
 
 ```rust
 pub struct Workspace {
@@ -352,13 +352,43 @@ flowchart LR
 
 ### 5.2 元数据、标签与生命周期
 
-`DocumentMetadata` 包含 `title`、`tags`、`lifecycle` 与原始 `frontmatter: BTreeMap<String, Value>`。`title` 由 render/server 按 frontmatter 标题优先、首个标题其次的规则归一化后传入；`frontmatter` 保留解析后的原始键值。`DocumentLifecycle` 包含 `state`、可选 `reviewed_at` 和可选 `owner`，`DocumentLifecycleState` 使用 `Draft`、`Review`、`Confirmed`、`Archived`、`Unknown`。`TagSet` 包含可选内置标签 `BuiltinTag` 与自定义标签列表 `Vec<String>`，内置标签为 `overview`、`design`、`guide`、`reference`、`operations`、`policy`、`release`、`note`。
+core 的 `DocumentMetadata` 包含 `title`、`tags`、`lifecycle` 与原始 `frontmatter: BTreeMap<String, Value>`，是领域模型；protocol 的同名 `DocumentMetadata` 是“摘要 + frontmatter”载荷，两者职责不同。`title` 由 render/server 按 frontmatter 标题优先、首个标题其次的规则归一化后传入；`frontmatter` 保留解析后的原始键值。`DocumentLifecycle` 包含 `state`、可选 `reviewed_at` 和可选 `owner`，`DocumentLifecycleState` 使用 `Draft`、`Review`、`Confirmed`、`Archived`、`Unknown`。`TagSet` 包含可选内置标签 `BuiltinTag` 与自定义标签列表 `Vec<String>`，内置标签为 `overview`、`design`、`guide`、`reference`、`operations`、`policy`、`release`、`note`。
 
-`TagSet::classify(raw)` 接收 frontmatter 中的字符串标签，返回 `TagClassification { tags, ignored_builtin }`。标签先做首尾空白清理；内置标签按 ASCII 大小写无关匹配，多个内置标签取第一个，其余记入 `ignored_builtin` 供调用方即时使用；自定义标签转小写并归一化为 kebab-case，去重且保留首次出现顺序，不能复用内置名称，未注册自定义标签仍保留在列表中。`DocumentLifecycle::normalize(state, reviewed_at, owner)` 识别四种生命周期值，缺失或非法值归一化为 `Unknown`，复核时间与 owner 按输入保留。render 在构建 `DocMetadata` 时调用这两个纯函数并只保留归一化后的 `TagSet`、生命周期和元数据；`ignored_builtin` 不写入 `DocumentMetadata`，server 根据 `frontmatter` 中保留的原始标签值生成多内置标签诊断，并组装 `DocumentObservation`。
+`TagSet::classify(raw)` 接收 frontmatter 中的字符串标签，返回 `TagClassification { tags, ignored_builtin }`。标签先做首尾空白清理；内置标签按 ASCII 大小写无关匹配，多个内置标签取第一个，其余记入 `ignored_builtin` 供调用方即时使用；自定义标签转小写并归一化为 kebab-case，去重且保留首次出现顺序，不能复用内置名称，未注册自定义标签仍保留在列表中。`DocumentLifecycle::normalize(state, reviewed_at, owner)` 识别四种生命周期值，缺失或非法值归一化为 `Unknown`，复核时间与 owner 按输入保留。render 在构建 `DocMetadata` 时调用这两个纯函数并只保留归一化后的 `TagSet`、生命周期和元数据；`ignored_builtin` 不写入 `DocumentMetadata`，server 根据 `frontmatter` 中保留的原始标签值生成多内置标签诊断并组装 `DocumentObservation`。多内置标签诊断以文档级 `ViewDiagnostic` 投影，稳定 code 为 `document.tag_conflict`、严重度为 warning，位置取 render 的可选 `DocMetadata.frontmatter_span` 转换后的源码区间；字段缺失或无法定位时省略位置并按文档起始页返回。
 
 ### 5.3 链接分类
 
-`DocumentLink` 表达文档中的链接值，字段为 `target`、`kind`、可选 `anchor`、`source_span` 与可选 `resolved_path`。`LinkKind` 使用 `Document`、`Resource`、`External` 与 `Unresolved`；server/index 负责将原始目标解析为 `ResolvedTarget` 和 `LinkResolution { target, resolved_path, anchor_exists }`，core 只做最终分类，不解析 URL、不检查文件系统、不生成标题锚点。
+`DocumentLink` 表达文档中的链接值，字段为 `target`、`kind`、可选 `anchor`、`source_span` 与可选 `resolved_path`。`LinkKind` 使用 `Document`、`Resource`、`External` 与 `Unresolved`；server/index 负责将原始目标解析为 `ResolvedTarget` 和 `LinkResolution`，core 只做最终分类，不解析 URL、不检查文件系统、不生成标题锚点。分类接口与输入类型固定为：
+
+```rust
+pub enum ResolvedTarget {
+    External,
+    Document,
+    Resource,
+    Directory,
+    Missing,
+    Internal,
+    OutsideWorkspace,
+    Invalid,
+}
+
+pub struct LinkResolution {
+    pub target: ResolvedTarget,
+    pub resolved_path: Option<DocumentPath>,
+    pub anchor_exists: bool,
+}
+
+impl DocumentLink {
+    pub fn classify(
+        raw_target: String,
+        anchor: Option<AnchorId>,
+        source_span: SourceSpan,
+        resolution: LinkResolution,
+    ) -> Self;
+}
+```
+
+server/index 在目标带 `#fragment` 时始终传入对应的 `anchor: Some(..)`，即使尚不确定锚点是否存在；`anchor_exists` 仅在取得目标文档大纲或等价锚点证据后填真实值，无法取得锚点材料时不得判定锚点缺失，按 `anchor_exists = true` 传入以保留目标，符合“文件存在而无当前锚点材料时不能判定锚点缺失”的边界。
 
 ```mermaid
 flowchart TD
@@ -510,7 +540,7 @@ Modified series 的追加条件同时满足：当前 head 指向状态为 Active
 
 ### 6.2 server 重放与持久化分工
 
-server 为每条路径持有 `History` 聚合，需要恢复时从 `history.db` 按 `seq` 升序读取该路径的 change 与所属节点，通过 `observe` 逐条重放。同一节点内使用不受限的 `SeriesPolicy`（`idle_ms`、`span_ms` 与 `max_changes` 均不构成限制）保证追加到既有节点，新节点使用 `max_changes = 0` 保证新建；`HistoryIdSource` 返回数据库中已有的节点和 change ID，server 每次核对 `ObservationOutcome` 的 ID 与新建标记，不一致时停止该路径写入并记录错误。
+server 为每条路径持有 `History` 聚合，需要恢复时从 `history.db` 按 `seq` 升序读取该路径的 change 与所属节点，通过 `observe` 逐条重放。同一节点内使用不受限的 `SeriesPolicy`（`idle_ms`、`span_ms` 与 `max_changes` 均不构成限制）保证追加到既有节点，新节点使用 `max_changes = 0` 保证新建；core 不新增单独构造器，server 以各字段类型可表示的最大值表达不受限（`DurationMs` 最大值与 `max_changes = u32::MAX`）。`HistoryIdSource` 返回数据库中已有的节点和 change ID，server 每次核对 `ObservationOutcome` 的 ID 与新建标记，不一致时停止该路径写入并记录错误。
 
 ```mermaid
 sequenceDiagram
@@ -614,7 +644,7 @@ Bus 不内置锁、线程池或异步运行时。server 持有 Bus 并在分派�
 
 core 与 protocol 的边界是基础值共享：core 使用 `DocumentPath`、`WorkspaceId`、`WorkspaceSchemaVersion`、`DocumentVersion`、`DocumentFingerprint`、`ConfigFingerprint`、`Timestamp`、`DurationMs`、`ByteSize`、`SourceSpan`、`Value`、`ErrorCode`、`AnchorId`，以及 History 所需的 `HistoryNodeId`、`ChangeId`、`ProvenanceId` 与 `ProtocolVersion`。core 不构造 protocol 的请求、回复或事件 DTO，不实现 serde；server 负责将 core 领域值投影为 protocol 载荷，并把 core 的 `ErrorReport` 单向投影为 protocol 的 `ErrorInfo`，protocol 错误不进入 core 领域错误。
 
-core 与 render 的接口集中在 Document 元数据和链接语义：render 调用 `TagSet::classify` 与 `DocumentLifecycle::normalize` 形成归一化元数据并返回 `DocMetadata`，server 据此组装 `DocumentObservation` 后同时交给 Document 与 History；`TagSet::classify` 返回的 `ignored_builtin` 由调用方即时使用，不进入 `DocumentMetadata`，server 从 `frontmatter` 原始标签生成冲突诊断。render 提取原始链接目标与锚点，server/index 产生 `LinkResolution`，core 的 `DocumentLink::classify` 完成 `LinkKind` 分类。标题优先级由 render/server 处理，core 保存归一化后的标题值。
+core 与 render 的接口集中在 Document 元数据规则（标签与生命周期）以及链接提取边界：render 调用 `TagSet::classify` 与 `DocumentLifecycle::normalize` 形成归一化元数据并返回 `DocMetadata`，server 据此组装 `DocumentObservation` 后同时交给 Document 与 History；`TagSet::classify` 返回的 `ignored_builtin` 由调用方即时使用，不进入 `DocumentMetadata`，server 从 `frontmatter` 原始标签生成冲突诊断。render 只提取原始链接目标与锚点，不依赖 core 的链接分类类型；server/index 产生 `LinkResolution`，core 的 `DocumentLink::classify` 完成 `LinkKind` 分类。标题优先级由 render/server 处理，core 保存归一化后的标题值。
 
 core 与 server 的协作遵循“server 持有实例与资源、core 执行纯操作”的分工：
 
@@ -624,6 +654,6 @@ core 与 server 的协作遵循“server 持有实例与资源、core 执行纯�
 | server 文档发布 | `Document::from_observation`、`Document::observe`、`Document::summary`、`Document::check_exact_version`、`DocumentLink::classify` | 同一份 `DocumentObservation` 同时交给 Document 与 History；core 不读取文件 |
 | server 历史写入与恢复 | `History::new`、`Default`、`History::observe`、`SeriesPolicy`、`ObservationContext`、`HistoryIdSource`、`ObservationOutcome` | 事务、补记、ID 生成和重放调度由 server 执行；core 只做观察转换 |
 | server 组合根与分派 | `Bus`、`Service`、`Registrar`、`Registration`、`EventHandler`、`EventPublisher`、`BusDiagnostic` | server 串行分派命令、安排查询快照和线程；Bus 不持有线程与锁 |
-| render 元数据构建 | `TagSet::classify`、`DocumentLifecycle::normalize`、`LinkKind` | render 负责 Markdown 抽取；core 负责领域归一化与分类 |
+| render 元数据构建 | `TagSet::classify`、`DocumentLifecycle::normalize` | render 负责 Markdown 抽取与元数据构建；core 负责领域归一化。render 只提取原始链接目标与锚点，链接解析证据与 `DocumentLink::classify` 由 server/index 与 core 完成 |
 
 MVP1 的跨模块约束在 core 中落为以下接口规则：P3 的 `History::new()` 与 `Default` 提供空聚合并支持 `observe` 重放；P4 的 Bus 事件订阅允许跨服务共享 topic；P6 的 `Timestamp::unix_millis` 与 `from_unix_millis` 供 History series 和 server 数据库边界共用。协议字段与长期语义分别见 [protocol 阶段设计](protocol.md) 与 [core 技术文档](../../../crates/mdctrl-core/README.md)；完整模块 API 见 [core 实现](../../../crates/mdctrl-core/implementation.md)。测试范围、夹具、命令与验收对应由 `testing.md` 统一维护，跨模块接口清单由 `interfaces.md` 汇总，本文保留领域模型、状态转换与校验规则本身。

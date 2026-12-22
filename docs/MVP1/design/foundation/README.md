@@ -167,7 +167,7 @@ foundation 的设计原则直接承接[产品愿景第 6 节](../../../vision.md
 - **版本语义各司其职**：`DocumentFingerprint` 表达内容身份，用于 exact 匹配和写入基准；`DocumentRevision` 只用于 server 生命周期内的排序与展示；`DocModelKey` 由内容指纹、parser 版本与解析选项版本组成；`IndexVersion` 与 `ViewGeneration` 由各自所有者维护，不互相替代。
 - **源码位置不可丢**：parse 与 doc-model 使用 `ByteSpan` 和共享 `SourceMap`，layout 生成 `SourceIndex` 与 `SourceSpan`；搜索命中、诊断、跳转与大纲定位都依赖这条位置链路。
 - **平台基线明确**：MVP1 仅面向 **Ubuntu-24.04 LTS**，构建与验收以该环境为准；Windows、Linux、WSL 三平台构建不作为 MVP1 的门禁，长期跨平台兼容仍由各 crate 技术文档约束。
-- **CJK 与宽度优先验证**：渲染与布局变更必须验证中文、全角标点、组合字符、emoji、Tab、超宽代码与 40–120 列终端；宽度规则由 render 统一提供，clients 与测试使用同一组夹具。
+- **CJK 与宽度优先验证**：渲染与布局变更必须验证中文、全角标点、组合字符、emoji、Tab、超宽代码与 40–120 列终端；宽度规则由 render 统一提供（ambiguous-width 默认按非 CJK 宽度处理），clients 与测试遵循同一组语料类别与宽度预期，各方向测试夹具按该规则自行维护。
 
 ## 5 文档地图与阅读路径
 
@@ -191,7 +191,7 @@ foundation 的阶段设计按主题拆分为以下子文档，均已按“逐份
 | 了解 foundation 全局 | 本文 → `interfaces.md` → 各模块设计 |
 | 实现 protocol | `protocol.md` → `interfaces.md` → [protocol 长期文档](../../../crates/mdctrl-protocol/README.md) |
 | 实现 core | `core.md` → `protocol.md` → `interfaces.md` → [core 长期文档](../../../crates/mdctrl-core/README.md) |
-| 实现 render | `render.md` → `protocol.md` → `media.md` → [render 长期文档](../../../crates/mdctrl-render/README.md) |
+| 实现 render | `render.md` → `core.md` → `protocol.md` → `media.md` → [render 长期文档](../../../crates/mdctrl-render/README.md) |
 | 接入 server / clients | `interfaces.md` → 对应模块设计 → `testing.md` |
 | 评审与验收 | 本文 → `interfaces.md` → 对应子文档 → `testing.md` |
 
@@ -212,6 +212,7 @@ flowchart TB
   README --> R
   README --> M
   README --> I
+  README --> T
   C --> P
   R --> C
   R --> P

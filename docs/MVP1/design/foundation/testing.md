@@ -60,14 +60,14 @@ foundation 的测试按层次覆盖从类型不变量到组合行为的不同粒
 | 快照策略 | CI 禁止自动写入新快照，快照变更需人工审阅并在 PR 说明原因 |
 | 时间与 ID | 测试注入固定时间、ID 与序列，不读取开发机环境或真实时钟 |
 
-foundation 测试使用以下夹具类别。特殊字节样例由测试代码生成或在夹具中固定，避免被编辑器换行或编码转换改写；夹具只服务 foundation 自身的测试，其他方向的测试夹具由各自测试设计维护。
+foundation 测试使用以下夹具类别。特殊字节样例由测试代码生成或在夹具中固定，避免被编辑器换行或编码转换改写；夹具只服务 foundation 自身的测试，宽度与语料类别与 interfaces/render 中的约定保持一致，其他方向的测试夹具由各自测试设计按同一规则维护。
 
 | 夹具类别 | 内容 | 用途 |
 | --- | --- | --- |
 | 源码位置与文本 | BOM、CRLF、LF、Tab、空行、零宽区间、实体与反斜杠转义、超长行、越界区间与非字符边界 | 验证 `SourceMap`、文本 helper 与行列/字节转换 |
 | Markdown 语法 | CommonMark/GFM、表格、任务列表、脚注、callout、frontmatter（YAML/TOML）、HTML、公式、Mermaid、图片、wiki 链接、引用链接 | parse 与 DocModel 构建 |
 | 畸形输入 | 未闭合 frontmatter、缺失引用、重复定义、非法锚点、超深/超大/超节点 | 诊断与 fatal 错误边界 |
-| CJK 与宽度 | 中文、全角标点、组合字符、emoji、ZWJ、宽表格、40/60/80/120 列宽度 | 字素簇、显示宽度、避头尾、表格堆叠 |
+| CJK 与宽度 | 中文、全角标点、组合字符、emoji、ZWJ、ambiguous-width 字符、宽表格、40/60/80/100/120 列宽度 | 字素簇、显示宽度（ambiguous-width 默认非 CJK/宽度 1）、避头尾、表格堆叠 |
 | 链接与锚点 | 相对链接、纯锚点、重复标题、中文标题、缺失锚点 | 锚点生成与链接分类输入 |
 | 媒体节点 | 公式、Mermaid、图片（块级/行内）、`alt`/目标/源码区间 | MVP1 媒体识别与文本降级 |
 | protocol DTO | 逻辑构造的请求、回复、事件、错误与 warning 最小/边界样例 | 类型编解码、描述符与校验 |
@@ -108,9 +108,9 @@ core 测试验证纯函数与领域值；不读取文件、不连接数据库、
 | Document 观察合并 | `Present` 缺失字段、`Unreadable`/`Unknown`/`Deleted` 保留上次可读值、初始不可读 | 状态与保留字段符合合并规则；不返回错误 | [core.md](core.md#51-模型与观察合并) |
 | 摘要与 exact 检查 | 未知/零值字段、版本缺失、指纹相同但修订号不同、指纹失配 | 摘要省略未知字段；exact 只比较指纹；失配返回 `document.version_mismatch` | [core.md](core.md#51-模型与观察合并) |
 | 标签与生命周期 | 多内置标签、重复/大小写/下划线自定义标签、非法生命周期、缺失字段 | 首个内置标签生效并返回 `ignored_builtin`；自定义归一化去重；生命周期归一为 `Unknown` | [core.md](core.md#52-元数据标签与生命周期) |
-| 链接分类 | Document/Resource/External/Unresolved、锚点存在/缺失、缺少 resolved_path、内部/越界/非法 | `LinkKind`、`anchor`、`resolved_path` 字段符合分类规则 | [core.md](core.md#53-链接分类) |
+| 链接分类 | Document/Resource/External/Unresolved、锚点存在/缺失/证据未知（`anchor_exists = true` 保留目标）、缺少 resolved_path、Directory/Missing/Internal/OutsideWorkspace/Invalid | `LinkKind`、`anchor`、`resolved_path` 字段符合分类规则 | [core.md](core.md#53-链接分类) |
 | History 观察转换 | 首次可读、同指纹重复观察、指纹变化、Modified series 边界、Unreadable/Deleted/Restored、Unknown 后同指纹 Present 恢复 | 节点 kind/状态/change 数正确；ID 只在新建节点/change 时消耗；`Unknown` 只改 head，同指纹 Present 恢复 head 状态与版本 | [core.md](core.md#61-mvp1-最小观察模型) |
-| History 重放等价 | 随机观察序列连续执行与逐步重放；同节点追加与新节点新建 | 最终聚合与结果一致；已有 ID 复用；重放不产生额外节点 | [core.md](core.md#62-server-重放与持久化分工) |
+| History 重放等价 | 随机观察序列连续执行与逐步重放；既有节点以 `DurationMs` 最大值与 `max_changes = u32::MAX` 追加，新节点以 `max_changes = 0` 强制新建 | 最终聚合与结果一致；已有 ID 复用；重放不产生额外节点 | [core.md](core.md#62-server-重放与持久化分工) |
 | Bus 注册与分派 | 命令/查询命名空间、重复注册、跨服务事件订阅、同服务重复订阅、注销、关闭、handler panic、失败命令事件丢弃 | 注册整体成功/失败；事件按注册顺序分派；诊断记录异常；`HandlerFailed` 保留原错误 | [core.md](core.md#7-bus) |
 | ErrorReport | 单错误、多错误、Bus handler 错误、顺序与 primary | 报告至少一条；顺序稳定；primary/entries 可读；code/details/source 保留 | [core.md](core.md#3-错误模型) |
 
@@ -126,12 +126,12 @@ render 测试验证纯函数解析、语义模型、布局、视口投影与缓�
 | 解析警告与诊断 | 超长行（内部 64 KiB）、嵌套深度超过警告阈值 64 但不超过 `max_depth`、未支持语法或非法扩展 | 保留 AST 与可用节点，并产生对应 `parse.*` 诊断 | [render.md](render.md#4-parse-解析前端) |
 | frontmatter 与元数据 | YAML/TOML、非法格式、根非对象、超 64 KiB、标题优先级、标签与生命周期非法 | 元数据字段正确；非法/超限产生诊断并继续正文；标题回退到首个标题 | [render.md](render.md#5-docmodel-语义模型) |
 | 块树与行内模型 | 嵌套列表/引用/callout、表格、代码、脚注、HTML、图片段落折叠、ID 分配 | `DocBlock`/`InlineItem`、`BlockId`/`MediaId`/`LinkId` 顺序与内容符合规则 | [render.md](render.md#5-docmodel-语义模型) |
-| 锚点与脚注 | 重复/中文/空标题、强调/代码标题、缺失/未引用脚注 | 锚点去重与诊断正确；脚注按首次引用编号；未引用定义保留 | [render.md](render.md#51-元数据锚点与脚注) |
+| 锚点与脚注 | 重复/中文/空标题、强调/代码标题、缺失/未引用脚注、内部脚注编号不变量破坏 | 锚点去重与诊断正确；缺失定义降级并产生诊断；脚注按首次引用编号；未引用定义保留；内部不变量破坏返回 `DocModelError::InvalidFootnoteReference` | [render.md](render.md#51-元数据锚点与脚注) |
 | 链接与媒体节点 | 链接语法与原始目标、引用缺失、公式/Mermaid/图片节点 | `DocLink` 与 `MediaNode` 区间正确；不解析工作区路径；不读取文件 | [render.md](render.md#52-链接与媒体节点) |
-| 宽度与断行 | CJK、全角标点、组合字符、emoji、ZWJ、Tab、长 URL、宽代码、40/60/80/120 列 | 字素簇不拆分；避头尾正确；硬断有诊断；显示宽度不超过布局宽度 | [render.md](render.md#61-宽度字素簇与断行) |
-| 块布局 | 各块类型、表格列宽压缩/堆叠、代码换行、脚注区、极窄物理限制 | 结构、样式、诊断正确；内容不静默截断；极窄产生 `layout.physical_limit` | [render.md](render.md#62-块布局规则) |
+| 宽度与断行 | CJK、全角标点、组合字符、emoji、ZWJ、ambiguous-width 字符、Tab、长 URL、宽代码、40/60/80/100/120 列 | 字素簇不拆分；ambiguous-width 按非 CJK/宽度 1；避头尾正确；硬断有诊断；显示宽度不超过布局宽度 | [render.md](render.md#61-宽度字素簇与断行) |
+| 块布局 | 各块类型、表格列宽压缩/堆叠、代码换行、控制字符、脚注区、极窄物理限制 | 结构、样式、诊断正确；内容不静默截断；控制字符替换为 `U+FFFD` 并产生 `layout.control_character`，表格压缩/堆叠产生对应诊断，极窄产生 `layout.physical_limit` | [render.md](render.md#62-块布局规则) |
 | 媒体降级 | 公式/Mermaid/图片，`displayable = false`，缺 fallback | 生成普通文本降级行，保留 `SourceSpan`/`block_id`，产生 `layout.media_fallback` | [render.md](render.md#63-媒体降级样式与源码索引) |
-| 视口与投影 | 空行、越界 start_line、height 0、width 0、宽/高度不匹配、诊断视口过滤、锚点映射 | 切片与 `RenderView` 正确；width 0 返回 `InvalidViewport`，正宽度失配返回 `WidthMismatch`，layout width 0 返回 `ZeroWidth`；不修改布局 | [render.md](render.md#7-view-视口投影) |
+| 视口与投影 | 空行、越界 start_line、height 0、width 0、宽度不匹配、诊断视口过滤、锚点映射 | 切片与 `RenderView` 正确；width 0 返回 `InvalidViewport`，正宽度失配返回 `WidthMismatch`，layout width 0 返回 `ZeroWidth`；不修改布局 | [render.md](render.md#7-view-视口投影) |
 | 缓存键与并发 | 内容/parser/options/width 变化、跨路径与修订复用、`Send + Sync` 断言 | 键组成与失效矩阵正确；同内容跨路径可复用；编译期断言通过 | [render.md](render.md#8-缓存键并发与错误) |
 | 确定性 | 相同输入重复执行；属性测试随机 Unicode 文档 | 输出逐项一致；断行/宽度不变量成立 | [render.md](render.md#8-缓存键并发与错误) |
 
@@ -154,7 +154,7 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 
 | foundation 验收项 | 对应测试 |
 | --- | --- |
-| protocol MVP1 原语、消息、载荷、错误、事件与握手/协商载荷正确（协商决策由 server 测试覆盖） | 4.1 protocol 矩阵 |
+| protocol MVP1 原语、消息、载荷、错误、事件与握手/协商载荷形状正确；协商决策属于运行时/传输测试，不在 foundation 内部范围 | 4.1 protocol 矩阵 |
 | core Workspace、Document、History、Bus、Error 子集正确 | 4.2 core 矩阵 |
 | render 解析、DocModel、布局、RenderView、源码映射正确 | 4.3 render 矩阵 |
 | GFM、表格、代码、引用、callout、frontmatter、媒体占位 | 3 夹具、4.3、4.4 |

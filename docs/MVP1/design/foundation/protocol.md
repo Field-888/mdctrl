@@ -1,6 +1,6 @@
 # MVP1 protocol 阶段设计
 
-> 文档状态：草案 · 最后复核：2026-12-22
+> 文档状态：草案 · 最后复核：2026-12-23
 
 **维护人**：Field-888
 
@@ -49,7 +49,7 @@ MVP1 的协议面围绕 embedded 只读阅读与检索组织，包含控制原�
 
 MVP1 的配置面采用只读模式：`workspace.status` 返回配置摘要，`workspace.config_changed` 通知配置变化，配置修改由用户直接编辑 `mdctrl.toml` 或本地配置文件完成，因此本阶段不设 `workspace.config.get` 与 `workspace.config.set` 原语。历史面只承载文档变化和事务结果所需的 `HistoryState`、`history.changed` 事件与 `history.lagged` 警告，完整历史查询与历史树 DTO 进入后续阶段。媒体面保留 `View.media` 字段，MVP1 中 server 固定返回空数组，render 把公式、Mermaid 与图片降级为普通布局行，因此协议不设 `media.read`、`media.*` 事件，也不引入 `Binary`/Base64。
 
-写入、健康检查、Agent、MCP 与插件等能力保留在长期 protocol 文档中，在各自阶段进入协议目录。`EventScope` 沿用长期枚举，包含 `session`、`workspace`、`document`、`index`、`health`、`job`、`agent` 与 `plugin`；MVP1 的订阅和事件投递使用 `session`、`workspace`、`document`、`index`、`job` 五类，`health`、`agent`、`plugin` 保留在 wire 枚举中，待后续阶段启用。
+写入、健康检查、Agent、MCP 与插件等能力保留在长期 protocol 文档中，在各自阶段进入协议目录。`EventScope` 沿用长期枚举，包含 `session`、`workspace`、`document`、`index`、`health`、`job`、`agent` 与 `plugin`；MVP1 的订阅和事件投递实际使用 `session`、`workspace`、`document` 与 `job` 四类，`index`、`health`、`agent`、`plugin` 保留在 wire 枚举中，待后续阶段启用；MVP1 的索引领域事件使用 `workspace` scope。
 
 ### 1.2 阶段约定
 
@@ -190,7 +190,7 @@ flowchart TB
 | 完整 `EventScope` 所需 | `RunId`、`PluginId` | 保持长期事件 scope 的 wire 形状稳定 |
 | 开放字符串 | `PrimitiveId`、`EventTopic`、`CapabilityId`、`ErrorCode`、`StyleToken` | 原语、事件、能力、错误与样式 token |
 
-`PrimitiveId` 与 `EventTopic` 使用点分隔的非空 ASCII 段，段内为小写字母、数字、下划线或连字符（`runtime.*` 归控制原语，其余为服务原语）；`CapabilityId` 使用 `area.feature` 两段式；`ErrorCode` 允许 `internal` 或 `domain.condition`（段内小写字母、数字与下划线）；`StyleToken` 接受未知的非空 ASCII 字符串且拒绝控制字符，由客户端对未知值回退到 `text`。这些开放字符串类型内置常量由私有宏在编译期校验字面量后生成。
+`PrimitiveId` 与 `EventTopic` 使用点分隔的非空 ASCII 段，段内为小写字母、数字、下划线或连字符（`runtime.*` 归控制原语，其余为服务原语）；`CapabilityId` 使用 `area.feature` 两段式，段内为小写字母、数字与下划线；`ErrorCode` 允许 `internal` 或 `domain.condition`（段内小写字母、数字与下划线）；`StyleToken` 接受未知的非空 ASCII 字符串且拒绝控制字符，由客户端对未知值回退到 `text`。这些开放字符串类型内置常量由私有宏在编译期校验字面量后生成。
 
 `DocumentPath` 是工作区相对 UTF-8 路径，使用 `/` 分隔，长度不超过 `MAX_PATH_BYTES`（4096 字节），拒绝前导 `/`、空段、`.`、`..`、NUL、盘符与 UNC 前缀，并拒绝大小写无关的 `.mdctrl` 或 `.git` 路径段。protocol 只执行词法校验，符号链接、真实路径与文件存在性由 server 的 workspace 校验完成。`AnchorId` 与 `BlockId` 是 wire 字符串标识，允许 Unicode 字母与 CJK，校验非空、无控制字符；锚生成的规则由 render 定义，protocol 不重写。
 
@@ -220,9 +220,9 @@ impl Timestamp {
 }
 ```
 
-`from_unix_millis` 接受有符号 UTC 毫秒值，支持 1970 年之前的负值；可表示范围与四位年份的 RFC 3339 UTC 时间一致，即 `0001-01-01T00:00:00.000Z` 至 `9999-12-31T23:59:59.999Z`。超出范围返回 `ValidationError::Invalid { message }`，格式化结果总是带 `Z` 与三位毫秒。`unix_millis` 完成反向转换，往返转换保持原毫秒值不变。转换由 protocol 内置纯计算完成，复用现有日期算法约束，不引入额外时间库；wire 上的表示保持 RFC 3339 UTC 毫秒字符串。
+`from_unix_millis` 接受有符号 UTC 毫秒值，支持 1970 年之前的负值；可表示范围与四位年份的 RFC 3339 UTC 时间一致，即 `0001-01-01T00:00:00.000Z` 至 `9999-12-31T23:59:59.999Z`。超出范围返回 `ValidationError::Invalid { message }`，格式化结果总是带 `Z` 与三位毫秒。`unix_millis` 完成反向转换，往返转换保持原毫秒值不变。转换由 protocol 内置公历（proleptic Gregorian）纯计算完成，仅依赖标准库，不引入额外时间库；wire 上的表示保持 RFC 3339 UTC 毫秒字符串。
 
-时间语义区分观察时间与发生时间：`observed_at` 由 server 生成，表示观察到变化的时间；`occurred_at` 来自外部来源。`DurationMs` 与 `ByteSize` 是非负 `u64` newtype；`SourcePosition` 的行号与列号均为 1-based，列按 Unicode 标量计数；`SourceSpan` 的结束端为开后区间；`Viewport.start_line` 为 0-based 布局行起点，宽度以终端 Cell 为单位；`PageRequest` 使用从零开始的 `offset`/`limit`，`PageInfo` 用 `truncated` 与可选 `total` 表达分页结果。`CoverageReason` 使用 `PermissionDenied`、`ReadFailed`、`RuleUnavailable`、`HistoryLagged` 与 `IndexUnavailable`，供扫描、索引与后续健康覆盖共用。
+时间语义区分观察时间与发生时间：`observed_at` 由 server 生成，表示观察到变化的时间；`occurred_at` 来自外部来源。`DurationMs` 与 `ByteSize` 是非负 `u64` newtype；`SourcePosition` 的行号与列号均为 1-based，列按 Unicode 标量计数；`SourceSpan` 使用半开区间（结束端不包含）；`Viewport.start_line` 为 0-based 布局行起点，宽度以终端 Cell 为单位；`PageRequest` 使用从零开始的 `offset`/`limit`，`PageInfo` 用 `truncated` 与可选 `total` 表达分页结果。`CoverageReason` 使用 `PermissionDenied`、`ReadFailed`、`RuleUnavailable`、`HistoryLagged` 与 `IndexUnavailable`，供扫描、索引与后续健康覆盖共用。
 
 `Value` 是 protocol 自有的开放 JSON 值，枚举公开但字段数值受限：整数位于 `-(2^53 - 1)..=(2^53 - 1)`，浮点必须为有限值，对象使用 `BTreeMap` 保证序列化顺序确定。`ValueLimits` 记录最大嵌套深度、字符串字节数与集合长度，由 server 提供生效值并通过 `validate::check_value` 检查。
 
@@ -277,13 +277,15 @@ pub enum EventScope {
 }
 ```
 
-MVP1 实际订阅与投递的 scope 为 `Session`、`Workspace`、`Document(path)`、`Index` 与 `Job(job_id)`；`Health`、`Agent`、`Plugin` 变体保留在 wire 枚举中以维持事件形状稳定，订阅校验由 server 的 policy 执行。每个 `EventScope` 使用 `{ kind, id? }` 的邻接标签 JSON 形状；事件信封仍为 `{ topic, scope, payload }`。未知 scope kind 按 `protocol.invalid_message` 拒绝，未知事件 topic 在事件分发层忽略，不进入领域状态。
+MVP1 实际使用 `Session`、`Workspace`、`Document(path)` 与 `Job(job_id)` scope；`Index`、`Health`、`Agent`、`Plugin` 变体保留在 wire 枚举中以维持事件形状稳定，订阅校验由 server 的 policy 执行。每个 `EventScope` 使用 `{ kind, id? }` 的邻接标签 JSON 形状；事件信封仍为 `{ topic, scope, payload }`。未知 scope kind 按 `protocol.invalid_message` 拒绝，未知事件 topic 在事件分发层忽略，不进入领域状态。
 
 `Reply<T>` 维护成功与失败的不变量：`ok=true` 时 `error` 为空，`ok=false` 时 `error` 必须存在；`warnings` 与成功、失败正交，不参与 `ok` 判断。`ErrorInfo` 包含稳定 `code`、英文 `message`、`retryable`、可选 `details` 与 `hint`；`Warning` 包含 `code`、`message` 与可选 `details`。错误码使用 `domain.condition`，事件 topic 使用 `domain.event`，两者分属独立命名空间。`history.lagged` 与 `index.pinyin_unsupported` 作为 `Warning.code` 使用，不进入错误族。
 
+`retryable` 按错误码定义：`protocol.*` 与参数/版本/权限类错误为 `false`，`runtime.timeout`、`runtime.overloaded`、`runtime.handshake_timeout`、`runtime.request_in_progress`、`runtime.session_closed`、`workspace.locked`、`document.state_unknown`、`index.busy` 等瞬时问题为 `true`，其余业务错误默认 `false`；未知开放错误码按 `false` 处理。`ErrorInfo.details` 为开放 JSON 对象，稳定字段包括 `document.unreadable.details.reason`（如 `parse_limit`）、`workspace.not_writable.details.area`、`index.unavailable.details.state`、`index.busy.details.{kind, job_id}`；多错误投影时 primary 为 `Reply.error`，其余条目按顺序进入 `details.related`，每个条目与 `ErrorInfo` 同构（`code`、`message`、`retryable`、可选 `details`、可选 `hint`）。各域错误码的 `retryable` 取值与长期 protocol 错误表一致。
+
 ### 4.2 握手、能力与运行时限制
 
-握手由 `runtime.hello` 完成。`Hello` 携带协议版本、wire schema 版本、客户端信息、required/optional 原语集合、required/optional server capability、client capability 与 `TerminalProfile`；`Welcome` 返回版本、`SessionId`、`ServerInfo`、`WorkspaceInfo`、principal、已协商原语、双侧 capability 与 `RuntimeLimits`。`ClientInfo` 包含 `ClientKind`、名称与版本；`WorkspaceInfo` 包含 `WorkspaceId`、`WorkspaceSchemaVersion` 与展示名；协议不在 wire 中暴露工作区绝对路径。
+握手由 `runtime.hello` 完成。`Hello` 携带协议版本、wire schema 版本、客户端信息、required/optional 原语集合、required/optional server capability、client capability 与 `TerminalProfile`；`Welcome` 返回协议版本、wire schema 版本、`SessionId`、`ServerInfo`、`WorkspaceInfo`、principal、已协商原语、双侧 capability 与 `RuntimeLimits`。`ClientInfo` 包含 `ClientKind`、名称与版本；`WorkspaceInfo` 包含 `WorkspaceId`、`WorkspaceSchemaVersion` 与展示名；展示名由 server 从工作区根目录名派生并与 `workspace.status.display_name` 使用同一值，协议不在 wire 中暴露工作区绝对路径。
 
 ```mermaid
 sequenceDiagram
@@ -303,7 +305,7 @@ sequenceDiagram
 
 `TerminalProfile` 包含宽高、可选单元格像素尺寸、`ColorDepth`（`Mono`、`Ansi16`、`Ansi256`、`TrueColor`）、`ImageProtocol`（`None`、`HalfBlock`、`Kitty`、`Sixel`、`ITerm2`）与 `ThemeMode`（`Light`、`Dark`、`Unknown`）。`RuntimeLimits` 包含 `max_message_bytes`、`max_inflight_requests`、`max_event_queue`、`max_results` 与 `max_view_lines`；具体数值由 server 在启动配置中确定，protocol 只定义字段和语义，client 按 `Welcome` 中公布的限额裁剪请求。
 
-版本协商按 major 与 minor 进行：major 一致时双方使用较低的 minor，major 不同时返回 `protocol.version_mismatch`。原语协商区分 required 与 optional：required 缺失返回 `protocol.unsupported_primitive` 并列出缺失项，optional 缺失时使用降级路径。server capability 区分 required 与 optional，required 缺失返回 `protocol.unsupported_capability`；client capability 为单一集合，缺失时双方走降级路径。MVP1 的 server capability 与 client capability 默认集合均为空，12 个服务原语由 embedded User 会话直接调用；`Hello` 与 `Welcome` 的能力字段仍完整协商，`workspace.read`、`workspace.propose`、`workspace.undo` 等能力在 Agent、Plugin 与写入阶段启用。`Hello` 与 `Welcome` 的重复项、重复握手、握手超时与握手前请求由 server 校验并返回对应运行时错误。
+版本协商按 major 与 minor 进行：major 一致时双方使用较低的 minor，major 不同时返回 `protocol.version_mismatch`。`WireSchemaVersion` 在 daemon transport 的握手信封校验，不匹配返回 `protocol.version_mismatch` 并关闭会话；embedded 使用 typed 值不做信封字节解码，但仍按同一版本语义比较 `Hello` 与 `Welcome` 的 wire schema 版本，不匹配同样拒绝握手。原语协商区分 required 与 optional：`Hello` 声明 required/optional `PrimitiveId`，MVP1 客户端声明所需服务原语（控制原语由 runtime 固定提供，也可按同一规则列入），`Welcome.primitives` 返回 server 支持的协商结果；required 缺失返回 `protocol.unsupported_primitive` 并列出缺失项，optional 缺失时使用降级路径。server capability 区分 required 与 optional，required 缺失返回 `protocol.unsupported_capability`；client capability 为单一集合，缺失时双方走降级路径。`Welcome.server_capabilities` 返回 server 支持的 server capability 集合，`Welcome.client_capabilities` 返回已确认的 client capability 集合，不把协商结果简化为双方字段的简单交集。MVP1 的 server capability 与 client capability 默认集合均为空，12 个服务原语由 embedded User 会话直接调用；`Hello` 与 `Welcome` 的能力字段仍完整协商，`workspace.read`、`workspace.propose`、`workspace.undo` 等能力在 Agent、Plugin 与写入阶段启用。`Hello` 与 `Welcome` 的重复项、重复握手、握手超时与握手前请求由 server 校验：重复握手返回 `protocol.invalid_message`，握手前请求返回 `runtime.handshake_required`，握手超时返回 `runtime.handshake_timeout`。
 
 ### 4.3 控制原语
 
@@ -311,7 +313,7 @@ sequenceDiagram
 
 | 原语 | 请求 | 回复 | 主要错误 |
 | --- | --- | --- | --- |
-| `runtime.hello` | `Hello` | `Welcome` | `protocol.version_mismatch`、`protocol.unsupported_primitive`、`protocol.unsupported_capability`、`runtime.handshake_timeout` |
+| `runtime.hello` | `Hello` | `Welcome` | `protocol.invalid_message`、`protocol.version_mismatch`、`protocol.unsupported_primitive`、`protocol.unsupported_capability`、`runtime.handshake_timeout`、`permission.denied`，以及握手工作区错误 `workspace.not_found`、`workspace.not_initialized`、`workspace.schema_unsupported`、`workspace.schema_migration_failed`、`workspace.state_invalid` |
 | `runtime.ping` | 空载荷 | `Pong { server_time }` | `runtime.session_closed` |
 | `runtime.status` | 空载荷 | `ServerStatus` | `runtime.session_closed` |
 | `runtime.catalog` | 空载荷 | `Catalog` | `runtime.session_closed` |
@@ -321,9 +323,29 @@ sequenceDiagram
 | `runtime.job.status` | `JobStatusRequest` | `JobInfo` | `runtime.job_not_found` |
 | `runtime.job.cancel` | `JobCancelRequest` | `JobInfo` | `runtime.job_not_found` |
 
-`Pong` 返回 server 时间；`ServerStatus` 包含协议版本、`ServerInfo`、运行时长、会话数、限制与 server capability；`Catalog` 返回按 `PrimitiveId` 排序的原语描述符和 server capability。`Subscribe` 携带 scope 列表与可选 topic 过滤，返回 `subscription_id`；`Unsubscribe` 只关闭对应订阅。`CancelRequest`/`CancelResult` 使用 `RequestId`，表示取消请求已受理，原请求最终结果仍由原 `RequestId` 返回。`JobStatusRequest` 与 `JobCancelRequest` 使用 `JobId` 并返回 `JobInfo`。
+`Pong` 返回 server 时间；`ServerStatus` 包含协议版本、`ServerInfo`、运行时长、会话数、限制与 server capability；`Catalog` 返回按 `PrimitiveId` 排序的原语描述符和 server capability。`Subscribe` 携带 scope 列表与可选 topic 过滤，返回 `subscription_id`；`Unsubscribe` 只关闭对应订阅。`CancelRequest`/`CancelResult` 使用 `RequestId`，表示取消请求已受理，原请求最终结果仍由原 `RequestId` 返回；未知或已结束的请求返回 `runtime.request_not_found`，被取消的**原请求**最终返回 `runtime.cancelled`，`runtime.cancel` 自身不返回 `runtime.cancelled`。`JobStatusRequest` 与 `JobCancelRequest` 使用 `JobId` 并返回 `JobInfo`。
 
-### 4.4 Job 类型与运行时事件
+### 4.4 运行时错误与会话控制
+
+MVP1 的运行时错误由 `runtime.*` 与通用 `protocol.*` 共同覆盖。握手前除 `runtime.hello` 外的请求返回 `runtime.handshake_required`；重复 `runtime.hello` 返回 `protocol.invalid_message`；握手超时返回 `runtime.handshake_timeout`；`runtime.hello` 的版本、原语与能力不匹配分别返回 `protocol.version_mismatch`、`protocol.unsupported_primitive`、`protocol.unsupported_capability`。`runtime.hello` 只接受可服务的工作区：`Ready` 与 `LocalOnly` 建立会话；`SharedOnly` 与 `Migrating` 由 server 在开始握手前完成补全或迁移，迁移失败返回 `workspace.schema_migration_failed`；`Error` 按原因返回 `workspace.schema_unsupported` 或 `workspace.state_invalid`；未找到根标记返回 `workspace.not_found`，根标记存在但初始化未完成返回 `workspace.not_initialized`；以上失败均关闭会话。embedded 形态下 `start_embedded` 在返回 client 前执行同一工作区预检，上述 `workspace.*` 错误也可能由启动入口直接返回；协议层 `runtime.hello` 保留相同错误集合与关闭会话语义，供未预检会话或其他 transport 使用。握手阶段主体策略拒绝返回 `permission.denied` 并关闭会话。`mdctrl init` 是会话建立前的显式初始化入口，不属于服务原语。
+
+| 运行时错误 | 典型场景 | retryable |
+| --- | --- | --- |
+| `runtime.handshake_required` | 握手前发送其他请求 | false |
+| `runtime.handshake_timeout` | 握手超时 | true |
+| `runtime.session_closed` | 会话已关闭 | true |
+| `runtime.cancelled` | 在途请求被取消后其原请求的最终结果；取消 Job 以 Job 终态 `Cancelled` 表达 | false |
+| `runtime.timeout` | 请求等待超过 `timeout_ms` 或默认超时 | true |
+| `runtime.request_id_conflict` | 同会话 in-flight 请求复用 `RequestId` | false |
+| `runtime.request_in_progress` | 幂等键对应请求仍在执行 | true |
+| `runtime.request_not_found` | 取消未知或已结束的请求 | false |
+| `runtime.job_not_found` | 查询或取消未知/自动任务 Job | false |
+| `runtime.subscription_not_found` | 结束未知订阅 | false |
+| `runtime.overloaded` | 在途请求达到 `max_inflight_requests` | true |
+
+`runtime.resync_required` 与 `runtime.session_closing` 使用 `Session` scope；`runtime.resync_required` 的载荷字段固定为 `{ scopes }`，并在事件队列溢出或投递异常时优先发送。客户端必须建立 `Session` scope 订阅以接收会话生命周期与控制事件；收到 `resync_required` 后按 `scopes` 重新查询当前快照并保留原订阅，发送失败时 server 关闭会话。Job 事件使用 `Job(job_id)` scope；`Index` scope 在 MVP1 保留，但当前索引领域事件使用 `Workspace` scope。
+
+### 4.5 Job 类型与运行时事件
 
 Job 状态使用 `JobState`：`Queued`、`Running`、`Cancelling`、`Succeeded`、`Failed` 与 `Cancelled`。`JobProgress` 包含 `done`、可选 `total` 与可选 `message`；`JobInfo` 包含 `job_id`、发起原语的 `primitive`、`state`、`progress` 与可选 `result: Value`。`index.update` 与 `index.rebuild` 的 `Reply` 为 `Accepted { job_id }`，最终结果通过 `JobInfo.result` 按 `JobPrimitive::Result` 解码为 `IndexJobResult`。`Job` 的创建、进度、取消和终态由 server 的 transport/index 设计执行。
 
@@ -354,7 +376,7 @@ MVP1 领域事件的 `EventScope` 映射为：`document.changed` 使用 `Documen
 
 ### 5.2 workspace
 
-workspace 域只提供 `workspace.status` 一个读原语，返回工作区身份、状态、配置摘要、扫描摘要与可选锁信息。`WorkspaceState` 使用 `Ready`、`SharedOnly`、`LocalOnly`、`Migrating`、`Error`，与 core 的状态分类一致；`ScanState` 使用 `Scanning`、`Ready`、`Incomplete`、`Error`；`ScanFailedRegion` 由路径与 `CoverageReason` 组成；`LockMode` 使用 `Embedded`、`Daemon`；`LockInfo` 包含进程、模式、启动时间与协议版本。
+workspace 域只提供 `workspace.status` 一个读原语，返回工作区身份、状态、配置摘要、扫描摘要与可选锁信息。`WorkspaceStatus` 包含 `workspace_id`、`schema_version`、`state`、`display_name`、`config_summary`、`scan_summary` 与可选 `lock`；`display_name` 由 server 从工作区根目录名派生，与 `Welcome.workspace` 使用同一值。`WorkspaceState` 使用 `Ready`、`SharedOnly`、`LocalOnly`、`Migrating`、`Error`，与 core 的状态分类一致；`ScanState` 使用 `Scanning`、`Ready`、`Incomplete`、`Error`；`ScanFailedRegion` 由路径与 `CoverageReason` 组成；`LockMode` 使用 `Embedded`、`Daemon`；`LockInfo` 包含进程、模式、启动时间与协议版本。`workspace.status` 的 `Reply.warnings` 承载 `history.lagged` 等不阻断查询的警告；显式启用 `index.pinyin` 时也承载 `index.pinyin_unsupported`。
 
 `WorkspaceStatus.config_summary` 使用 `ConfigSummary { sections: Vec<String>, warnings: Vec<ConfigWarning> }`；`sections` 取 core 配置模型的分区名，`warnings` 保留结构化信息：`ConfigWarning { layer: ConfigLayerKind, key_path: String, kind: ConfigWarningKind, message: Option<String> }`，其中 `ConfigLayerKind` 取 `Shared` 或 `Local`。`ConfigWarningKind` 取 `UnknownKey`、`SuspectedCredential` 或 `ReloadFailed`：前两项与 core 的 `ConfigWarning` 一一对应，`message` 为空；`ReloadFailed` 用于 server 在配置热加载失败并继续使用旧配置时，把失败原因放入 `message`，此时 `key_path` 为空串。配置内容的完整结构由 core 配置模型维护，wire 只投影摘要与警告。`workspace.scan_updated` 事件 payload 为 `ScanSummary` 的摘要部分：`complete`、`documents`、`failed_regions` 与 `updated_at`，在扫描完成、覆盖变化与可见路径集合变化时发布；数量不变的改名同样触发该事件。250 ms 合并窗口与投递异常后的重新同步由 server 运行时处理，跨模块约定见 `interfaces.md`。
 
@@ -373,7 +395,11 @@ document 域提供六个只读原语，覆盖文件树、元数据、大纲、�
 | `document.links` | `DocumentLinksRequest` | `DocumentLinks` | 按源码顺序分页返回出链 |
 | `document.backlinks` | `DocumentBacklinksRequest` | `DocumentBacklinks` | 按来源路径与源码顺序分页返回反链 |
 
-MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadataRequest { path: DocumentPath }`、`DocumentOutlineRequest { path: DocumentPath }`、`DocumentLinksRequest { path: DocumentPath, page: PageRequest }` 与 `DocumentBacklinksRequest { path: DocumentPath, page: PageRequest }`。它们作为 MVP1 新增的公共 DTO，把长期文档中对 `document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 的路径/分页描述落成具体类型，供 server 投影与 clients 调用共用；设计评审确认后同步补充到 protocol 长期实现文档的域类型清单。`DocumentState` 使用 `Present`、`Unreadable`、`Unknown`、`Deleted`；`DocumentLifecycleState` 使用 `Draft`、`Review`、`Confirmed`、`Archived`、`Unknown`；`DocumentLifecycle` 包含状态、可选复核时间与可选 owner；`DocumentSummary` 的标签按内置在前、自定义在后的字符串数组投影。`DocumentViewRequest` 包含 `path`、`viewport`，以及均可选的 `version`、`theme_mode`、`source_position` 与 `source_span`；其中 `source_position` 与 `source_span` 最多出现一个，同时出现由 `Validate` 拒绝。
+`DocumentListRequest { prefix?, page: PageRequest }` 的 `prefix` 表示工作区相对目录或路径前缀，不是 glob；省略或空串表示从工作区根开始；非空前缀按 `DocumentPath` 词法校验，目录前缀允许末尾携带唯一 `/`（去掉该 `/` 后其余部分按 `DocumentPath` 校验），路径前缀不带末尾 `/`，越界或非法前缀返回 `path.rejected`。`DocumentListReply` 包含 `documents`、`page`、`scan_complete` 与 `scan_updated_at`。
+
+`DocumentMetadataRequest { path }` 返回的 protocol `DocumentMetadata { summary, frontmatter }` 是“摘要 + frontmatter”载荷，不是 core 的 `DocumentMetadata` 领域模型（title、tags、lifecycle、frontmatter）。MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadataRequest { path: DocumentPath }`、`DocumentOutlineRequest { path: DocumentPath }`、`DocumentLinksRequest { path: DocumentPath, page: PageRequest }` 与 `DocumentBacklinksRequest { path: DocumentPath, page: PageRequest }`。它们作为 MVP1 新增的公共 DTO，把长期文档中对 `document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 的路径/分页描述落成具体类型，供 server 投影与 clients 调用共用；设计评审确认后同步补充到 protocol 长期实现文档的域类型清单。
+
+`DocumentLinks` 包含 `links: Vec<DocumentLink>`、`page: PageInfo` 与 `index_version: IndexVersion`；`DocumentLink` 包含 `target: String`、`kind: LinkKind`、可选 `anchor`、`source_span` 与可选 `resolved_path`。`DocumentBacklinks` 包含 `backlinks: Vec<Backlink>`、`page: PageInfo` 与 `index_version`；`Backlink` 包含 `source`、`source_span` 与可选 `anchor`。`PageInfo.total` 为可选字段。`DocumentState` 使用 `Present`、`Unreadable`、`Unknown`、`Deleted`；`DocumentLifecycleState` 使用 `Draft`、`Review`、`Confirmed`、`Archived`、`Unknown`；`DocumentLifecycle` 包含状态、可选复核时间与可选 owner；`DocumentSummary` 的标签按内置在前、自定义在后的字符串数组投影。`DocumentViewRequest` 包含 `path`、`viewport`，以及均可选的 `version`、`theme_mode`、`source_position` 与 `source_span`；其中 `source_position` 与 `source_span` 最多出现一个，同时出现由 `Validate` 拒绝。
 
 `DocumentChangedEvent` 包含路径、可选版本、状态、原因、`history_state` 与变化时间；`DocumentChangedReason` 使用 `Created`、`Modified`、`Deleted`、`Unreadable`、`Restored` 与 `Merged`。`HistoryState` 与 `LinkKind` 位于 `domain::common`，供 document、view 与历史事件共用。document 域错误包括 `document.not_found`、`document.unreadable`、`document.state_unknown`、`document.version_mismatch`、`path.rejected`、`permission.denied`、`protocol.limit_exceeded` 与 `internal`，链接查询同时使用 `index.unavailable`。
 
@@ -381,29 +407,29 @@ MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadata
 
 view 域定义 `document.view` 的 `View` 载荷及被其他载荷引用的样式、媒体与诊断类型。`View` 包含 `document`、`version`、`viewport`、`total_lines`、`lines`、`media` 与 `diagnostics`；`ViewLine` 包含 `block_id`、`kind`、`display_width`、可选 `source_span`、可选 `media_id` 与 `spans`；`LineKind` 使用 `Text`、`Code`、`TableRow`、`Rule`、`Media`；`Span` 包含文本、`style_token`、行内修饰、显示宽度、源码区间、可选锚点与链接。
 
-`StyleToken` 是开放字符串，已知常量覆盖 `text`、`muted`、`accent`、`link`、`code`、`heading1`–`heading6`、`quote`、`table_header`、`marker`、`success`、`warning`、`danger`、`diagnostic_error`、`diagnostic_warning` 与 `diagnostic_info`，由 `domain::view::tokens` 导出。`ViewLink` 包含原始目标、`LinkKind`、可选锚点与可选解析路径；`ViewDiagnostic` 包含共享 `Severity`、稳定 `code`、消息、可选源码区间与相关区间。
+`StyleToken` 是开放字符串，已知常量覆盖 `text`、`muted`、`accent`、`link`、`code`、`heading1`–`heading6`、`quote`、`table_header`、`marker`、`success`、`warning`、`danger`、`diagnostic_error`、`diagnostic_warning` 与 `diagnostic_info`，由 `domain::view::tokens` 导出。`ViewLink` 包含原始目标、`LinkKind`、可选锚点与可选解析路径；`ViewDiagnostic` 包含共享 `Severity`、稳定 `code`、消息、可选源码区间与相关区间。多内置标签冲突由 server 依据 `DocMetadata.frontmatter` 中保留的原始标签生成文档级 `ViewDiagnostic`，稳定 code 为 `document.tag_conflict`、严重度为 warning；位置取可选的 `DocMetadata.frontmatter_span` 转换后的源码区间，字段缺失或无法定位时按无位置文档级诊断仅在起始页返回。server 投影时 render 的 `RenderLineKind` 与 protocol `LineKind` 同名取值一一对应，`Blank` 已在 `render_view` 归一化为 `Text` 空行，protocol `Media` 变体保留但 MVP1 不生成。render 的 `doc_model.metadata_invalid` 等元数据诊断按现有诊断链路与 server 生成诊断合并投影。
 
 `MediaDescriptor`、`MediaKind`、`MediaState`、`MediaExtent` 与 `MediaFallback` 保留在 view 域类型中，用于维持 `View.media` 的 wire 形状。MVP1 的媒体内容由 render 生成为带源码位置的普通文本布局行，`View.media` 固定为空数组，所有 `ViewLine.media_id` 均为空；`LineKind` 保留 `Media` 变体以稳定 wire 形状，MVP1 的 `document.view` 投影不生成该行类型。clients 对媒体内容按普通布局行显示，不依赖媒体就绪事件；`ResourceId` 资源分配、媒体状态以及 `media.ready`/`media.failed` 事件留待后续媒体阶段启用。
 
 ### 5.5 search
 
-search 域定义 `search.query` 与 `search.find` 两个只读原语。`SearchQueryRequest` 包含查询串、可选路径前缀与分页；`SearchQueryReply` 包含 `hits`、`page` 与 `index_version`；`SearchHit` 包含路径、可选标题、得分与 `SearchSnippet`；`SearchSnippet` 包含片段文本、源码区间与高亮区间列表。`SearchFindRequest` 包含匹配模式、可选路径前缀与分页；`SearchFindReply` 包含 `hits`、`page` 与 `index_version`；`FindHit` 返回路径、可选标题与可选得分。查询串与结果数量上限由 base 限制类别和 server 生效值校验，越界返回 `protocol.limit_exceeded`。
+search 域定义 `search.query` 与 `search.find` 两个只读原语。`SearchQueryRequest { query, path?, page }` 包含查询串、可选路径前缀与分页；`SearchQueryReply` 包含 `hits`、`page` 与 `index_version`；`SearchHit` 包含路径、可选标题、得分与 `SearchSnippet`；`SearchSnippet` 包含片段文本、源码区间与高亮区间列表。`SearchFindRequest { pattern, path?, page }` 包含匹配模式、可选路径前缀与分页；`SearchFindReply` 包含 `hits`、`page` 与 `index_version`；`FindHit` 返回路径、可选标题与可选得分。`path` 与 `document.list` 的 `prefix` 使用同一工作区相对目录或路径前缀规则：不是 glob，省略或空串表示整个工作区，目录前缀仅允许末尾唯一 `/`，去掉末尾 `/` 后其余部分按 `DocumentPath` 校验，非法返回 `path.rejected`。查询串与结果数量上限由 base 限制类别和 server 生效值校验，越界返回 `protocol.limit_exceeded`。
 
 `domain::index::warnings` 导出 `index.pinyin_unsupported` 警告码常量。显式启用 `index.pinyin` 时，`search.query`、`search.find` 与 `workspace.status` 在正常回复的 `warnings` 中携带该警告，仍按原文匹配，结果、`ok` 与退出码保持不变。search 域错误包括 `index.unavailable`、`path.rejected`、`permission.denied`、`protocol.limit_exceeded` 与 `internal`。
 
 ### 5.6 index
 
-index 域定义 `index.status`、`index.update` 与 `index.rebuild`。`IndexStatusRequest` 为空载荷；`IndexUpdateRequest` 包含可选的确切文档路径列表 `paths`；`IndexRebuildRequest` 为空载荷。`index.status` 返回 `IndexState`、可选 `IndexTask`、`index_version`、文档数、更新时间、`IndexCoverage` 与可选 `last_error`。`IndexState` 使用 `Missing`、`Ready`、`Stale`、`Error`；`IndexTaskKind` 使用 `Building`、`Updating`、`Rebuilding`；`IndexTask` 包含 kind、`job_id`、进度与阶段；`IndexCoverage` 包含 `complete`、`failed_regions` 与 `updated_at`。
+index 域定义 `index.status`、`index.update` 与 `index.rebuild`。`IndexStatusRequest` 为空载荷；`IndexUpdateRequest` 包含可选的确切文档路径列表 `paths`；`IndexRebuildRequest` 为空载荷。`index.status` 返回 `IndexState`、可选 `IndexTask`、`index_version`、文档数、更新时间、`IndexCoverage` 与可选 `last_error`。`IndexState` 使用 `Missing`、`Ready`、`Stale`、`Error`；`IndexTaskKind` 使用 `Building`、`Updating`、`Rebuilding`；`IndexTask { kind, job_id, progress: { done, total?, phase? } }`，其中 `progress.phase` 为可选阶段字符串，独立于 runtime 的 `JobProgress { done, total?, message? }`；`IndexCoverage` 包含 `complete`、`failed_regions` 与 `updated_at`。
 
 `index.update` 与 `index.rebuild` 使用 `Job` 执行方式，回复为 `Accepted { job_id }`，`JobPrimitive::Result` 为 `IndexJobResult`。`IndexJobResult` 的字段为 `{ state, index_version, updated, skipped, errors, coverage }`；失败原因通过 `JobState`、`index.failed` 事件与 `index.status.last_error` 表达。`index` 域的 `topics` 导出 `index.updated` 与 `index.failed`；`IndexUpdatedEvent` 包含 `index_version`、`state`、`coverage` 与 `updated_at`，`IndexFailedEvent` 包含可选 `job_id` 与 `ErrorInfo`。自动索引任务使用 server 分配的 `JobId` 标识，且与手动任务共享同一标识来源；会话 Job 表只保存本会话手动发起的任务。自动任务不发送 `runtime.job.*` 事件，`runtime.job.status` 与 `runtime.job.cancel` 对自动任务返回 `runtime.job_not_found`，其进度通过 `index.status.task` 展示；手动任务的进度与终态通过 `runtime.job.*` 投递并由 clients 维护取消入口。
 
-index 域错误包括 `index.unavailable`、`index.busy`、`index.failed`、`path.rejected`、`permission.denied` 与 `internal`。`index.update` 与 `index.rebuild` 在索引缺失时仍进入建库或重建路径，因此错误集合以 `index.busy`、`index.failed` 及路径校验错误为主。
+index 域错误包括 `index.unavailable`、`index.busy`、`index.failed`、`path.rejected`、`permission.denied` 与 `internal`。`index.unavailable` 只用于 search 与 `document.links`/`document.backlinks` 等索引查询在索引缺失或不可用时；`index.update` 与 `index.rebuild` 在索引缺失时仍进入建库或重建路径，错误集合为 `index.busy`、`index.failed`（`index.update` 另含 `path.rejected`，两者另含通用错误），不返回 `index.unavailable`；`index.status` 以成功回复中的 `IndexState::Missing` 或 `IndexState::Error` 表达索引缺失或损坏，不以 `index.unavailable` 错误回复。
 
 ### 5.7 history 最小集
 
 history 域在 MVP1 承载 server 历史事件与警告所需的 wire 类型。`HistoryState` 位于 `domain::common`，取 `Synced` 与 `Lagged`，被 `DocumentChangedEvent.history_state` 使用。`HistoryChangedReason` 使用 `Node`、`Change`、`Integrate`、`Ref`、`Provenance` 与 `Identity`，MVP1 server 实际发布 `Node` 与 `Change` 两种原因；`HistoryChangedEvent` 包含 `reason`、可选 `path`、可选 `node_id`、可选列表 `absorbed_node_ids` 与 `archived_node_ids`、可选 `provenance_id`、可选 `identity_from` 与 `identity_to`，以及必填的 `observed_at`。`HistoryChangedEvent` 与 `HistoryChangedReason` 在 `domain::history` 中定义，`history.changed` 的 topic 常量由 `domain::history::topics` 导出，`history.lagged` 警告码由 `domain::history::warnings` 导出。
 
-MVP1 的 history 协议面只保留 `HistoryState`、`history.changed` 与 `history.lagged`；`history.summary`、`history.tree`、`history.node`、`history.changes`、`history.provenance` 等查询原语及其请求/回复 DTO 由长期 protocol 文档定义，进入后续阶段实现。`history.*` 错误码（`history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable`）作为长期错误常量保留在协议定义中，其中查询与溯源错误在 MVP1 的最小观察路径中不产生；server 历史库的最小观察、滞后补记、持久化失败与 `history.changed` 发布时机由 server 阶段设计定义。
+MVP1 的 history 协议面只保留 `HistoryState`、`history.changed` 与 `history.lagged`；`history.summary`、`history.tree`、`history.node`、`history.changes`、`history.provenance` 等查询原语及其请求/回复 DTO 由长期 protocol 文档定义，进入后续阶段实现。`history.*` 错误码（`history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable`）作为长期错误常量保留在协议定义中，其中查询与溯源错误在 MVP1 的最小观察路径中不产生；server 历史库的最小观察、滞后补记、持久化失败与 `history.changed` 发布时机由 server 阶段设计定义。MVP1 无历史查询原语，`history.lagged` 警告由 `workspace.status` 的 `Reply.warnings` 承载；`document.changed` 只以 `history_state = Lagged` 表达滞后，不携带 `Warning` 数组。
 
 ## 6 描述符、注册表与类型化编解码
 
@@ -427,6 +453,8 @@ MVP1 的 12 个服务原语描述符统一声明 `principals: [User]`、`capabil
 | `index.status` | `Read` | `Unary` | 空 → `IndexStatus` | `internal` |
 | `index.update` | `Write` | `Job` | `IndexUpdateRequest` → `Accepted`，结果 `IndexJobResult` | `index.busy`、`index.failed`、`path.rejected` |
 | `index.rebuild` | `Write` | `Job` | `IndexRebuildRequest` → `Accepted`，结果 `IndexJobResult` | `index.busy`、`index.failed` |
+
+可能等待文档发布或解析结果的文档请求可另返回 `runtime.timeout`，被取消时原请求返回 `runtime.cancelled`；其他运行时错误见第 4.4 节。
 
 控制原语描述符由 `runtime` 模块声明，`kind` 均为 `Control`：`runtime.subscribe` 使用 `Subscription` 执行方式，其余八个控制原语（`runtime.hello`、`ping`、`status`、`catalog`、`unsubscribe`、`cancel`、`job.status`、`job.cancel`）使用 `Unary`。控制描述符不携带 `access`，不要求 capability，其 policy 声明允许的会话主体；订阅事件通过协议的 `EventScope` 投递，具体会话状态约束由 transport 执行。
 

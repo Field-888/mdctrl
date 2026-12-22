@@ -90,7 +90,7 @@ layout 对每个媒体节点按以下顺序决定显示文本：若 `MediaMetric
 
 ## 4 View 与协议投影约定
 
-`RenderView` 在 MVP1 不携带媒体描述字段，`DocLayout` 也不生成媒体预留区或 `LineKind::Media` 行。server 将 `RenderView` 投影为 protocol `View` 时固定设置 `View.media = []`，所有 `ViewLine.media_id` 保持 `None`，并保留协议中 `LineKind` 的 `Media` 变体以稳定枚举形状；MVP1 的投影不产生该行类型。文本降级行以普通 `LineKind::Text` 与带 `SourceSpan` 的 `Span` 进入 View，clients 按普通行栅格化。
+`RenderView` 在 MVP1 不携带媒体描述字段，`DocLayout` 也不生成媒体预留区或媒体行；protocol 的 `LineKind::Media` 与 render 的 `RenderLineKind::Media` 变体保留以稳定类型形状，MVP1 均不产出。server 将 `RenderView` 投影为 protocol `View` 时固定设置 `View.media = []`，所有 `ViewLine.media_id` 保持 `None`；MVP1 的投影不产生 `LineKind::Media` 行。文本降级行以普通 `LineKind::Text` 与带 `SourceSpan` 的 `Span` 进入 View，clients 按普通行栅格化。
 
 protocol 的 `domain::view` 保留 `MediaDescriptor`、`MediaKind`、`MediaState`、`MediaExtent` 与 `MediaFallback` 类型，`ResourceId` 作为 view 媒体标识类型保留在 base 的标识集合中，用于维持长期 wire 形状与后续媒体阶段扩展。MVP1 的 `View.media` 为空数组，因此不填充描述符、不分配 `ResourceId`、不产生 `Pending`/`Ready`/`Failed` 状态；协议目录中不注册 `media.read` 与 `media.*` 事件，也不引入 `Binary`/`Base64` 载荷。
 
