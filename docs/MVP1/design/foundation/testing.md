@@ -109,7 +109,7 @@ core 测试验证纯函数与领域值；不读取文件、不连接数据库、
 | 摘要与 exact 检查 | 未知/零值字段、版本缺失、指纹相同但修订号不同、指纹失配 | 摘要省略未知字段；exact 只比较指纹；失配返回 `document.version_mismatch` | [core.md](core.md#51-模型与观察合并) |
 | 标签与生命周期 | 多内置标签、重复/大小写/下划线自定义标签、非法生命周期、缺失字段 | 首个内置标签生效并返回 `ignored_builtin`；自定义归一化去重；生命周期归一为 `Unknown` | [core.md](core.md#52-元数据标签与生命周期) |
 | 链接分类 | Document/Resource/External/Unresolved、锚点存在/缺失、缺少 resolved_path、内部/越界/非法 | `LinkKind`、`anchor`、`resolved_path` 字段符合分类规则 | [core.md](core.md#53-链接分类) |
-| History 观察转换 | 首次可读、同指纹重复观察、指纹变化、Modified series 边界、Unreadable/Deleted/Restored、Unknown | 节点 kind/状态/change 数正确；ID 只在新建节点/change 时消耗；`Unknown` 只改 head | [core.md](core.md#61-mvp1-最小观察模型) |
+| History 观察转换 | 首次可读、同指纹重复观察、指纹变化、Modified series 边界、Unreadable/Deleted/Restored、Unknown 后同指纹 Present 恢复 | 节点 kind/状态/change 数正确；ID 只在新建节点/change 时消耗；`Unknown` 只改 head，同指纹 Present 恢复 head 状态与版本 | [core.md](core.md#61-mvp1-最小观察模型) |
 | History 重放等价 | 随机观察序列连续执行与逐步重放；同节点追加与新节点新建 | 最终聚合与结果一致；已有 ID 复用；重放不产生额外节点 | [core.md](core.md#62-server-重放与持久化分工) |
 | Bus 注册与分派 | 命令/查询命名空间、重复注册、跨服务事件订阅、同服务重复订阅、注销、关闭、handler panic、失败命令事件丢弃 | 注册整体成功/失败；事件按注册顺序分派；诊断记录异常；`HandlerFailed` 保留原错误 | [core.md](core.md#7-bus) |
 | ErrorReport | 单错误、多错误、Bus handler 错误、顺序与 primary | 报告至少一条；顺序稳定；primary/entries 可读；code/details/source 保留 | [core.md](core.md#3-错误模型) |
@@ -131,7 +131,7 @@ render 测试验证纯函数解析、语义模型、布局、视口投影与缓�
 | 宽度与断行 | CJK、全角标点、组合字符、emoji、ZWJ、Tab、长 URL、宽代码、40/60/80/120 列 | 字素簇不拆分；避头尾正确；硬断有诊断；显示宽度不超过布局宽度 | [render.md](render.md#61-宽度字素簇与断行) |
 | 块布局 | 各块类型、表格列宽压缩/堆叠、代码换行、脚注区、极窄物理限制 | 结构、样式、诊断正确；内容不静默截断；极窄产生 `layout.physical_limit` | [render.md](render.md#62-块布局规则) |
 | 媒体降级 | 公式/Mermaid/图片，`displayable = false`，缺 fallback | 生成普通文本降级行，保留 `SourceSpan`/`block_id`，产生 `layout.media_fallback` | [render.md](render.md#63-媒体降级样式与源码索引) |
-| 视口与投影 | 空行、越界 start_line、height 0、宽度不匹配、诊断视口过滤、锚点映射 | 切片与 `RenderView` 正确；宽度不匹配返回 `ViewError`；不修改布局 | [render.md](render.md#7-view-视口投影) |
+| 视口与投影 | 空行、越界 start_line、height 0、width 0、宽/高度不匹配、诊断视口过滤、锚点映射 | 切片与 `RenderView` 正确；width 0 返回 `InvalidViewport`，正宽度失配返回 `WidthMismatch`，layout width 0 返回 `ZeroWidth`；不修改布局 | [render.md](render.md#7-view-视口投影) |
 | 缓存键与并发 | 内容/parser/options/width 变化、跨路径与修订复用、`Send + Sync` 断言 | 键组成与失效矩阵正确；同内容跨路径可复用；编译期断言通过 | [render.md](render.md#8-缓存键并发与错误) |
 | 确定性 | 相同输入重复执行；属性测试随机 Unicode 文档 | 输出逐项一致；断行/宽度不变量成立 | [render.md](render.md#8-缓存键并发与错误) |
 
@@ -143,9 +143,9 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 
 | 测试目标 | 场景与输入 | 期望 | 对应设计 |
 | --- | --- | --- | --- |
-| `MediaMetrics` 占位构造 | 含多类 `MediaNode` 的 `DocModel` | `MediaMetrics.cell = None`；每个 `MediaMetric` 的 `intrinsic = None`、`displayable = false`、`fallback = None` | [media.md](media.md#3-媒体节点mediametrics-与降级规则) |
-| 媒体文本降级 | 公式、Mermaid、图片（块级/行内） | 公式/Mermaid 输出源码；图片输出 alt 与目标；保留 `SourceSpan`、`block_id` 和降级诊断 | [media.md](media.md#3-媒体节点mediametrics-与降级规则) |
-| View 空媒体投影 | `RenderView` 投影为 protocol `View` | `View.media = []`；`ViewLine.media_id = None`；不生成 `LineKind::Media` | [media.md](media.md#4-view-与协议投影约定) |
+| `MediaMetrics` 占位指标 | 测试构造含多类 `MediaNode` 的 `DocModel` 与对应指标输入 | 测试夹具中的 `MediaMetrics.cell = None`；每个 `MediaMetric` 的 `intrinsic = None`、`displayable = false`、`fallback = None`；server View 装配的实际构造逻辑不在 foundation 测试范围 | [media.md](media.md#3-媒体节点mediametrics-与降级规则) |
+| 媒体文本降级 | 公式、Mermaid、图片（块级/行内） | 公式/Mermaid 输出源码；图片输出 alt 与目标；保留 `SourceSpan`、`block_id` 和 `layout.media_fallback` 诊断 | [media.md](media.md#3-媒体节点mediametrics-与降级规则) |
+| View 空媒体形状 | protocol `View` 类型的构造与序列化往返 | `View.media = []`；`ViewLine.media_id = None`；`LineKind` 可表示但不生成 `Media` 行；仅验证 foundation 类型形状，不测试 server 投影流程 | [media.md](media.md#4-view-与协议投影约定) |
 | 无副作用边界 | 含图片路径与公式的文档布局 | 不读取图片文件、不访问网络、不产生 `ResourceId`、媒体状态或 `media.*` 事件 | [media.md](media.md#2-mvp1-媒体链路与模块边界) |
 
 ## 5 验收对应
@@ -154,7 +154,7 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 
 | foundation 验收项 | 对应测试 |
 | --- | --- |
-| protocol MVP1 原语、消息、载荷、错误、事件、能力协商正确 | 4.1 protocol 矩阵 |
+| protocol MVP1 原语、消息、载荷、错误、事件与握手/协商载荷正确（协商决策由 server 测试覆盖） | 4.1 protocol 矩阵 |
 | core Workspace、Document、History、Bus、Error 子集正确 | 4.2 core 矩阵 |
 | render 解析、DocModel、布局、RenderView、源码映射正确 | 4.3 render 矩阵 |
 | GFM、表格、代码、引用、callout、frontmatter、媒体占位 | 3 夹具、4.3、4.4 |
@@ -175,4 +175,4 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 | 隔离要求 | 测试不访问网络、真实用户主目录或工作区外路径；临时目录在测试结束后清理 |
 | 文档维护 | 测试行为变化同步更新本文与对应模块设计；本文不重复字段全集、算法实现或 server/clients 的测试计划 |
 
-测试代码与对应实现进入同一 PR，每个模块的测试完成后再进入下一模块；本文只维护 foundation 内部测试方案与验收对应，阶段执行证据在阶段目录的 `testing.md` 中记录。
+测试代码与对应实现进入同一 PR，并随实现完成同步更新测试方案；本文只维护 foundation 内部测试方案与验收对应，阶段执行证据在阶段目录的 `testing.md` 中记录。

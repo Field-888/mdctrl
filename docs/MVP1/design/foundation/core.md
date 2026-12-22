@@ -131,6 +131,7 @@ flowchart TB
   D --> E
   D --> W
   D --> PB
+  H --> E
   H --> W
   H --> D
   H --> PB
@@ -138,7 +139,13 @@ flowchart TB
   B --> PB
 ```
 
-图中箭头由依赖方指向被依赖方。依赖保持单向无环：`error` 只依赖 protocol 基础值；`workspace` 依赖 `error` 与 protocol 基础值；`document` 依赖 `error`、`workspace` 及 protocol 基础值；`history` 依赖 `workspace` 配置、`document` 观察模型与 protocol 基础值；`bus` 只依赖 `error` 和 protocol 基础值。`lib.rs` 负责模块声明与公开导出，内部辅助类型和聚合的可变字段保持私有。
+图中箭头由依赖方指向被依赖方。依赖保持单向无环：`error` 只依赖 protocol 基础值；`workspace` 依赖 `error` 与 protocol 基础值；`document` 依赖 `error`、`workspace` 及 protocol 基础值；`history` 依赖 `error`、`workspace` 配置、`document` 观察模型与 protocol 基础值；`bus` 只依赖 `error` 和 protocol 基础值。`lib.rs` 负责模块声明与公开导出，内部辅助类型和聚合的可变字段保持私有。
+
+| 依赖 | 用途 | 版本与 feature | 许可证 | 体积 / 平台影响 | 回退 |
+| --- | --- | --- | --- | --- | --- |
+| `thiserror` | 模块错误枚举的 `Display`/`Error` 派生 | 复用 workspace 统一版本；过程宏仅编译期 | MIT OR Apache-2.0 | 编译期开销小，运行时无额外依赖；纯 Rust | 手工实现 `Display`/`Error` |
+
+core 不引入 serde、异步运行时、时间库或文件/网络客户端；依赖版本由 workspace 统一管理，实施前按流程确认。`mdctrl-protocol` 作为内部路径依赖提供基础值，不进入额外外部依赖表。
 
 公开导出按领域组织：crate root 导出 `CoreError`、`ErrorReport`、`Workspace`、`Document`、`History`、`Bus` 及其主要契约类型；各模块通过 `workspace::*`、`document::*`、`history::*`、`bus::*` 暴露模块错误和领域值。core 不导出 serde 辅助类型、protocol runtime/domain DTO 或仅供 server 使用的内部句柄。
 
@@ -185,7 +192,7 @@ impl ErrorReport {
 | --- | --- | --- |
 | `WorkspaceError` | `NotFound`、`NotInitialized`、`Locked`、`ConfigInvalid`、`ConfigConflict`、`ConfigForbidden`、`SchemaUnsupported`、`SchemaMigrationFailed`、`StateInvalid`、`NotWritable`、`PathRejected` | `workspace.not_found`、`workspace.not_initialized`、`workspace.locked`、`workspace.config_invalid`、`workspace.config_conflict`、`workspace.config_forbidden`、`workspace.schema_unsupported`、`workspace.schema_migration_failed`、`workspace.state_invalid`、`workspace.not_writable`、`path.rejected` |
 | `DocumentError` | `NotFound`、`Unreadable`、`StateUnknown`、`VersionMismatch` | `document.not_found`、`document.unreadable`、`document.state_unknown`、`document.version_mismatch` |
-| `HistoryError` | `NotFound`、`NodeNotFound`、`ProvenanceNotFound`、`Unavailable` | `history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable` |
+| `HistoryError` | `NotFound`、`NodeNotFound`、`ProvenanceNotFound`、`Unavailable` | `history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable`；MVP1 观察路径不产生查询/溯源错误，`Unavailable` 由 server 历史存储边界使用 |
 | `BusError` | `DuplicateCommand`、`DuplicateQuery`、`DuplicateEvent`、`NamespaceConflict`、`UnknownCommand`、`UnknownQuery`、`HandlerFailed`、`TypeMismatch`、`InvalidId`、`InvalidRegistration`、`RegistrationClosed` | `HandlerFailed` 保留原 `CoreError` 的码与 details；其余内部注册/分派错误映射为 `internal` |
 
 错误上下文只包含工作区相对路径、版本、标识、配置层与点分隔键路径，不包含绝对外部路径、凭据、环境变量或进程句柄。`WorkspaceError::Locked` 使用可投影的 `LockHolder { pid, mode, started_at, protocol_version }`；`DocumentError::VersionMismatch` 在存在当前版本时携带 `current`；`HistoryError::Unavailable { reason, source }` 把底层来源保留在 source 链，不进入公开 details。`BusError::HandlerFailed` 通过透明源包装保留处理器错误，其 `code()` 与 `details()` 委托原始 `CoreError`，不会把领域错误降级为 `internal`。
@@ -260,7 +267,7 @@ flowchart LR
 | 共享层与本地层存在同名键 | 本地层按优先级覆盖共享层 |
 | 本地层包含共享语义键 | `workspace.config_forbidden` |
 | 类型或值域非法 | `workspace.config_invalid`，上下文包含层与键路径 |
-| 未知键 | 保留原始值，ignored 于有效配置并生成 `ConfigWarningKind::UnknownKey` |
+| 未知键 | 保留原始值，在有效配置中忽略该键并生成 `ConfigWarningKind::UnknownKey` |
 | 共享层出现疑似凭据值 | 不阻断加载，生成 `ConfigWarningKind::SuspectedCredential` |
 | 启动参数包含未知覆盖键 | `workspace.config_invalid` |
 | 重复提供同一配置层 | `workspace.config_invalid` |
@@ -285,7 +292,7 @@ pub enum ConfigWarningKind {
 }
 ```
 
-`assemble_config` 返回 `ConfigAssembly { config, warnings }`；`EffectiveConfig.layers` 只保留参与组装的共享层与本地层，并按优先级排序，内置默认与启动参数覆盖不作为文件层进入该列表。配置写入辅助 `validate_config_layer` 在 MVP1 没有配置写入原语，保留在长期文档和后续配置写入路径中，不进入本阶段公共导出。core 的 `EffectiveConfig` 与 `ConfigAssembly.warnings` 由 server 投影为 protocol 的 `ConfigSummary` 与 `ConfigWarning`；热加载失败时，server 在 protocol 投影层追加 `layer = 失败配置层`、`key_path = ""`、`kind = ReloadFailed`、`message = Some(reason)` 的配置警告，core 自身只产生 `UnknownKey` 与 `SuspectedCredential`。
+`assemble_config` 返回 `ConfigAssembly { config, warnings }`；`EffectiveConfig.layers` 只保留参与组装的共享层与本地层，并按优先级排序，内置默认与启动参数覆盖不作为文件层进入该列表。配置写入辅助 `validate_config_layer` 在 MVP1 没有配置写入原语，保留在长期文档和后续配置写入路径中，不进入本阶段公共导出。server 由 `EffectiveConfig` 生成 protocol `ConfigSummary.sections`，并将 `ConfigAssembly.warnings` 投影为 `ConfigSummary.warnings`；热加载失败时，server 在 protocol 投影层追加 `layer = 失败配置层`、`key_path = ""`、`kind = ReloadFailed`、`message = Some(reason)` 的配置警告，core 自身只产生 `UnknownKey` 与 `SuspectedCredential`。
 
 ## 5 Document
 
@@ -370,7 +377,7 @@ flowchart TD
 
 ### 6.1 MVP1 最小观察模型
 
-MVP1 的 History 用于保存文档观察链，所有变化判定由纯函数 `History::observe` 完成，server 负责将结果写入 `history.db`。聚合以 `DocumentPath` 为键维护 `HistoryTree`，每个节点保存身份、角色、观察 kind、状态、版本、父节点、时间、change 数量与 status 状态；Observation 节点包含一条或多条 `HistoryChange`。MVP1 只产生 Observation 角色与 Active 状态的节点，节点角色、kind 与 status 枚举保留长期取值，与 server `history.db` 的枚举取值和后续阶段兼容。
+MVP1 的 History 用于保存文档观察链，所有变化判定由纯函数 `History::observe` 完成，server 负责将结果写入 `history.db`。聚合以 `DocumentPath` 为键维护 `HistoryTree`，每个节点保存身份、角色、观察 kind、状态、版本、父节点、时间、change 数量与 `status` 字段；Observation 节点包含一条或多条 `HistoryChange`。MVP1 只产生 Observation 角色与 Active 状态的节点，节点角色、kind 与 status 枚举保留长期取值，与 server `history.db` 的枚举取值和后续阶段兼容。
 
 ```rust
 pub struct History {
@@ -414,18 +421,18 @@ pub enum HistoryNodeStatus {
 }
 
 pub struct HistoryNode {
-    pub id: HistoryNodeId,
-    pub path: DocumentPath,
-    pub role: HistoryNodeRole,
-    pub kind: Option<HistoryNodeKind>,
-    pub state: Option<DocumentState>,
-    pub version: Option<DocumentVersion>,
-    pub parent_ids: Vec<HistoryNodeId>,
-    pub started_at: Timestamp,
-    pub ended_at: Option<Timestamp>,
-    pub change_count: u32,
-    pub status: HistoryNodeStatus,
-    pub changes: Vec<HistoryChange>,
+    id: HistoryNodeId,
+    path: DocumentPath,
+    role: HistoryNodeRole,
+    kind: Option<HistoryNodeKind>,
+    state: Option<DocumentState>,
+    version: Option<DocumentVersion>,
+    parent_ids: Vec<HistoryNodeId>,
+    started_at: Timestamp,
+    ended_at: Option<Timestamp>,
+    change_count: u32,
+    status: HistoryNodeStatus,
+    changes: Vec<HistoryChange>,
 }
 
 pub struct HistoryChange {
@@ -440,7 +447,9 @@ pub struct HistoryChange {
 }
 ```
 
-`History` 提供 `new()` 与 `Default`，二者都返回没有路径、节点和 change 的空聚合，`new()` 调用 `Default::default()`。新树的 `current` 没有节点 ID，状态为 `Unknown`，版本为空；首次有效观察按无基础节点处理。Observation 节点的 `kind`、`state` 必有，`changes` 非空且与节点 kind 对齐；非 Modified 节点恰有一条 change，Modified series 可以有多条。Commit 封装节点所需的 `absorbed_by`、`absorbed_node_ids`、Git 锚点、status_reason、溯源与身份关联字段属于后续阶段，MVP1 的 `HistoryNode` 和 `HistoryChange` 不包含这些字段；`ObservationContext.provenance_id` 沿用长期可选字段，MVP1 server 传入 `None`，change 也不保存溯源 ID。Git 整合、Commit 封装、Provenance 与 IdentityLink 及其转换留在长期文档，后续阶段扩展类型与表结构时补齐。
+`History` 提供 `new()` 与 `Default`，二者都返回没有路径、节点和 change 的空聚合，`new()` 调用 `Default::default()`。新树的 `current` 没有节点 ID，状态为 `Unknown`，版本为空，`first_seen_at`、`last_observed_at` 与 `last_changed_at` 由首次观察时间初始化；首次有效观察按无基础节点处理。`HistoryNode` 是聚合内部实体，字段保持私有并通过只读访问器暴露，构造与更新仅在 History 内部模块可见，以维护 Observation 节点的 `kind`、`state` 必有、`changes` 非空且与节点 kind 对齐等不变量；`HistoryHead`、`HistoryChange` 作为值对象保留公开字段。Commit 封装节点所需的 `absorbed_by`、`absorbed_node_ids`、Git 锚点、status_reason、溯源与身份关联字段属于后续阶段，MVP1 的 `HistoryNode` 和 `HistoryChange` 不包含这些字段；`ObservationContext.provenance_id` 沿用长期可选字段，MVP1 server 传入 `None`，change 也不保存溯源 ID。Git 整合、Commit 封装、Provenance 与 IdentityLink 及其转换留在长期文档，后续阶段扩展类型与表结构时补齐。
+
+Observation 的时间与结构字段按以下规则更新：每次 `observe` 更新 `last_observed_at`；只有新建节点或 change 时更新 `last_changed_at`；新建节点时 `started_at` 取本次观察时间，新建 Modified 节点时 `ended_at` 与 `started_at` 相同；追加 Modified series 时更新该节点的 `ended_at`、`change_count` 与最后一次可读版本；非 Modified 单 change 节点的 `ended_at` 为 `None`；新建节点的 `parent_ids` 指向新建前的当前 head（MVP1 为上一 Observation 节点，链起点为空；后续阶段链起点指向上一 Commit 封装节点）。重放时 ID 请求顺序固定为“需要新建节点时先取节点 ID，再取 change ID；追加 series 只取 change ID”，不创建节点或 change 时保持 `None`。
 
 ```rust
 pub struct SeriesPolicy {
@@ -481,24 +490,27 @@ impl History {
 
 ```mermaid
 flowchart TD
-  A["observe(observation, context, ids)"] --> B{"状态为 Unknown?"}
+  A["observe(observation, context, ids)"] --> N["读取 current 指向的基础 Observation 节点状态<br/>（不把 head.state = Unknown 当作可读性状态）"]
+  N --> B{"观察状态为 Unknown?"}
   B -->|"是"| B1["只更新 head.state，保留节点与 change"]
-  B -->|"否"| C{"首次观察或状态变化?"}
-  C -->|"首次可读"| C1["新建 Created 节点 + change"]
-  C -->|"Unreadable / Deleted 状态变化"| C2["新建对应节点 + change"]
-  C -->|"相同不可读或删除状态"| C3["不新增节点或 change"]
-  C -->|"Present 且指纹不同"| D{"可追加当前 Active Modified series?"}
+  B -->|"否"| C{"是否从 Unreadable / Deleted 恢复为 Present?"}
+  C -->|"是"| C5["新建 Restored 节点 + change（优先于指纹比较）"]
+  C -->|"否"| D0{"首次观察或状态变化?"}
+  D0 -->|"首次可读"| C1["新建 Created 节点 + change"]
+  D0 -->|"首次或状态变化为 Unreadable/Deleted"| C2["新建对应节点 + change"]
+  D0 -->|"相同不可读或删除状态"| C3["不新增节点或 change"]
+  D0 -->|"Present"| F{"与当前可读版本指纹相同?"}
+  F -->|"不同或缺少版本"| D{"可追加当前 Active Modified series?"}
   D -->|"是"| D1["追加 Modified change"]
   D -->|"否"| D2["新建 Modified 节点 + change"]
-  C -->|"Present 且指纹相同"| C4["不新增；必要时恢复 head.state"]
-  C -->|"从 Unreadable/Deleted 恢复"| C5["新建 Restored 节点 + change"]
+  F -->|"相同"| C4["不新增；head.state 为 Unknown 时恢复为 Present 并更新当前版本"]
 ```
 
-Modified series 的追加条件同时满足：当前 head 指向状态为 Active 且未被吸收的 Modified Observation 节点；当前节点 change 数小于 `max_changes`；本次观察与上一 change 的空闲间隔不超过 `idle_ms`；本次观察与节点开始时间的跨度不超过 `span_ms`。任一条件不满足时新建 Modified 节点。`Present` 观察缺少版本或指纹不同按内容变化处理，避免漏记；`Unreadable` 与 `Deleted` 重复相同状态不追加 change；`Unknown` 只改变 head 状态，不新建节点或 change。
+Modified series 的追加条件同时满足：当前 head 指向状态为 Active 且未被吸收的 Modified Observation 节点；当前节点 change 数小于 `max_changes`；本次观察与上一 change 的空闲间隔不超过 `idle_ms`；本次观察与节点开始时间的跨度不超过 `span_ms`。任一条件不满足时新建 Modified 节点。`Present` 观察缺少版本或指纹不同按内容变化处理，避免漏记；`Unreadable` 与 `Deleted` 重复相同状态不追加 change；`Unknown` 只改变 head 状态，不新建节点或 change。`Present` 与最后可读版本指纹相同时，若 `head.state` 仍为 `Unknown`，将其恢复为 `Present` 并用观察版本更新 `current.version`；从 `Unreadable`/`Deleted` 恢复为可读时，即使指纹与最后可读版本相同也必须建立 `Restored` 节点与 change。
 
 ### 6.2 server 重放与持久化分工
 
-server 为每条路径持有 `History` 聚合，需要恢复时从 `history.db` 按 `seq` 升序读取该路径的 change 与所属节点，通过 `observe` 逐条重放。同一节点内使用不受限的 `SeriesPolicy` 保证追加到既有节点，新节点使用 `max_changes = 0` 保证新建；`HistoryIdSource` 返回数据库中已有的节点和 change ID，server 每次核对 `ObservationOutcome` 的 ID 与新建标记，不一致时停止该路径写入并记录错误。
+server 为每条路径持有 `History` 聚合，需要恢复时从 `history.db` 按 `seq` 升序读取该路径的 change 与所属节点，通过 `observe` 逐条重放。同一节点内使用不受限的 `SeriesPolicy`（`idle_ms`、`span_ms` 与 `max_changes` 均不构成限制）保证追加到既有节点，新节点使用 `max_changes = 0` 保证新建；`HistoryIdSource` 返回数据库中已有的节点和 change ID，server 每次核对 `ObservationOutcome` 的 ID 与新建标记，不一致时停止该路径写入并记录错误。
 
 ```mermaid
 sequenceDiagram
@@ -518,7 +530,7 @@ sequenceDiagram
   H-->>S: 聚合可用于后续观察
 ```
 
-事务、批处理、去重键、`Lagged` 补记队列、数据库打开/损坏恢复与节点 ID 生成由 server 执行，core 只提供观察转换结果和纯状态。MVP1 的 `history.changed` 事件由 server 根据 `ObservationOutcome` 发布，core 不发布事件，也不实现查询、历史树、Git 整合、Commit 封装、溯源、身份关联和保留策略；这些能力在后续阶段复用现有节点/change 模型扩展。
+事务、批处理、去重键、`Lagged` 补记队列、数据库打开/损坏恢复与节点 ID 生成由 server 执行，core 只提供观察转换结果和纯状态。MVP1 的 `history.changed` 事件由 server 根据 `ObservationOutcome` 发布；core 不发布事件，也不实现历史查询（含历史树查询/视图）、Git 整合、Commit 封装、溯源、身份关联和保留策略，这些能力在后续阶段复用现有节点/change 模型扩展。
 
 ## 7 Bus
 
@@ -567,7 +579,7 @@ pub trait Service {
 
 `Registrar` 绑定本次注册的服务和 Bus 私有暂存区，提供 `register_command`、`register_query`、`register_event`、`publisher` 和 `finish`。注册过程先将条目写入暂存区，`Bus::register_service` 校验通过并收到匹配的 `Registration` 后整体提交；校验失败时丢弃暂存条目，不留下半注册状态。`Registration` 保存服务 ID、处理器键和 Bus 私有所有权句柄，`Bus::unregister` 按该句柄移除本次注册拥有的全部命令、查询和事件订阅。
 
-命名空间规则如下：每个 `ServiceId` 在活动注册中唯一，注销后可以按同一 ID 重新注册；每个命令与查询 ID 必须以所属服务 ID 加 `.` 为前缀，否则返回 `NamespaceConflict`；同一命令或查询 ID 重复注册返回 `DuplicateCommand`/`DuplicateQuery`。事件 topic 允许不同服务各注册一个订阅者，这是 MVP1 的跨服务事件订阅规则（P4）；同一服务对同一 topic 重复注册返回 `DuplicateEvent`，其他服务的订阅不受影响。Bus 关闭后拒绝新的 `register_service` 与 Registrar 注册并返回 `RegistrationClosed`。
+命名空间规则如下：每个 `ServiceId` 在活动注册中唯一，注销后可以按同一 ID 重新注册，重复注册返回 `NamespaceConflict`；每个 `CommandId` 与 `QueryId` 必须以所属服务 ID 加 `.` 为前缀，否则同样返回 `NamespaceConflict`；同一命令或查询 ID 重复注册返回 `DuplicateCommand`/`DuplicateQuery`。`EventTopic` 不受服务前缀约束，允许不同服务各注册一个订阅者，这是 MVP1 的跨服务事件订阅规则（P4）；同一服务对同一 topic 重复注册返回 `DuplicateEvent`，其他服务的订阅不受影响。Bus 关闭后拒绝新的 `register_service` 与 Registrar 注册并返回 `RegistrationClosed`。
 
 ### 7.3 分派、事件刷新与并发边界
 
@@ -594,13 +606,13 @@ sequenceDiagram
 
 `Bus::dispatch_command` 按命令实例的 `id()` 查找唯一处理器，并用 `TypeId` 校验处理器的 Rust 类型；键不存在返回 `UnknownCommand`，类型不匹配返回 `TypeMismatch`。命令执行前 Bus 记录事件队列长度，处理器返回成功时刷新本轮及此前入队的事件；处理器返回错误时截断本轮新入队的事件，保留此前事件。查询通过 `dispatch_query(&self)` 读取只读处理器，不刷新事件队列；需要刷新时由 server 后续命令或显式 `flush_events` 完成。处理器返回 `BusError::HandlerFailed` 时，Bus 将内部源错误转换为保留原 code、details 与 source 链的 `ErrorReport`。
 
-`EventPublisher` 是可克隆的轻量句柄，`publish` 按事件 `topic()` 将类型擦除的事件追加到共享 FIFO 队列，不执行 I/O 且不返回错误。`flush_events` 取出当前队列快照后按 topic 和订阅注册顺序调用事件处理器；事件处理器中再次发布的事件排到当前批次之后，避免递归分派。单个事件处理器的 panic 通过 `catch_unwind` 转为 `BusDiagnostic`，类型不匹配的订阅项同样记录诊断并跳过，其他订阅者继续执行；诊断由 server 通过 `take_diagnostics` 收集并写入日志。
+`EventPublisher` 是可克隆的轻量句柄，`publish` 按事件 `topic()` 将类型擦除的事件追加到共享 FIFO 队列，不执行 I/O 且不返回错误。`flush_events` 取出当前队列快照后按 topic 和订阅注册顺序调用事件处理器；事件处理器中再次发布的事件排到当前批次之后，避免递归分派。单个事件处理器的 panic 通过 `catch_unwind` 转为 `BusDiagnostic`，类型不匹配的订阅项同样记录诊断并跳过，其他订阅者继续执行；诊断由 server 通过 `take_diagnostics` 收集并写入日志。`BusDiagnostic` 的字段为 `{ topic: EventTopic, service_id: Option<ServiceId>, message: String }`。
 
 Bus 不内置锁、线程池或异步运行时。server 持有 Bus 并在分派线程上串行调用命令，查询基于 server 持有的不可变快照安排并发；Bus 自身只维护单线程的注册表、事件队列与诊断队列。`Bus`、`Registrar` 与 `EventPublisher` 不要求 `Send`/`Sync`，跨线程调度与消息传递由 server 负责。
 
 ## 8 协作约定与验证
 
-core 与 protocol 的边界是基础值共享：core 使用 `DocumentPath`、`WorkspaceId`、`WorkspaceSchemaVersion`、`DocumentVersion`、`DocumentFingerprint`、`ConfigFingerprint`、`Timestamp`、`Value`、`ErrorCode`、`AnchorId`、`BlockId`，以及 History 所需的 `HistoryNodeId`、`ChangeId`、`ProvenanceId` 与 `ProtocolVersion`。core 不构造 protocol 的请求、回复或事件 DTO，不实现 serde；server 负责将 core 领域值投影为 protocol 载荷，并把 protocol 的 `ErrorInfo` 与 core 的 `ErrorReport` 做双向边界处理。
+core 与 protocol 的边界是基础值共享：core 使用 `DocumentPath`、`WorkspaceId`、`WorkspaceSchemaVersion`、`DocumentVersion`、`DocumentFingerprint`、`ConfigFingerprint`、`Timestamp`、`DurationMs`、`ByteSize`、`SourceSpan`、`Value`、`ErrorCode`、`AnchorId`，以及 History 所需的 `HistoryNodeId`、`ChangeId`、`ProvenanceId` 与 `ProtocolVersion`。core 不构造 protocol 的请求、回复或事件 DTO，不实现 serde；server 负责将 core 领域值投影为 protocol 载荷，并把 core 的 `ErrorReport` 单向投影为 protocol 的 `ErrorInfo`，protocol 错误不进入 core 领域错误。
 
 core 与 render 的接口集中在 Document 元数据和链接语义：render 调用 `TagSet::classify` 与 `DocumentLifecycle::normalize` 形成归一化元数据并返回 `DocMetadata`，server 据此组装 `DocumentObservation` 后同时交给 Document 与 History；`TagSet::classify` 返回的 `ignored_builtin` 由调用方即时使用，不进入 `DocumentMetadata`，server 从 `frontmatter` 原始标签生成冲突诊断。render 提取原始链接目标与锚点，server/index 产生 `LinkResolution`，core 的 `DocumentLink::classify` 完成 `LinkKind` 分类。标题优先级由 render/server 处理，core 保存归一化后的标题值。
 

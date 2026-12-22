@@ -37,7 +37,7 @@ flowchart LR
 | --- | --- | --- |
 | `mdctrl-render` | 识别 `MediaNode`；保存源码/目标/替代文本区间；在 layout 中把媒体降级为普通文本行并保留 `SourceSpan` | 图片尺寸、媒体预留区、`LayoutMedia`/`RenderMedia` 与缩放 |
 | `mdctrl-server` 的 View 装配 | 按占位契约构造 `MediaMetrics`；调用 layout 与 render_view；把 `RenderView` 投影为 `View`；固定 `View.media = []` | 查询媒体状态，映射 `ResourceId` 与 `MediaDescriptor` |
-| server 内 `media`（MVP1 占位模块） | 在 server 源码结构中保留 `src/media/` 占位位置，承载本文件定义的 `MediaMetrics` 占位构造契约与类型转发；不启动运行时服务 | 媒体生成、线程、缓存、`media.read`、事件与渲染器进程 |
+| server 内 `media`（MVP1 占位模块） | 在 server 源码结构中保留 `src/media/` 占位位置，转发 render 定义的 `MediaMetrics` 类型并提供 `MediaMetrics` 占位构造契约；不启动运行时服务 | 媒体生成、线程、缓存、`media.read`、事件与渲染器进程 |
 | `mdctrl-protocol` | 保留 view 域的媒体描述与 `ResourceId` 类型形状；`View.media` 在 MVP1 为空 | 注册 `media.read`、媒体事件、`domain::media` 与 `Binary`/Base64 |
 | `clients` | 按普通 `ViewLine`/`Span` 显示降级文本，沿用现有样式与宽度 | 消费媒体描述符与事件、终端图片协议替换 |
 
@@ -45,9 +45,9 @@ flowchart LR
 
 MVP1 的媒体链路全部由同步纯函数和 server 的 View 装配组成。render 的 `build_doc_model` 在 `DocModel.media` 中保存识别出的媒体节点，节点通过 `MediaId` 与 `BlockKind::Media` 或行内 `InlineKind::Media` 关联；媒体节点只保存源码区间与属性，不携带资源。render 的媒体降级逻辑位于 `layout` 的文本行构建与块布局中，不单独建立 `layout/media.rs`。
 
-server 的 View 装配在调用 `layout` 前，为每个 `MediaNode` 生成一条 `MediaMetric`，并保持 `cell` 为空。MVP1 在 server 源码结构中保留 `src/media/` 占位位置，其职责限于承载本文件定义的 `MediaMetrics` 占位构造契约与类型转发，不启动运行时服务、线程、任务队列、缓存或外部进程。后续媒体阶段由该模块接管资源生成、缓存、读取与事件，View 装配继续通过同一 `MediaMetrics` 接口调用 layout。
+`MediaMetrics` 类型由 render layout 定义。MVP1 在 server 源码结构中保留 `src/media/` 占位位置，其职责限于转发 `MediaMetrics` 类型并提供占位构造契约，不启动运行时服务、线程、任务队列、缓存或外部进程。server 的 View 装配在调用 `layout` 前创建 `MediaMetrics` 实例，为每个 `MediaNode` 生成一条 `MediaMetric`，并保持 `MediaMetrics.cell = None`；render layout 消费该实例。后续媒体阶段由 `src/media/` 接管资源生成、缓存、读取与事件，View 装配继续通过同一 `MediaMetrics` 接口调用 layout。
 
-protocol 侧的媒体类型位于 `domain::view`，MVP1 实现这些类型以稳定 `View` 的 wire 形状，但不注册 `media.read`，不发布 `media.ready`/`media.failed`，不引入 `domain::media`、`Binary` 与 Base64。clients 的 MVP1 渲染路径只处理普通 `Text` 行的 `Span`，与现有段落、代码和表格使用同一套栅格化规则。
+protocol 侧的媒体类型位于 `domain::view`，MVP1 实现这些类型以稳定 `View` 的 wire 形状，但不注册 `media.read`，不发布 `media.ready`/`media.failed`，不引入 `domain::media`、`Binary` 与 Base64。媒体降级内容在 clients 侧只表现为普通 `LineKind::Text` 行上的 `Span`，与现有段落、代码和表格共用同一套栅格化规则。
 
 | 链路步骤 | 输入 | 输出 | 归属 | 副作用 |
 | --- | --- | --- | --- | --- |

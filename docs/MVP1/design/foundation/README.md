@@ -17,7 +17,6 @@
 - [5 文档地图与阅读路径](#5-文档地图与阅读路径)
 - [6 跨模块接口与关键决策摘要](#6-跨模块接口与关键决策摘要)
 - [7 依赖与验证摘要](#7-依赖与验证摘要)
-- [8 文档维护](#8-文档维护)
 
 ## 1 定位与目标
 
@@ -68,22 +67,22 @@ MVP1 的范围以[MVP1 总体规划第 2 节](../../README.md#2-功能范围)为
 | --- | --- |
 | `mdctrl-protocol` | 控制原语与 MVP1 服务原语的描述符、请求/回复、事件、错误与警告；基础值、消息信封、能力协商、原语注册表、编解码与校验 |
 | `mdctrl-core` | Workspace 的根状态、路径规则与配置组装；Document 的状态、元数据、标签、生命周期与链接分类；History 的最小观察链与 `History::new` / `Default`；Bus 注册与同步分派；`CoreError` / `ErrorReport` 错误模型 |
-| `mdctrl-render` | `parse`、`build_doc_model`、`layout`、`render_view` 纯函数管线；GFM、表格、代码、引用、callout、frontmatter、脚注与扩展节点识别；CJK、宽字符、全角标点避头尾与窄终端布局；源码位置映射、样式 token、媒体占位与诊断 |
-| server 内 `media` 占位 | 明确 MVP1 不生成媒体资源、不启动渲染器、不读取图片内容；由 render 完成媒体节点识别与预留，server/client 按占位与 fallback 规则呈现 |
+| `mdctrl-render` | `parse`、`build_doc_model`、`layout`、`render_view` 纯函数管线；GFM、表格、代码、引用、callout、frontmatter、脚注与扩展节点识别；CJK、宽字符、全角标点避头尾与窄终端布局；源码位置映射、样式 token、媒体文本降级与诊断 |
+| server 内 `media` 占位 | MVP1 不生成媒体资源、不启动渲染器、不读取图片内容；render 识别媒体节点并在 layout 中降级为普通文本行；server View 装配构造不可显示的 `MediaMetrics` 并固定 `View.media = []`；clients 按普通布局行显示。`server/src/media/` 仅作为 `MediaMetrics` 占位契约与类型转发的轻量模块 |
 
 ### 2.2 非目标
 
-以下能力不在 MVP1 foundation 范围内，设计中不展开实现细节，也不预建空模块：
+以下能力不在 MVP1 foundation 范围内，设计中不展开实现细节，也不为未来能力预建空模块；`server/src/media/` 作为当前媒体占位契约与类型转发模块属于本阶段的明确边界：
 
 - daemon、本地 IPC、`mdctrl serve` 与多客户端连接；
-- 编辑、写入提案、审批、撤销与热重载；
+- 编辑、写入提案、审批、撤销与编辑状态的热重载；
 - 历史查询、历史树展示、版本恢复；
 - Git 元数据、健康检查、Agent、MCP 与插件宿主；
 - 数学公式、Mermaid 与图片的实际渲染、终端图片协议与媒体缓存；
 - 代码语法高亮、拼音匹配；
 - 新增 crate 拆分与异步运行时。
 
-这些能力所需的长期边界已在各 crate 技术文档中定义。MVP1 保留的兼容点仅限协议描述符与注册表、持久 schema 版本、配置模型以及 render 的可扩展解析选项；不在此阶段实现对应的空实现或占位命令。
+这些能力所需的长期边界已在各 crate 技术文档中定义。MVP1 保留的兼容点限于协议描述符与注册表、持久 schema 版本、配置模型、render 的可扩展解析选项以及 server `src/media/` 的 `MediaMetrics` 占位契约；`src/media/` 承担当前阶段媒体指标的契约与类型转发，后续阶段再扩展为运行时服务。其余能力不在本阶段建立空实现或占位命令。
 
 ## 3 模块职责与整体协作
 
@@ -96,7 +95,7 @@ foundation 内各模块的职责按“协议只表达契约、core 只定义语�
 | `mdctrl-protocol` | 原语与消息契约、基础值、DTO、错误码与警告码、事件、能力标识、编解码、描述符与校验 | 领域状态转换、文件 I/O、持久化、调度、权限决策、终端呈现 | 类型化 `Request` / `Response` / `Event`、`Reply<T>`、`PrimitiveDescriptor`、`PrimitiveRegistry`、`codec`、`Validate` |
 | `mdctrl-core` | Workspace、Document、History、Bus 与 Error 的领域值、状态转换和不变量 | 文件系统、时钟、环境变量、线程、持久化、wire 编解码、ID 生成 | `Workspace`、`Document`、`History`、`Bus`、`CoreError`、`ErrorReport` 及纯转换函数 |
 | `mdctrl-render` | Markdown 语法解析、语义模型、布局、视口切片、源码位置映射、诊断与样式角色 | 文件读取、文档版本、缓存调度、媒体生成、链接最终分类、终端颜色与 Cell 栅格化 | `ParseOutput`、`DocModel`、`DocLayout`、`RenderView`、`SourceMap`、`SourceIndex`、诊断与缓存键 |
-| server 内 `media` 占位 | 在 server 投影与协议字段中保留媒体描述、占位和 fallback 语义 | 外部渲染进程、网络加载、位图生成、缓存、`media.read` 与媒体事件 | MVP1 固定占位与 fallback 规则 |
+| server 内 `media` 占位 | 保留媒体类型形状与空媒体投影约定；`src/media/` 转发 `MediaMetrics` 类型并提供不可显示指标构造契约 | 产出媒体描述符或 `ResourceId`、生成预留区、启动外部渲染进程；媒体文本降级由 render layout 完成，资源生成与读取留待后续媒体阶段 | MVP1 空媒体投影与文本降级边界 |
 
 ### 3.2 整体数据流
 
@@ -106,11 +105,11 @@ MVP1 的阅读主链路从 Markdown 源文本开始，到客户端在终端 Cell
 flowchart LR
   Source["Markdown 源文本"] --> Parse["parse<br/>SourceMap + 位置句柄 AST"]
   Parse --> Model["DocModel<br/>块、行内、元数据、大纲、原始链接、媒体节点"]
-  Model --> Layout["layout<br/>宽度、断行、表格、代码、媒体占位"]
+  Model --> Layout["layout<br/>宽度、断行、表格、代码、媒体文本降级"]
   Layout --> RenderView["RenderView<br/>当前视口行与片段"]
   RenderView --> View["protocol View<br/>server 投影文档、版本、视口、诊断"]
   View --> Cells["client 栅格化<br/>Cell Grid"]
-  Model -. "抽取标题、大纲、正文、链接" .-> Derived["server 索引与检索"]
+  Model -.->|"抽取标题、大纲、正文、链接"| Derived["server 索引与检索"]
 ```
 
 这条链路中有三个必须保持的边界：
@@ -151,12 +150,12 @@ foundation 的设计原则直接承接[产品愿景第 6 节](../../../vision.md
 | **一切皆 Markdown** | Markdown 源文件是唯一事实来源。`DocModel`、`DocLayout`、`RenderView` 与索引抽取结果都是从源文本派生的不可变结果，不承担持久化事实；缓存可以淘汰和重建，源码位置始终指向原始文件。 |
 | **零迁移接入** | 直接解析仓库中已有的 Markdown：frontmatter 可选，缺失时仍能解析正文并生成 View；不要求改写路径、frontmatter 或文件格式。畸形输入通过诊断或降级结果继续呈现，不因个别语法问题要求迁移文档。 |
 | **约定优先于配置** | 解析选项、GFM 扩展、frontmatter 处理、布局宽度规则、标签与生命周期归一化都提供确定的默认约定。core 给出配置模型与默认值，只有需要覆盖时才通过配置改变；未知配置不阻断阅读，非法值才显式报错。 |
-| **排版纪律** | 间距、断行、缩进、表格列宽、代码换行、媒体占位与显示宽度规则集中在 render 中，client 只按 `display_width` 栅格化。主题只改变样式 token 到终端样式的映射，不改变布局节奏；CJK、全角标点避头尾与窄终端降级属于同一套排版规则。 |
+| **排版纪律** | 间距、断行、缩进、表格列宽、代码换行、媒体文本降级与显示宽度规则集中在 render 中，client 只按 `display_width` 栅格化。主题只改变样式 token 到终端样式的映射，不改变布局节奏；CJK、全角标点避头尾与窄终端降级属于同一套排版规则。 |
 | **单一命令总线** | 所有入口共享同一组 protocol 原语与消息语义。TUI、CLI、测试与未来扩展都通过 `Request` / `Response` / `Event` 和 `Reply<T>` 使用 read/search/index 能力，不在客户端或 foundation 内另开绕过协议的私有业务入口。 |
 | **写入必须审批** | MVP1 是只读阶段，foundation 不提供任何直接修改工作区文件的能力；`document.view` 只读取已发布快照并记录观察，不改变文档内容。后续编辑能力必须进入 write 域的提案与审批路径，不能在 core 或 render 中增加隐式写入口。 |
-| **能力不足时降级** | 公式、Mermaid 与图片在 MVP1 固定使用源码、alt 或 fallback 占位；解析问题优先产生带源码位置的诊断并保留可读结果，超过大小、深度或节点限制才返回 fatal `ParseError`；终端能力不足时由 server 提供可读 fallback，client 按语义 token 降级样式，核心阅读路径始终可用。 |
+| **能力不足时降级** | 公式、Mermaid 与图片在 MVP1 由 render layout 降级为普通文本行（源码或 alt 与目标）；解析问题优先产生带源码位置的诊断并保留可读结果，超过大小、深度或节点限制才返回 fatal `ParseError`；终端能力不足时由 clients 在语义 token 范围内降级样式，核心阅读路径始终可用。 |
 | **协议式解耦** | protocol 先于界面实现，TUI 与 CLI 共享同一套原语、载荷和错误模型；server 生成布局并投影 View，client 只持有视图状态并栅格化。protocol、core、render 各自保持无环、单向依赖，新增前端无需重写领域逻辑。 |
-| **扩展优先** | MVP1 不实现插件与 Agent，但保留可扩展边界：协议描述符与注册表支持后续原语和插件命令，render 的解析选项与节点模型为媒体扩展留出位置，样式使用语义 token 而非终端专属颜色。与此同时不预建空模块、不引入无调用方的抽象，扩展只在有真实需求的阶段落地。 |
+| **扩展优先** | MVP1 不实现插件与 Agent，但保留可扩展边界：协议描述符与注册表支持后续原语和插件命令，render 的解析选项与节点模型为媒体扩展留出位置，样式使用语义 token 而非终端专属颜色。当前阶段只保留 `server/src/media/` 这一媒体占位契约模块，其余未来能力不预建空模块、不引入无调用方的抽象。 |
 
 ### 4.2 工程约束
 
@@ -181,7 +180,7 @@ foundation 的阶段设计按主题拆分为以下子文档，均已按“逐份
 | [protocol.md](protocol.md) | MVP1 协议子集：控制原语与服务原语、消息与信封、基础值、载荷、错误与警告、事件、能力协商、描述符、注册表、编解码与校验 | 草案 |
 | [core.md](core.md) | Workspace、Document、History、Bus、Error 的 MVP1 实现子集：模型、状态转换、公共 API、配置与路径规则 | 草案 |
 | [render.md](render.md) | parse、DocModel、layout、RenderView、SourceMap/SourceIndex、GFM 与扩展、CJK/宽度/断行、媒体降级、缓存键与 `Send + Sync` 约束 | 草案 |
-| [media.md](media.md) | server 内 media 在 MVP1 的职责、占位与 fallback 规则、与 render/view/client 的边界 | 草案 |
+| [media.md](media.md) | server 内 media 在 MVP1 的职责、占位与文本降级规则、与 render/view/client 的边界 | 草案 |
 | [interfaces.md](interfaces.md) | foundation 提供和需要的跨模块接口、线程与生命周期约束、错误边界 | 草案 |
 | [testing.md](testing.md) | foundation 内部测试层次、关键场景、夹具、快照与属性测试、CI 命令与验收对应 | 草案 |
 
@@ -236,7 +235,7 @@ flowchart TB
 
 | 编号 | 初步确认结论 | 设计落点 |
 | --- | --- | --- |
-| P1 | 基础依赖分批引入并由 workspace 统一管理；`libsimple` 先独立验证，通过并获人工确认后再加入；MVP1 仅面向 Ubuntu-24.04 LTS，三平台构建不作为门禁；foundation 具体依赖清单在设计完成后确认 | 本文第 7 节、各模块设计 |
+| P1 | 基础依赖分批引入并由 workspace 统一管理；`libsimple` 先独立验证，通过并获人工确认后再加入；MVP1 仅面向 Ubuntu-24.04 LTS，三平台构建不作为门禁；foundation 具体依赖清单见各模块设计，实施前按流程确认 | 本文第 7 节、各模块设计 |
 | P3 | core 提供等价的 `History::new()` 与 `Default`，server 通过 `observe` 重放恢复，不另设恢复接口 | `core.md` |
 | P4 | 命令与查询保留服务命名空间前缀约束；事件允许不同服务订阅同一 topic，同一服务重复订阅仍报错 | `core.md` |
 | P5 | protocol 在 `domain::index::warnings` 导出 `index.pinyin_unsupported`；显式开启拼音时相关查询与 `workspace.status` 返回警告，仍按原文匹配，不影响成功状态与退出码 | `protocol.md` |
@@ -244,7 +243,7 @@ flowchart TB
 | P7 | 可见路径集合变化时发布 `workspace.scan_updated`，数量不变的改名也触发；从首次变化起最多 250 ms 合并后发送最新摘要，投递异常由 resync 与重新查询快照兜底 | `interfaces.md` |
 | P8 | MVP1 调整公共类型 `DocModelKey`，仅包含内容指纹、parser 版本与解析选项版本；`DocLayoutKey` 追加宽度；render 设计论证模型可安全跨路径复用 | `render.md` |
 
-跨模块接口以 `interfaces.md` 为唯一汇总位置。每个接口说明提供方、使用方、输入、输出、错误、线程/生命周期约束和验收方式；尚未关闭的协作事项保留在 Issue 中跟踪，不把未确认的接口写成既定事实。
+foundation 侧跨模块接口以 `interfaces.md` 为汇总位置，阶段级跨方向接口由阶段 manager 汇总到 `docs/MVP1/interfaces.md`；接口验收对应由 `testing.md` 维护。每个接口说明提供方、使用方、输入、输出、错误与线程/生命周期约束；尚未关闭的协作事项保留在 Issue 中跟踪，不把未确认的接口写成既定事实。
 
 ## 7 依赖与验证摘要
 
@@ -264,5 +263,5 @@ foundation 的新增依赖按[技术选型](../../../techStack.md)和 workspace 
 - protocol 的值校验、serde 往返、原语描述符与注册表一致性、MVP1 原语编解码、错误与警告映射、foundation 内部模块与公共 API 契约测试；
 - core 的状态转换、配置组装、路径校验、标签与生命周期归一化、链接分类、History 观察与 Bus 注册分派；
 - render 的 GFM 与扩展语法、畸形输入、CJK/全角标点/组合字符/emoji、40–120 列布局、源码位置映射、确定性与快照/属性测试；
-- 媒体占位在公式、Mermaid、图片与终端能力不足场景下的 fallback 行为；
+- 媒体占位指标、公式/Mermaid/图片普通文本降级与无副作用边界（客户端终端能力场景由 clients 测试维护）；
 - `DocModel`、`DocLayout`、`SourceMap` 的 `Send + Sync` 编译期断言，`DocModelKey` 跨路径复用的设计验证，以及 `Timestamp` 毫秒转换的范围与往返测试。

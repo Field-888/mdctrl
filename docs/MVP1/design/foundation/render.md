@@ -22,7 +22,7 @@
 
 ## 1 定位与管线
 
-`mdctrl-render` 是 MVP1 的同步、确定、无副作用解析与布局库。它接收 Markdown 源文本、解析选项、布局宽度、视口和媒体指标，产出 `DocModel`、`DocLayout` 与 `RenderView`。文件读取、文档版本分配、缓存与调度、链接最终分类、媒体资源生成和 protocol 投影由 server 持有；终端颜色映射与 Cell 栅格化由 client 持有。render 只依赖 `mdctrl-core` 的元数据、标签、生命周期与链接语义，以及 `mdctrl-protocol` 的基础值与 View 投影输入，不依赖 protocol 的 domain DTO，不实现 serde，也不读取文件、网络、系统时钟或环境变量。
+`mdctrl-render` 是 MVP1 的同步、确定、无副作用解析与布局库。它接收 Markdown 源文本、解析选项、布局宽度、视口和媒体指标，产出 `DocModel`、`DocLayout` 与 `RenderView`。文件读取、文档版本分配、缓存与调度、链接解析证据与最终 `LinkKind` 分类、媒体资源生成和 protocol 投影由 server/index 与 core 协作完成；终端颜色映射与 Cell 栅格化由 client 持有。render 只依赖 `mdctrl-core` 的元数据、标签与生命周期规则，以及 `mdctrl-protocol` 的基础值与 View 投影输入，不依赖 protocol 的 domain DTO，不实现 serde，也不读取文件、网络、系统时钟或环境变量。
 
 ```mermaid
 flowchart LR
@@ -30,7 +30,7 @@ flowchart LR
   Parse --> Model["build_doc_model<br/>DocModel"]
   Model --> Layout["layout<br/>width + MediaMetrics"]
   Layout --> RenderView["render_view<br/>RenderView"]
-  RenderView --> Server["server<br/>缓存、版本、链接分类、View 投影"]
+  RenderView --> Server["server<br/>缓存、版本、链接解析证据、View 投影"]
   Server --> View["protocol View"]
   View --> Client["client<br/>主题与 Cell 栅格化"]
 ```
@@ -39,12 +39,12 @@ MVP1 的管线固定为四段，每段只消费上一段的结果：
 
 | 阶段 | 输入 | 输出 | 归属与约束 |
 | --- | --- | --- | --- |
-| `parse` | `Arc<str>` 源码、`ParseOptions` | `ParseOutput`（`SourceMap`、AST、诊断） | 纯语法解析；AST 与 `SourceMap` 共享源码，parse 完成后 AST 可释放 |
+| `parse` | `Arc<str>` 源码、`ParseOptions` | `ParseOutput`（`SourceMap`、AST、诊断） | 纯语法解析；comrak AST 在 parse 内转换完成后释放，render AST 随 `ParseOutput` 交给 `build_doc_model`，在 `build_doc_model` 返回前释放 |
 | `build_doc_model` | `ParseOutput` | `DocModel` | 语义模型、元数据、大纲、锚点、原始链接、媒体节点与诊断；冻结后不可变 |
 | `layout` | `&DocModel`、宽度、`MediaMetrics` | `DocLayout` | 按宽度生成布局行、源码索引与布局诊断；媒体在 MVP1 降级为普通文本行 |
 | `render_view` | `ViewInput<'_>`（内含 `&DocModel`、`&DocLayout`、路径、版本与视口） | `RenderView` | 只做视口切片与投影；验证宽度一致，诊断按视口过滤 |
 
-render 的纯函数管线保持确定性：相同源码、解析选项、宽度、媒体指标与视口得到相同的 `ParseOutput`、`DocModel`、`DocLayout` 与 `RenderView`。缓存键、缓存淘汰、解析线程池、文档版本、链接分类与协议投影由 server 负责，render 仅提供结果类型和缓存键类型。
+render 的纯函数管线保持确定性：相同源码、解析选项、宽度、媒体指标与视口得到相同的 `ParseOutput`、`DocModel`、`DocLayout` 与 `RenderView`。缓存键、缓存淘汰、解析线程池、文档版本、链接解析证据与协议投影由 server 负责，链接最终 `LinkKind` 由 core 的 `DocumentLink::classify` 完成，render 仅提供结果类型和缓存键类型。
 
 ## 2 模块组织与依赖
 
@@ -101,17 +101,17 @@ MVP1 的媒体降级逻辑并入 `layout` 的文本行构建与块布局中，�
 | `layout` | 布局模型、宽度、断行、表格与源码索引 | `MediaMetrics`、`MediaMetric`、`MediaFallback`、`DocLayout`、`LayoutLine`、`LayoutSpan`、`SourceIndex`、`ResolvedStyle`、`LayoutDiagnostic` |
 | `view` | 视口切片与行/片段投影 | `ViewInput`、`RenderView`、`RenderLine`、`RenderSpan`、`RenderDiagnostic`、`ViewError` |
 
-模块依赖保持单向：`source` 依赖 `error` 与 protocol 位置类型；`parse` 依赖 `error`、`source` 与 `comrak`；`doc_model` 依赖 `error`、`source`、`parse`、core 的 `TagSet`/`DocumentLifecycle`、protocol 的 `Value`/`Timestamp`/`AnchorId` 与 YAML/TOML 解析库；`layout` 依赖 `error`、`source`、`doc_model`、protocol 位置类型与 Unicode 字素簇/显示宽度库；`view` 依赖 `error`、`source`、`doc_model`、`layout` 与 protocol 的 `DocumentPath`/`DocumentVersion`/`Viewport`/`SourceSpan`/`AnchorId`。`keys` 依赖 protocol 的 `DocumentFingerprint` 与标准库，不依赖 `doc_model` 或 `parse`。
+模块依赖保持单向：`source` 依赖 `error` 与 protocol 位置类型；`parse` 依赖 `error`、`source` 与 `comrak`；`doc_model` 依赖 `error`、`source`、`parse`、core 的 `TagSet`/`DocumentLifecycle`、protocol 的 `Value`/`Timestamp`/`AnchorId` 与 YAML/TOML 解析库；render 只提取原始链接目标与锚点区间，不依赖 core 的链接分类类型；`layout` 依赖 `error`、`source`、`doc_model`、protocol 位置类型与 Unicode 字素簇/显示宽度库；`view` 依赖 `error`、`source`、`doc_model`、`layout` 与 protocol 的 `DocumentPath`/`DocumentVersion`/`Viewport`/`SourceSpan`/`AnchorId`。`keys` 依赖 protocol 的 `DocumentFingerprint` 与标准库，不依赖 `doc_model` 或 `parse`。
 
-依赖选型在实现前按 workspace 统一版本与 feature 管理，并在实施阶段记录用途、feature、许可证和体积影响：
+依赖选型按 workspace 统一版本与 feature 管理，设计阶段列出候选与约束，实施前按 `AGENTS.md` 完成人工确认并锁定版本：
 
-| 依赖 | 用途 | MVP1 约束 |
-| --- | --- | --- |
-| `comrak` | Markdown 解析前端 | 关闭默认 features，仅按 `ExtensionSet` 启用所需扩展；适配封装在 `parse::adapter` |
-| `unicode-width`、`unicode-segmentation` | 字素簇切分与终端显示宽度 | 与 clients 使用相同主版本和宽度策略，覆盖 CJK、组合字符与 emoji |
-| YAML/TOML 解析库 | frontmatter 解析为 protocol `Value` | 只出现在 `doc_model::metadata` 内部；解析失败转为诊断，不使正文不可读 |
-| `thiserror` | 阶段错误定义 | 库错误使用 `thiserror`，不使用 `anyhow` |
-| 测试依赖（`proptest`、`insta` 等） | 宽度、断行、解析与快照测试 | 只进入 `dev-dependencies`，具体测试由 `testing.md` 统一维护 |
+| 依赖 | 用途 | 版本 / feature | 许可证 | 体积 / 平台影响 | 回退 |
+| --- | --- | --- | --- | --- | --- |
+| `comrak` | Markdown 解析前端 | 0.59 系列（桌面核查基线 0.59.0）；关闭默认 features，按 `ExtensionSet` 启用扩展 | BSD-2-Clause | 编译体积中等，纯 Rust，Ubuntu-24.04 LTS 可用 | 保留 `NodeKind` 适配层，切换 `markdown`/`pulldown-cmark` 或自建解析适配 |
+| `unicode-width`、`unicode-segmentation` | 字素簇切分与终端显示宽度 | 与 clients 使用相同主版本，由 workspace 统一锁定 | MIT OR Apache-2.0 | 小，纯算法/宽度数据 | 固定宽度表与简化字素簇策略 |
+| YAML/TOML 解析库 | frontmatter 解析为 protocol `Value` | TOML 拟纳入 workspace 统一版本的 `toml` 1.2 系列；YAML 在实施前从 `serde_yaml_ng`/`serde_yml` 等 MIT/Apache 维护实现中选定并人工确认 | MIT OR Apache-2.0（候选） | 解析库体积中等，纯 Rust；只出现在 `doc_model::metadata` 内部 | 仅解析 TOML frontmatter，YAML 解析失败转为诊断并保留原文 |
+| `thiserror` | 阶段错误定义 | 复用 workspace 统一版本 | MIT OR Apache-2.0 | 编译期宏开销小，运行时无额外依赖 | 手工实现 `Display`/`Error` |
+| 测试依赖（`proptest`、`insta` 等） | 宽度、断行、解析与快照测试 | 仅 `dev-dependencies`，复用 workspace 版本 | MIT OR Apache-2.0 / Apache-2.0 | 不进入发布产物 | 标准测试与手写快照辅助 |
 
 `lib.rs` 导出各阶段入口、模型/诊断类型、文本 helper、`MediaMetrics` 与缓存键；内部 builder、comrak 适配、断行与表格分配实现不进入公共 API。render 不向公共 API 暴露 serde 类型、外部 parser 类型或第三方解析库错误。
 
@@ -134,7 +134,7 @@ flowchart LR
 
 parser、doc-model 和索引内部使用 `ByteSpan`；layout 在断行、缩进、硬断、表格堆叠时同步建立 `SourceIndex`，用于 `line_for_source`、`source_range_for_line` 与 `lines_for_source`；view 输出 `SourceSpan`；server 用 `SourceIndex` 选择实际视口起点；client 以 `display_width` 栅格化。这样源码位置在所有阶段保持可回溯，窄终端折行也不会丢失原始定位。
 
-文本处理集中在无状态 helper 中，接收 `&SourceMap` 与 `ByteSpan`，返回 `MaterializedText { text, source_map }`。归一化改变长度或逐字符映射时生成 `TextSourceMap` 记录规范化字节边界到源码字节偏移的对应关系，否则 `source_map` 为 `None`。
+文本处理集中在无状态 helper 中，接收 `&SourceMap` 与 `ByteSpan`，返回 `MaterializedText { text, source_map }`；`normalize_label` 是例外，接收 `&str` 并返回归一化后的 `String`。归一化改变长度或逐字符映射时生成 `TextSourceMap` 记录规范化字节边界到源码字节偏移的对应关系，否则 `source_map` 为 `None`。
 
 | helper | 行为 |
 | --- | --- |
@@ -201,9 +201,9 @@ parse 只实现一个 parser：`comrak`。`parse::adapter` 是唯一引用 `comr
 | `ParseError::DepthLimitExceeded` | 嵌套深度超过 `max_depth` | 返回 fatal 错误，携带触发位置 |
 | `ParseError::ParserFailure` | parser 内部失败、sourcepos 转换失败 | 返回 fatal 错误，不生成半成品 AST |
 | `ParseError::Source` | `SourceMap`/`SourceError` | 传播位置或源码错误 |
-| `parse.*` 诊断 | 未支持语法、非法扩展、重复/缺失引用、超长行、嵌套深度超过 64 | 生成诊断，AST 与可用节点继续产出 |
+| `parse.*` 诊断 | 未支持语法、非法扩展、重复/缺失引用、超长行、嵌套深度超过 64、frontmatter 定界符或格式标记错误 | 生成诊断，AST 与可用节点继续产出 |
 
-`ParseLimits` 的公共字段保持 `max_source_bytes`、`max_nodes` 与 `max_depth`；server 传入的 MVP1 取值为单文档 8 MiB、AST 节点 1,000,000 与硬深度 128。深度警告阈值 64 与单行长度阈值 64 KiB 由 render 内部常量处理，分别产生深度/超长行诊断；frontmatter 的 64 KiB 上限由 `doc_model::metadata` 的 `MAX_METADATA_BYTES` 控制并产生 `doc_model.*` 诊断。上述取值或解析选项发生变化时由 server 递增 `ParseOptionsVersion` 并触发重新解析；解析器或适配语义变化时更新 `ParserVersion`。`SourceMap` 只保存原始源码，诊断携带 `ByteSpan`，由后续阶段或 server 转换为 `SourceSpan`。
+`ParseLimits` 的公共字段保持 `max_source_bytes`、`max_nodes` 与 `max_depth`；server 传入的 MVP1 取值为单文档 8 MiB、AST 节点 1,000,000 与硬深度 128。深度警告阈值 64 与单行长度阈值 64 KiB 由 render 内部常量处理，分别产生深度/超长行诊断；frontmatter 的 64 KiB 上限由 `doc_model::metadata` 的 `MAX_METADATA_BYTES` 控制并产生 `doc_model.*` 诊断。server 传入的解析选项或限制配置发生变化时递增 `ParseOptionsVersion` 并触发重新解析；解析器、适配语义或 render 内部阈值常量变化时更新 `ParserVersion` 并触发重新解析。`SourceMap` 只保存原始源码，诊断携带 `ByteSpan`，由后续阶段或 server 转换为 `SourceSpan`。
 
 ## 5 DocModel 语义模型
 
@@ -249,7 +249,7 @@ flowchart TB
 
 ### 5.1 元数据、锚点与脚注
 
-`DocMetadata` 中 `tags` 使用 core `TagSet`（`builtin: Option<BuiltinTag>` 与 `custom: Vec<String>`），`lifecycle` 使用 core `DocumentLifecycle`；`frontmatter` 保留 protocol `Value` 原始键值，`frontmatter_span` 指向 frontmatter 块。`title` 为物化后的字符串；frontmatter 缺失或非法时元数据为空标题、空标签、`Unknown` 生命周期与空 map，正文仍正常解析。
+`DocMetadata` 中 `tags` 使用 core `TagSet`（`builtin: Option<BuiltinTag>` 与 `custom: Vec<String>`），`lifecycle` 使用 core `DocumentLifecycle`；`frontmatter` 保留 protocol `Value` 原始键值，`frontmatter_span` 指向 frontmatter 块。`title` 为物化后的字符串，始终按“非空 frontmatter 标题优先，其次首个标题纯文本”取值；frontmatter 缺失或非法时，tags、lifecycle 与 frontmatter 分别取空标签、`Unknown` 生命周期与空 map，标题仍按同一优先级回退到首个标题，只有文档没有标题时标题才为空，正文仍正常解析。
 
 锚点由 `doc_model::anchor` 统一生成：标题文本先经文本 helper 物化为纯文本，折叠空白并去除首尾空白；空白转 `-`，ASCII 字母转小写，去掉不适合锚点的标点，保留 CJK、其他 Unicode 字母、数字、`-` 与 `_`，合并连续 `-` 并去除首尾 `-`，空标题使用占位 `section`。文档级集合用于去重，候选冲突依次尝试 `-2`、`-3` 等后缀；结果写入 `OutlineNode.anchor` 与标题行锚点，index 与 server 复用同一结果，不重新生成锚点。
 
@@ -261,11 +261,21 @@ flowchart TB
 
 `MediaNode` 保存 `id`、`kind`（`Formula`、`Mermaid`、`Image`）、`source: Option<ByteSpan>`、`target: Option<ByteSpan>`、`alt: Option<ByteSpan>` 与 `span: ByteSpan`。公式与 Mermaid 的 `source` 指向内容区间；图片的 `target` 指向解析后的目标区间，`alt` 指向替代文本区间。render 只识别、描述媒体并绑定源码位置，不读取图片、不加载远程资源、不生成公式或图表资源；MVP1 媒体在 layout 阶段转为普通文本行，后续媒体阶段的资源生成与占位扩展在 `MediaNode` 上继续构建。
 
-内容问题以 `DocDiagnostic { code, severity, message, span: Option<ByteSpan>, related: Vec<ByteSpan> }` 返回并继续生成可用模型，只有内部不变量（块栈不平衡、块内容与 kind 不匹配、ID 索引冲突、属性缺失）才返回 `DocModelError`；`SourceError` 通过 `DocModelError::Source` 传播。
+内容问题以 `DocDiagnostic { code, severity, message, span: Option<ByteSpan>, related: Vec<ByteSpan> }` 返回并继续生成可用模型，只有内部不变量（块栈不平衡、块内容与 kind 不匹配、ID 索引冲突、属性缺失、内部脚注编号与引用索引不变量破坏 `InvalidFootnoteReference`）才返回 `DocModelError`；缺失定义的脚注在内容上降级并产生诊断，内部编号与引用不变量破坏才返回错误。`SourceError` 通过 `DocModelError::Source` 传播。
 
 ## 6 layout 布局
 
-layout 输入 `&DocModel`、渲染宽度与 `MediaMetrics`，输出 `DocLayout`。`MediaMetrics` 保留媒体尺寸与降级信息，供后续阶段扩展；MVP1 server 对每个 `MediaNode` 提供 `displayable = false` 且不填 `fallback`，layout 按媒体类型生成普通文本降级行。`DocLayout` 的字段为带宽度的布局行、`total_lines`、诊断与 `SourceIndex`。
+layout 输入 `&DocModel`、渲染宽度与 `MediaMetrics`，输出 `DocLayout`：
+
+```rust
+pub fn layout(
+    model: &DocModel,
+    width: u32,
+    media: &MediaMetrics,
+) -> Result<DocLayout, LayoutError>;
+```
+
+`width == 0` 返回 `LayoutError::ZeroWidth`，由 server/view 作为非法视口处理；只有合法正宽度才进入字素簇与物理限制布局。`MediaMetrics` 保留媒体尺寸与降级信息，供后续阶段扩展；MVP1 server 对每个 `MediaNode` 提供 `displayable = false` 且不填 `fallback`，layout 按媒体类型生成普通文本降级行。`DocLayout` 的字段为带宽度的布局行、`total_lines`、诊断与 `SourceIndex`。
 
 ```rust
 pub struct PixelSize {
@@ -334,14 +344,14 @@ flowchart TB
   Dispatch --> Foot["脚注<br/>按引用编号追加"]
   Text & Indent & Code & Table & Media & Foot --> Lines["LayoutLine / LayoutSpan<br/>SourceIndex 同步建立"]
   Lines --> Out["DocLayout"]
-  Width -->|"宽度小于单字素"| Limit["占位 + layout.physical_limit 诊断"]
+  Width -->|"合法正宽度下，压缩后仍小于单字素"| Limit["占位 + layout.physical_limit 诊断"]
 ```
 
 ### 6.1 宽度、字素簇与断行
 
-layout 以字素簇为单位计算宽度，使用 Unicode 显示宽度数据；CJK、全角标点通常占 2 个 Cell，ASCII 可见字符占 1 个 Cell，组合附加符并入前一字素簇，零宽字符不单独占位，emoji 与 ZWJ 序列按整体字素簇计算。Tab 在代码块内按固定 tab stop 展开，源码中的 Tab 仍计 1 个源码列；不可打印控制字符替换为可见占位并记录诊断。
+layout 以字素簇为单位计算宽度，使用 Unicode 显示宽度数据；CJK、全角标点通常占 2 个 Cell，ASCII 可见字符占 1 个 Cell，组合附加符并入前一字素簇，零宽字符不单独占位，emoji 与 ZWJ 序列按整体字素簇计算。Tab 按固定 tab stop 展开，源码中的 Tab 仍计 1 个源码列；不可打印控制字符替换为 `U+FFFD` 并记录 `layout.control_character` 诊断。
 
-断行机会包括空白、CJK 字符之间、合法的标点边界以及列表、引用、表格单元格的边界。全角收尾标点不能出现在行首，起始标点不能出现在行尾，连续标点整体移动，不拆分字素簇。长 URL、长单词、长标识符在字素簇边界硬断并产生 `layout.hard_break` 诊断。可渲染宽度小于单个字素簇宽度时，layout 保留装饰压缩后的空格并显示占位，产生 `layout.physical_limit` 诊断；正文不静默截断。
+断行机会包括空白、CJK 字符之间、合法的标点边界以及列表、引用、表格单元格的边界。全角收尾标点不能出现在行首，起始标点不能出现在行尾，连续标点整体移动，不拆分字素簇。长 URL、长单词、长标识符在字素簇边界硬断并产生 `layout.hard_break` 诊断。可渲染宽度小于单个字素簇宽度时，layout 先压缩装饰、缩进与前缀，仍无法容纳时以 `U+FFFD` 占位且占位宽度不超过可用列，产生 `layout.physical_limit` 诊断；正文不静默截断。
 
 ### 6.2 块布局规则
 
@@ -350,10 +360,10 @@ layout 以字素簇为单位计算宽度，使用 Unicode 显示宽度数据；C
 | 段落、标题 | 行内片段按宽度断行；标题按层级使用标题角色；首行与续行共享 `block_id` | 硬断、物理限制 |
 | 列表 | 标记宽度参与首行缩进；续行悬挂缩进；有序编号按当前层最大编号宽度；任务项附加勾选标记；窄宽度先压缩缩进与标记 | 装饰压缩 |
 | 引用、callout | 前缀与缩进后递归布局内部块；callout 标题独占一行；窄宽度先压缩前缀与缩进 | 装饰压缩 |
-| 代码块 | 保留原始空白与缩进，超宽行在字素簇边界软换行，续行保持代码块缩进；不可断 token 硬断 | `layout.hard_break`、`layout.code_wrap` |
-| 表格 | 计算每列最小宽度，按可用宽度分配；单元格换行，行高取最高单元格；最小宽度总和超过可用宽度时转为堆叠/键值布局，保留全部列与源码位置 | `layout.table_stacked` |
-| 媒体 | 公式与 Mermaid 输出原始源码文本行；图片输出替代文本与目标文本行；作为普通文本断行，保留 `MediaNode` 的 `SourceSpan` | `layout.media_fallback`（MVP1 固定降级） |
-| 分隔线、脚注、HTML | 分隔线生成一行规则线；脚注区按编号排序追加；HTML 按原文以代码或次要角色显示 | 字符占位、物理限制 |
+| 代码块 | 保留原始空白与缩进，超宽行在字素簇边界软换行，续行保持代码块缩进；不可断 token 硬断；控制字符按统一规则替换 | `layout.hard_break`、`layout.code_wrap`、`layout.control_character` |
+| 表格 | 计算每列最小宽度，按可用宽度分配；列宽压缩到自然宽度以下时产生诊断，按表头对齐方式对齐；单元格换行，行高取最高单元格；最小宽度总和超过可用宽度时转为堆叠/键值布局，保留全部列与源码位置 | `layout.table_compressed`、`layout.table_stacked` |
+| 媒体 | 公式与 Mermaid 输出原始源码文本行；图片输出替代文本与目标文本行；无法生成默认文本时使用固定占位文本；作为普通文本断行，保留 `MediaNode` 的 `SourceSpan` | `layout.media_fallback`（MVP1 固定降级） |
+| 分隔线、脚注、HTML | 分隔线生成一行规则线，极窄时收缩或省略装饰；脚注区按编号排序追加；HTML 按原文以代码或次要角色显示 | `layout.decoration_omitted`、`layout.control_character`、物理限制 |
 
 块间距用空行表达，连续空行合并为单个 `LineKind::Blank` 行；段落与标题首尾不附加多余空行。代码块与 HTML 不执行脚本、不加载外部资源。表格不横向滚动；窄宽度下优先保留内容完整，装饰与边框先收缩。
 
@@ -385,19 +395,19 @@ pub struct ViewInput<'a> {
 }
 ```
 
-`DocLayout` 提供当前宽度下的完整布局行与源码索引，`DocModel` 提供标题锚点等语义信息，`document`、`version` 与 `viewport` 来自 server。`viewport.width` 必须与 `DocLayout.width` 一致，否则返回 `ViewError::WidthMismatch`，由 server 重新布局后再次调用。
+`DocLayout` 提供当前宽度下的完整布局行与源码索引，`DocModel` 提供标题锚点等语义信息，`document`、`version` 与 `viewport` 来自 server。`render_view` 的签名为 `pub fn render_view(input: ViewInput<'_>) -> Result<RenderView, ViewError>`。输入校验先检查 `viewport.width == 0` 并返回 `ViewError::InvalidViewport`，再检查 `viewport.width` 与 `DocLayout.width` 不一致并返回 `ViewError::WidthMismatch`，由 server 重新布局后再次调用；layout 侧的宽度 0 由 `LayoutError::ZeroWidth` 处理，合法正宽度才进入物理限制布局。
 
 视口切片规则如下：
 
-- 切片范围是 `start_line .. min(start_line + height, total_lines)`；
+- 切片范围是 `start_line .. min(start_line.saturating_add(height), total_lines)`；
 - `start_line` 超出 `total_lines` 时返回空行列表并保留 `total_lines`；
 - `height` 为 0 时返回空行列表，`height` 超过剩余行数时切到文档末尾；
 - `viewport` 原样保留，view 不生成额外行，也不调整块高度；
 - 滚动与翻页只改变 `start_line`，宽度变化由 server 生成新的 `DocLayout`。
 
-`RenderView` 包含 `document`、`version`、`viewport`、`total_lines`、`lines` 与 `diagnostics`，MVP1 不携带媒体描述；server 投影 protocol `View` 时把 `media` 固定为空数组。`RenderLine` 由 `LayoutLine` 复制 `block_id`、`kind`、`display_width`、`source_span` 与 `spans`；空白行投影为空文本行，`spans` 为空、`display_width` 为 0。`RenderSpan` 保留文本、显示宽度、`RenderStyle`、可选 `LinkId`、可选 `AnchorId` 与 `source_span`，view 不改写文本、不重新计算宽度。标题锚点由 `DocModel.outline` 的 `BlockId → AnchorId` 映射提供，只写入标题行的标题片段。
+`RenderView` 包含 `document`、`version`、`viewport`、`total_lines`、`lines` 与 `diagnostics`，MVP1 不携带媒体描述；server 投影 protocol `View` 时把 `media` 固定为空数组。`RenderLine` 由 `LayoutLine` 复制 `block_id`、`kind`、`display_width`、`source_span` 与 `spans`；`LineKind::Blank` 投影为 `kind = Text`、`spans = []`、`display_width = 0` 的空文本行。`RenderSpan` 保留文本、显示宽度、`RenderStyle`、可选 `LinkId`、可选 `AnchorId` 与 `source_span`，view 不改写文本、不重新计算宽度。标题锚点由 `DocModel.outline` 的 `BlockId → AnchorId` 映射提供，只写入标题行的标题片段。
 
-诊断按视口过滤：带源码位置的诊断在对应布局行落入当前视口时返回；没有源码位置的文档级诊断在当前视口包含文档起始行时返回；workspace 级健康发现保留在 health 域，不进入 `RenderView`。view 保留诊断严重度、代码、消息与位置，server 将其转换为 protocol `ViewDiagnostic`。
+`RenderDiagnostic` 包含 `severity`、`code`、`message`、可选 `source_span` 与 `related: Vec<SourceSpan>`。诊断按视口过滤：带源码位置的诊断在对应布局行落入当前视口时返回，带位置诊断映射不到布局行时按文档级诊断处理；`DocModel` 诊断位置转换失败时按无位置诊断处理；没有源码位置的文档级诊断在当前视口包含文档起始行时返回；workspace 级健康发现保留在 health 域，不进入 `RenderView`。view 保留诊断严重度、代码、消息与位置，server 将其转换为 protocol `ViewDiagnostic`。
 
 `RenderView` 到 protocol `View` 的投影由 server 完成，字段对应关系如下：
 
@@ -407,12 +417,12 @@ pub struct ViewInput<'a> {
 | `RenderView.total_lines` / `lines` | `View.total_lines` / `lines` | 行级投影，保留 `display_width` 与源码区间 |
 | `RenderLine.block_id` | `ViewLine.block_id` | server 将 `BlockId(n)` 转为字符串 `b{n}` |
 | `RenderStyle` | `style_token` 与修饰字段 | server 展开，保留组合样式 |
-| `RenderSpan.link` | `ViewLink` | server/index 完成目标分类 |
+| `RenderSpan.link` | `ViewLink` | server/index 提供解析证据，core 的 `DocumentLink::classify` 完成 `LinkKind` 分类，server 投影 `ViewLink` |
 | `RenderSpan.anchor` | `Span.anchor` | 原样保留 |
 | `RenderDiagnostic` | `ViewDiagnostic` | server 合并健康诊断（后续阶段）并投影 |
 | 无媒体描述 | `View.media` | MVP1 固定为空数组 |
 
-`ViewError` 包含 `WidthMismatch` 与 `InvalidViewport`；越界 `start_line` 与零高度返回空行而不报错。文档读取、解析与布局错误已经进入 `DocModel`/`DocLayout` 诊断或由 server 处理，view 只返回投影自身的视口/宽度错误。
+`ViewError` 包含 `WidthMismatch` 与 `InvalidViewport`：`InvalidViewport` 对应 `viewport.width == 0` 或非法视口参数，`WidthMismatch` 对应正宽度与 `DocLayout.width` 不一致；越界 `start_line` 与零高度返回空行而不报错。文档读取、解析与布局错误已经进入 `DocModel`/`DocLayout` 诊断或由 server 处理，view 只返回投影自身的视口/宽度错误。
 
 ## 8 缓存键、并发与错误
 
@@ -484,11 +494,11 @@ render 与 core、protocol、server、clients 的职责边界如下：
 
 | 调用方 | 使用内容 | 职责与约束 |
 | --- | --- | --- |
-| core | `TagSet`、`DocumentLifecycle`、链接分类类型 | render 调用 core 的纯规则形成归一化元数据；`ignored_builtin` 不写入 `DocMetadata`，由 server 从 `frontmatter` 原始值生成诊断 |
+| core | `TagSet`、`DocumentLifecycle` | render 调用 core 的纯规则形成归一化元数据；`ignored_builtin` 不写入 `DocMetadata`，由 server 从 `frontmatter` 原始值生成诊断；链接原始值由 render 提取，解析证据与 `DocumentLink::classify` 由 server/index 与 core 完成 |
 | protocol | 基础值（`DocumentPath`、`DocumentVersion`、`Viewport`、`SourcePosition`、`SourceSpan`、`AnchorId`、`Value`、`Timestamp`） | render 复用基础值，不依赖 protocol domain DTO，不实现 serde |
-| server | `parse`、`build_doc_model`、`layout`、`render_view`、缓存键、诊断与阶段错误 | server 决定何时解析、持有缓存与 `MediaMetrics`、分配版本、完成链接分类与 protocol View 投影；MVP1 `MediaMetrics` 的媒体项 `displayable = false` |
+| server | `parse`、`build_doc_model`、`layout`、`render_view`、缓存键、诊断与阶段错误 | server 决定何时解析、持有缓存与 `MediaMetrics`、分配版本、提供链接解析证据并完成 protocol View 投影（`LinkKind` 由 core 分类）；MVP1 `MediaMetrics` 的媒体项 `displayable = false` |
 | clients | 最终 protocol `View` 与宽度夹具 | client 只按 `display_width` 栅格化、映射语义 token 与终端能力；与 render 共用 CJK/歧义宽度测试夹具，不接触 render 内部类型 |
 
-MVP1 的互操作约束集中在三处：`DocModelKey` 使用 `DocumentFingerprint + ParserVersion + ParseOptionsVersion`，server 用同一键缓存并在路径/修订号变化时复用模型；`DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` 并通过编译期断言；layout 产出的 `display_width`、`SourceIndex`、`LineKind`、锚点与诊断位置与 server 的 View 投影和 clients 栅格化使用同一组规则。宽度与断行测试夹具由 render 与 clients 共用，覆盖 40、60、80、120 列、CJK、全角标点、组合字符、emoji、Tab、CRLF 与 BOM。
+MVP1 的互操作约束集中在三处：`DocModelKey` 使用 `DocumentFingerprint + ParserVersion + ParseOptionsVersion`，server 用同一键缓存并在路径/修订号变化时复用模型；`DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` 并通过编译期断言；layout 产出的 `display_width`、`SourceIndex`、`LineKind` 与诊断位置，以及 `doc_model` 产出的锚点，与 server 的 View 投影和 clients 栅格化使用同一组规则。宽度与断行测试夹具由 render 与 clients 共用，覆盖 40、60、80、120 列、CJK、全角标点、组合字符、emoji、Tab、CRLF 与 BOM。
 
 长期字段语义、完整类型与实现约束见 [render 技术文档](../../../crates/mdctrl-render/README.md) 和 [render 实现](../../../crates/mdctrl-render/implementation.md)；协议字段与 View 投影输入见 [protocol 阶段设计](protocol.md)；元数据与链接分类规则见 [core 阶段设计](core.md)。测试范围、夹具、命令与验收对应由 `testing.md` 统一维护，跨模块接口清单由 `interfaces.md` 汇总，本文只保留 MVP1 的模块边界、阶段模型、布局规则与协作约定。

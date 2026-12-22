@@ -162,9 +162,17 @@ flowchart TB
   REG --> COD
 ```
 
-域间只保留 MVP1 需要的共享引用：`view` 的媒体与样式类型供协议自身和后续阶段复用，`document` 使用 `domain::common` 的 `HistoryState` 与 `LinkKind`，`history` 提供最小事件类型、topic 常量与警告常量。`codec` 不依赖具体域，具体原语通过泛型 `Primitive` 关联类型使用 codec。
+图中箭头表示被依赖方指向使用方（基础模块 → 上层模块）。域间只保留 MVP1 需要的共享引用：`view` 的媒体与样式类型供协议自身和后续阶段复用，`document` 使用 `domain::common` 的 `HistoryState` 与 `LinkKind`，`document.view` 的回复引用 `domain::view::View`，形成 `document → view` 的单向引用，不构成环；`history` 提供最小事件类型、topic 常量与警告常量。`codec` 不依赖具体域，具体原语通过泛型 `Primitive` 关联类型使用 codec。
 
 `mdctrl-protocol` 不依赖 `mdctrl-core`、`mdctrl-render`、`mdctrl-server` 或任何客户端 crate，也不引入异步运行时、文件系统、网络或时钟操作。client 与 server 共享同一套类型，避免在两侧各维护一份 DTO。
+
+| 依赖 | 用途 | 版本与 feature | 许可证 | 体积 / 平台影响 | 回退 |
+| --- | --- | --- | --- | --- | --- |
+| `serde` | DTO 与基础值的 `Serialize`/`Deserialize` 派生 | 复用 workspace 统一版本；只启用所需 derive 能力 | MIT OR Apache-2.0 | 过程宏只增加编译期开销，运行时体积小；纯 Rust | 手工实现 serde trait 或统一改用无派生编解码 |
+| `serde_json` | wire JSON 编解码与测试夹具 | 复用 workspace 统一版本；不引入额外 feature | MIT OR Apache-2.0 | 体积中等，纯 Rust，Ubuntu-24.04 LTS 可用 | 自建受限 JSON 编解码器或切回行分隔 JSON 方案 |
+| `thiserror` | 协议错误与校验错误类型派生 | 复用 workspace 统一版本；过程宏仅编译期 | MIT OR Apache-2.0 | 编译期开销小，运行时无额外依赖；纯 Rust | 手工实现 `Display`/`Error` |
+
+依赖版本由 workspace 统一声明并在实施前锁定；P6 时间转换不新增时间库，沿用标准库与纯日期算法。上述依赖在实施前按 `AGENTS.md` 完成人工确认，当前设计不提前修改 `Cargo.toml`。
 
 ## 3 基础值模型
 
@@ -176,12 +184,13 @@ flowchart TB
 | --- | --- | --- |
 | 请求与会话 | `RequestId`、`SessionId`、`JobId`、`SubscriptionId` | 请求关联、会话、Job 与订阅句柄 |
 | 工作区与文档 | `WorkspaceId`、`DocumentPath`、`DocumentFingerprint`、`DocumentRevision`、`DocumentVersion`、`AnchorId`、`BlockId` | 工作区身份、文档身份与版本、大纲和链接锚点 |
-| 索引与视图 | `IndexVersion`、`ViewGeneration`、`ConfigFingerprint` | 搜索结果版本、视图代次与配置摘要身份 |
+| 索引与视图 | `IndexVersion`、`ViewGeneration`、`ResourceId` | 搜索结果版本、视图代次与媒体类型形状；MVP1 保留 `ResourceId` 类型但不分配 |
+| 配置 | `ConfigFingerprint` | 配置层内容身份 |
 | 历史 | `HistoryNodeId`、`ChangeId`、`ProvenanceId` | 与 core History 模型共用的事件与溯源句柄 |
-| 完整 `EventScope` 所需 | `ResourceId`、`RunId`、`PluginId` | 保持长期事件 scope 的 wire 形状稳定 |
+| 完整 `EventScope` 所需 | `RunId`、`PluginId` | 保持长期事件 scope 的 wire 形状稳定 |
 | 开放字符串 | `PrimitiveId`、`EventTopic`、`CapabilityId`、`ErrorCode`、`StyleToken` | 原语、事件、能力、错误与样式 token |
 
-`PrimitiveId` 与 `EventTopic` 使用点分隔的非空 ASCII 段，`runtime.*` 归控制原语，其余为服务原语；`CapabilityId` 使用 `area.feature` 两段式；`ErrorCode` 允许 `internal` 或 `domain.condition`；`StyleToken` 接受未知的非空 ASCII 字符串，由客户端对未知值回退到 `text`。这些开放字符串类型内置常量由私有宏在编译期校验字面量后生成。
+`PrimitiveId` 与 `EventTopic` 使用点分隔的非空 ASCII 段，段内为小写字母、数字、下划线或连字符（`runtime.*` 归控制原语，其余为服务原语）；`CapabilityId` 使用 `area.feature` 两段式；`ErrorCode` 允许 `internal` 或 `domain.condition`（段内小写字母、数字与下划线）；`StyleToken` 接受未知的非空 ASCII 字符串且拒绝控制字符，由客户端对未知值回退到 `text`。这些开放字符串类型内置常量由私有宏在编译期校验字面量后生成。
 
 `DocumentPath` 是工作区相对 UTF-8 路径，使用 `/` 分隔，长度不超过 `MAX_PATH_BYTES`（4096 字节），拒绝前导 `/`、空段、`.`、`..`、NUL、盘符与 UNC 前缀，并拒绝大小写无关的 `.mdctrl` 或 `.git` 路径段。protocol 只执行词法校验，符号链接、真实路径与文件存在性由 server 的 workspace 校验完成。`AnchorId` 与 `BlockId` 是 wire 字符串标识，允许 Unicode 字母与 CJK，校验非空、无控制字符；锚生成的规则由 render 定义，protocol 不重写。
 
@@ -251,7 +260,7 @@ pub type WireResponse = Response<Value>;
 pub type WireEvent = Event<Value>;
 ```
 
-`RequestMeta` 包含三个可选字段：`generation: ViewGeneration`、`timeout_ms: DurationMs` 与 `idempotency_key: String`；`ResponseMeta` 回传可选的 `generation`。`RequestId` 与 `(SessionId, RequestId)` 的关联、在途冲突、超时、取消与幂等表由 server 维护；protocol 校验信封字段、载荷类型与元数据格式。响应与请求的 `id`、`primitive` 不一致时由 server/client 视为消息错误并记录诊断。
+`RequestMeta` 包含三个可选字段：`generation: ViewGeneration`、`timeout_ms: DurationMs` 与 `idempotency_key: String`；`ResponseMeta` 回传可选的 `generation`。`idempotency_key` 存在时必须非空且不含控制字符，由 `Validate` 检查。`RequestId` 与 `(SessionId, RequestId)` 的关联、在途冲突、超时、取消与幂等表由 server 维护；protocol 校验信封字段、载荷类型与元数据格式。响应与请求的 `id`、`primitive` 不一致时由 server/client 视为消息错误并记录诊断。
 
 `EventScope` 保留完整长期枚举：
 
@@ -268,7 +277,7 @@ pub enum EventScope {
 }
 ```
 
-MVP1 实际订阅与投递的 scope 为 `Session`、`Workspace`、`Document(path)`、`Index` 与 `Job(job_id)`；`Health`、`Agent`、`Plugin` 变体保留在 wire 枚举中以维持事件形状稳定，订阅校验由 server 的 policy 执行。每条事件使用 `{ kind, id? }` 的邻接标签 JSON 形状；未知 scope kind 按 `protocol.invalid_message` 拒绝，未知事件 topic 在事件分发层忽略，不进入领域状态。
+MVP1 实际订阅与投递的 scope 为 `Session`、`Workspace`、`Document(path)`、`Index` 与 `Job(job_id)`；`Health`、`Agent`、`Plugin` 变体保留在 wire 枚举中以维持事件形状稳定，订阅校验由 server 的 policy 执行。每个 `EventScope` 使用 `{ kind, id? }` 的邻接标签 JSON 形状；事件信封仍为 `{ topic, scope, payload }`。未知 scope kind 按 `protocol.invalid_message` 拒绝，未知事件 topic 在事件分发层忽略，不进入领域状态。
 
 `Reply<T>` 维护成功与失败的不变量：`ok=true` 时 `error` 为空，`ok=false` 时 `error` 必须存在；`warnings` 与成功、失败正交，不参与 `ok` 判断。`ErrorInfo` 包含稳定 `code`、英文 `message`、`retryable`、可选 `details` 与 `hint`；`Warning` 包含 `code`、`message` 与可选 `details`。错误码使用 `domain.condition`，事件 topic 使用 `domain.event`，两者分属独立命名空间。`history.lagged` 与 `index.pinyin_unsupported` 作为 `Warning.code` 使用，不进入错误族。
 
@@ -294,7 +303,7 @@ sequenceDiagram
 
 `TerminalProfile` 包含宽高、可选单元格像素尺寸、`ColorDepth`（`Mono`、`Ansi16`、`Ansi256`、`TrueColor`）、`ImageProtocol`（`None`、`HalfBlock`、`Kitty`、`Sixel`、`ITerm2`）与 `ThemeMode`（`Light`、`Dark`、`Unknown`）。`RuntimeLimits` 包含 `max_message_bytes`、`max_inflight_requests`、`max_event_queue`、`max_results` 与 `max_view_lines`；具体数值由 server 在启动配置中确定，protocol 只定义字段和语义，client 按 `Welcome` 中公布的限额裁剪请求。
 
-版本协商按 major 与 minor 进行：major 一致时双方使用较低的 minor，major 不同时返回 `protocol.version_mismatch`。原语协商区分 required 与 optional：required 缺失返回 `protocol.unsupported_primitive` 并列出缺失项，optional 缺失时使用降级路径；能力协商同样区分 required 与 optional。MVP1 的 server capability 与 client capability 默认集合均为空，12 个服务原语由 embedded User 会话直接调用；`Hello` 与 `Welcome` 的能力字段仍完整协商，`workspace.read`、`workspace.propose`、`workspace.undo` 等能力在 Agent、Plugin 与写入阶段启用。`Hello` 与 `Welcome` 的重复项、重复握手、握手超时与握手前请求由 server 校验并返回对应运行时错误。
+版本协商按 major 与 minor 进行：major 一致时双方使用较低的 minor，major 不同时返回 `protocol.version_mismatch`。原语协商区分 required 与 optional：required 缺失返回 `protocol.unsupported_primitive` 并列出缺失项，optional 缺失时使用降级路径。server capability 区分 required 与 optional，required 缺失返回 `protocol.unsupported_capability`；client capability 为单一集合，缺失时双方走降级路径。MVP1 的 server capability 与 client capability 默认集合均为空，12 个服务原语由 embedded User 会话直接调用；`Hello` 与 `Welcome` 的能力字段仍完整协商，`workspace.read`、`workspace.propose`、`workspace.undo` 等能力在 Agent、Plugin 与写入阶段启用。`Hello` 与 `Welcome` 的重复项、重复握手、握手超时与握手前请求由 server 校验并返回对应运行时错误。
 
 ### 4.3 控制原语
 
@@ -341,6 +350,8 @@ flowchart LR
   IE["index.updated / index.failed"] --> I
 ```
 
+MVP1 领域事件的 `EventScope` 映射为：`document.changed` 使用 `Document(path)`；`workspace.config_changed`、`workspace.scan_updated`、`index.updated`、`index.failed` 与 `history.changed` 使用 `Workspace`；运行时 Job 事件使用 `Job(job_id)`，会话生命周期事件使用 `Session`。字段与触发语义以各域长期文档和阶段协定为准。
+
 ### 5.2 workspace
 
 workspace 域只提供 `workspace.status` 一个读原语，返回工作区身份、状态、配置摘要、扫描摘要与可选锁信息。`WorkspaceState` 使用 `Ready`、`SharedOnly`、`LocalOnly`、`Migrating`、`Error`，与 core 的状态分类一致；`ScanState` 使用 `Scanning`、`Ready`、`Incomplete`、`Error`；`ScanFailedRegion` 由路径与 `CoverageReason` 组成；`LockMode` 使用 `Embedded`、`Daemon`；`LockInfo` 包含进程、模式、启动时间与协议版本。
@@ -362,9 +373,9 @@ document 域提供六个只读原语，覆盖文件树、元数据、大纲、�
 | `document.links` | `DocumentLinksRequest` | `DocumentLinks` | 按源码顺序分页返回出链 |
 | `document.backlinks` | `DocumentBacklinksRequest` | `DocumentBacklinks` | 按来源路径与源码顺序分页返回反链 |
 
-MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadataRequest { path: DocumentPath }`、`DocumentOutlineRequest { path: DocumentPath }`、`DocumentLinksRequest { path: DocumentPath, page: PageRequest }` 与 `DocumentBacklinksRequest { path: DocumentPath, page: PageRequest }`。它们把长期文档中对 `document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 的路径/分页描述落成具体类型，供 server 投影与 clients 调用共用。`DocumentState` 使用 `Present`、`Unreadable`、`Unknown`、`Deleted`；`DocumentLifecycleState` 使用 `Draft`、`Review`、`Confirmed`、`Archived`、`Unknown`；`DocumentLifecycle` 包含状态、可选复核时间与可选 owner；`DocumentSummary` 的标签按内置在前、自定义在后的字符串数组投影。`DocumentViewRequest` 包含 `path`、`viewport`，以及均可选的 `version`、`theme_mode`、`source_position` 与 `source_span`；其中 `source_position` 与 `source_span` 最多出现一个，同时出现由 `Validate` 拒绝。
+MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadataRequest { path: DocumentPath }`、`DocumentOutlineRequest { path: DocumentPath }`、`DocumentLinksRequest { path: DocumentPath, page: PageRequest }` 与 `DocumentBacklinksRequest { path: DocumentPath, page: PageRequest }`。它们作为 MVP1 新增的公共 DTO，把长期文档中对 `document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 的路径/分页描述落成具体类型，供 server 投影与 clients 调用共用；设计评审确认后同步补充到 protocol 长期实现文档的域类型清单。`DocumentState` 使用 `Present`、`Unreadable`、`Unknown`、`Deleted`；`DocumentLifecycleState` 使用 `Draft`、`Review`、`Confirmed`、`Archived`、`Unknown`；`DocumentLifecycle` 包含状态、可选复核时间与可选 owner；`DocumentSummary` 的标签按内置在前、自定义在后的字符串数组投影。`DocumentViewRequest` 包含 `path`、`viewport`，以及均可选的 `version`、`theme_mode`、`source_position` 与 `source_span`；其中 `source_position` 与 `source_span` 最多出现一个，同时出现由 `Validate` 拒绝。
 
-`DocumentChangedEvent` 包含路径、可选版本、状态、原因、`history_state` 与变化时间；`DocumentChangedReason` 使用 `Created`、`Modified`、`Deleted`、`Unreadable`、`Restored` 与 `Merged`。`HistoryState` 与 `LinkKind` 位于 `domain::common`，供 document、view 与历史事件共用。document 域错误包括 `document.not_found`、`document.unreadable`、`document.state_unknown`、`document.version_mismatch`、`path.rejected` 与 `protocol.limit_exceeded`，链接查询同时使用 `index.unavailable`。
+`DocumentChangedEvent` 包含路径、可选版本、状态、原因、`history_state` 与变化时间；`DocumentChangedReason` 使用 `Created`、`Modified`、`Deleted`、`Unreadable`、`Restored` 与 `Merged`。`HistoryState` 与 `LinkKind` 位于 `domain::common`，供 document、view 与历史事件共用。document 域错误包括 `document.not_found`、`document.unreadable`、`document.state_unknown`、`document.version_mismatch`、`path.rejected`、`permission.denied`、`protocol.limit_exceeded` 与 `internal`，链接查询同时使用 `index.unavailable`。
 
 ### 5.4 view
 
@@ -392,7 +403,7 @@ index 域错误包括 `index.unavailable`、`index.busy`、`index.failed`、`pat
 
 history 域在 MVP1 承载 server 历史事件与警告所需的 wire 类型。`HistoryState` 位于 `domain::common`，取 `Synced` 与 `Lagged`，被 `DocumentChangedEvent.history_state` 使用。`HistoryChangedReason` 使用 `Node`、`Change`、`Integrate`、`Ref`、`Provenance` 与 `Identity`，MVP1 server 实际发布 `Node` 与 `Change` 两种原因；`HistoryChangedEvent` 包含 `reason`、可选 `path`、可选 `node_id`、可选列表 `absorbed_node_ids` 与 `archived_node_ids`、可选 `provenance_id`、可选 `identity_from` 与 `identity_to`，以及必填的 `observed_at`。`HistoryChangedEvent` 与 `HistoryChangedReason` 在 `domain::history` 中定义，`history.changed` 的 topic 常量由 `domain::history::topics` 导出，`history.lagged` 警告码由 `domain::history::warnings` 导出。
 
-MVP1 的 history 协议面只保留 `HistoryState`、`history.changed` 与 `history.lagged`；`history.summary`、`history.tree`、`history.node`、`history.changes`、`history.provenance` 等查询原语及其请求/回复 DTO 由长期 protocol 文档定义，进入后续阶段实现。server 历史库的最小观察、滞后补记和 `history.changed` 发布时机由 server 阶段设计定义。
+MVP1 的 history 协议面只保留 `HistoryState`、`history.changed` 与 `history.lagged`；`history.summary`、`history.tree`、`history.node`、`history.changes`、`history.provenance` 等查询原语及其请求/回复 DTO 由长期 protocol 文档定义，进入后续阶段实现。`history.*` 错误码（`history.not_found`、`history.node_not_found`、`history.provenance_not_found`、`history.unavailable`）作为长期错误常量保留在协议定义中，其中查询与溯源错误在 MVP1 的最小观察路径中不产生；server 历史库的最小观察、滞后补记、持久化失败与 `history.changed` 发布时机由 server 阶段设计定义。
 
 ## 6 描述符、注册表与类型化编解码
 
@@ -402,7 +413,7 @@ MVP1 的 history 协议面只保留 `HistoryState`、`history.changed` 与 `hist
 
 MVP1 的 12 个服务原语描述符统一声明 `principals: [User]`、`capabilities: []`，审批与归属策略均为 `None`。embedded 会话的 `Welcome.server_capabilities` 与 `Welcome.client_capabilities` 默认为空，User 会话据此可调用全部 12 个原语；非 User 主体由 server policy 拒绝，能力校验路径保留给后续 Agent、Plugin 与写入阶段。workspace、document、search、index 四个服务域各自导出静态描述符集合，view 与 history 不导出服务原语描述符：
 
-| 原语 | access | execution | 请求 → 回复 | 错误与事件 |
+| 原语 | access | execution | 请求 → 回复 | 主要业务错误（另含通用 `permission.denied`、`protocol.limit_exceeded`、`internal`）与事件 |
 | --- | --- | --- | --- | --- |
 | `workspace.status` | `Read` | `Unary` | 空 → `WorkspaceStatus` | workspace 错误；`workspace.config_changed`、`workspace.scan_updated` 由 workspace 事件发布 |
 | `document.list` | `Read` | `Unary` | `DocumentListRequest` → `DocumentListReply` | `path.rejected`、`protocol.limit_exceeded` |
@@ -419,7 +430,7 @@ MVP1 的 12 个服务原语描述符统一声明 `principals: [User]`、`capabil
 
 控制原语描述符由 `runtime` 模块声明，`kind` 均为 `Control`：`runtime.subscribe` 使用 `Subscription` 执行方式，其余八个控制原语（`runtime.hello`、`ping`、`status`、`catalog`、`unsubscribe`、`cancel`、`job.status`、`job.cancel`）使用 `Unary`。控制描述符不携带 `access`，不要求 capability，其 policy 声明允许的会话主体；订阅事件通过协议的 `EventScope` 投递，具体会话状态约束由 transport 执行。
 
-描述符中的 `input`/`output` 使用非空 ASCII 类型名，空载荷省略该字段；`errors`、`events`、`limits` 使用常量并去重；`since` 使用当前 `ProtocolVersion`（`0.1`）。`PrimitiveDescriptor::validate()` 检查 kind 与命名空间一致性、Service 必须带 access 而 Control 带 `None`、Control 不能使用 `Job`、policy 字段合法与列表无重复；`PrimitiveRegistry` 在注册时检查 ID 唯一并按 `PrimitiveId` 排序保存。
+描述符中的 `input`/`output` 使用非空 ASCII 类型名，空载荷省略该字段；`errors`、`events`、`limits` 列表元素使用常量并去重，静态描述符值使用 `LazyLock<PrimitiveDescriptor>` 构造（含 `Vec` 字段）；`since` 使用当前 `ProtocolVersion`（`0.1`）。`PrimitiveDescriptor::validate()` 检查 kind 与命名空间一致性、Service 必须带 access 而 Control 带 `None`、Control 不能使用 `Job`、policy 字段合法与列表无重复；`PrimitiveRegistry` 在注册时检查 ID 唯一并按 `PrimitiveId` 排序保存。
 
 ### 6.2 原语 trait、注册表与启动校验
 

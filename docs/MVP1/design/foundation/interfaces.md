@@ -104,18 +104,18 @@ render 向 server 提供解析、模型构建、布局、视口切片与缓存�
 | `build_doc_model` | render → server | `ParseOutput` | `DocModel` 或 `DocModelError` | frontmatter 非法/局部语法问题产诊断并继续；内部不变量破坏才失败 | [render.md](render.md#5-docmodel-语义模型) |
 | `layout` | render → server | `&DocModel`、宽度、`MediaMetrics` | `DocLayout` 或 `LayoutError` | server 提供宽度与媒体占位指标；render 不读取文件 | [render.md](render.md#6-layout-布局) |
 | `render_view` | render → server | `ViewInput<'_>`（含 `DocModel`、`DocLayout`、路径、版本、视口） | `RenderView` 或 `ViewError` | 视口宽度必须与布局一致；不重排、不访问文件 | [render.md](render.md#7-view-视口投影) |
-| `MediaMetrics` 输入约定 | render → server | server 构造的 `MediaMetrics` | layout 的媒体降级输入 | MVP1 中 `MediaMetrics.cell = None`，每个 `MediaMetric` 的 `intrinsic = None`、`displayable = false`、`fallback = None` | [render.md](render.md#6-layout-布局) |
+| `MediaMetrics` 类型契约 | render → server View 装配 | 类型定义（无运行输入） | `MediaMetrics`、`MediaMetric` 类型 | render 定义类型；server 构造实例，render layout 消费；MVP1 中 `MediaMetrics.cell = None`，每个 `MediaMetric` 的 `intrinsic = None`、`displayable = false`、`fallback = None` | [render.md](render.md#6-layout-布局) |
 | 缓存键类型 | render → server | `DocumentFingerprint`、`ParserVersion`、`ParseOptionsVersion`、`width` | `DocModelKey`、`DocLayoutKey` | 键不包含路径与修订号；缓存实例、淘汰与失效调度由 server 持有 | [render.md](render.md#8-缓存键并发与错误) |
 | 诊断与阶段错误 | render → server | 解析/构建/布局/投影输入 | `ParseDiagnostic`、`DocDiagnostic`、`LayoutDiagnostic`、`RenderDiagnostic`、阶段错误 | render 只生成诊断，server 绑定文档版本并投影为 protocol 诊断 | [render.md](render.md#8-缓存键并发与错误) |
 | 线程安全约束 | render → server | `Arc<SourceMap>`、`Arc<DocModel>`、`Arc<DocLayout>` | 可跨线程共享的不可变值 | `SourceMap`、`DocModel`、`DocLayout` 必须以编译期断言满足 `Send + Sync` | [render.md](render.md#8-缓存键并发与错误) |
 
 ### 3.4 media
 
-MVP1 的 media 以占位契约参与 server View 装配与 render 布局；server 源码结构中保留 `src/media/` 占位位置，负责占位契约与类型转发，运行时服务、线程、缓存和渲染器进程留给后续媒体阶段。
+MVP1 的 media 以占位契约参与 server View 装配与 render 布局；`MediaMetrics` 类型由 render 定义，server 源码结构中保留 `src/media/` 占位位置，负责转发该类型并提供占位构造契约，运行时服务、线程、缓存和渲染器进程留给后续媒体阶段。
 
 | 接口 | 提供方 → 使用方 | 输入 | 输出与错误 | 前置条件与约束 | 详细设计 |
 | --- | --- | --- | --- | --- | --- |
-| `MediaMetrics` 占位构造契约 | server `media` 占位 / View 装配 → server View 装配、render layout | `DocModel.media` | `MediaMetrics`：`cell = None`，每个 `MediaMetric` 的 `intrinsic = None`、`displayable = false`、`fallback = None` | 不访问图片文件、网络或渲染器 | [media.md](media.md#3-媒体节点mediametrics-与降级规则) |
+| `MediaMetrics` 占位构造契约 | server `src/media/` 占位 → server View 装配 | `DocModel.media` | server View 装配创建 `MediaMetrics` 实例：`cell = None`，每个 `MediaMetric` 的 `intrinsic = None`、`displayable = false`、`fallback = None` | 不访问图片文件、网络或渲染器；render layout 消费该实例 | [media.md](media.md#3-媒体节点mediametrics-与降级规则) |
 | 媒体降级布局约定 | render layout → server | `MediaNode`、`MediaMetrics`、宽度 | 普通文本布局行与 `layout.media_fallback` 诊断 | 公式/Mermaid 输出源码，图片输出 alt+目标；保留源码位置 | [media.md](media.md#3-媒体节点mediametrics-与降级规则) |
 | View 空媒体投影 | server View 装配 → server 投影 / clients | `RenderView`（无媒体描述） | protocol `View`，`media = []`、`ViewLine.media_id = None`、不生成 `LineKind::Media` | MVP1 不分配 `ResourceId`、不产生媒体状态、不注册 `media.read` | [media.md](media.md#4-view-与协议投影约定) |
 | 后续媒体扩展边界 | 后续 media 模块 → render/server/protocol/clients | `MediaMetric.displayable = true`、媒体状态、终端能力 | `LayoutMedia`/`RenderMedia`/`MediaDescriptor`/`ResourceId`、`media.read`、媒体事件 | 进入后续媒体阶段后启用，MVP1 保持普通文本降级路径 | [media.md](media.md#6-后续阶段扩展边界) |
@@ -142,16 +142,19 @@ foundation 的 core 与 render 保持纯函数与不可变领域值；运行所�
 | 所需输入 / 约定 | 提供方 | 使用接口 | 约束 | 详细设计 |
 | --- | --- | --- | --- | --- |
 | 配置层与启动覆盖 | server → core | `assemble_config` | TOML 解析、指纹计算与热加载在 server；输入层按 `ConfigLayer` 提供 | [core.md](core.md#42-路径与配置) |
+| 配置摘要与警告投影 | core → server View 装配 → protocol | `EffectiveConfig`、`ConfigAssembly.warnings` | server 生成 protocol `ConfigSummary`：`sections` 来自 core 配置分区，`warnings` 投影 core 的 `UnknownKey`/`SuspectedCredential`（`message = None`）；热加载失败由 server 追加 `layer = 失败层`、`key_path = ""`、`kind = ReloadFailed`、`message = Some(reason)` | core 与 protocol 的 `ConfigLayerKind`/`ConfigWarningKind` 分属类型域，由 server 显式映射；core 只产生组装阶段警告 | [protocol.md](protocol.md#52-workspace) · [core.md](core.md#42-路径与配置) |
 | 文档观察与元数据 | server → core | `Document::from_observation`、`observe`、`summary` | 同一份 `DocumentObservation` 交给 Document 与 History；server 负责读取与解析调度 | [core.md](core.md#51-模型与观察合并) |
 | 时间、ID 与版本生成 | server → core/protocol | `HistoryIdSource`、`DocumentVersion`、`Timestamp`、`HistoryNodeId`/`ChangeId` | core 不读取时钟、不生成 ID；server 注入现有或新生成的标识 | [core.md](core.md#61-mvp1-最小观察模型) |
 | 历史持久化与重放输入 | server → core/history | `History::observe`、`SeriesPolicy`、库中 change 行 | server 控制事务、重放顺序、已有 ID 回传与滞后补记 | [core.md](core.md#62-server-重放与持久化分工) |
 | 解析选项与限制 | server → render | `parse`、`ParseOptions`、`ParseOptionsVersion` | server 决定扩展开关与限制配置并递增 options 版本；render 执行解析校验 | [render.md](render.md#4-parse-解析前端) |
-| 布局与视口输入 | server → render | `layout`：`&DocModel`、宽度、`MediaMetrics`；`render_view`：`ViewInput<'_>` | MVP1 `MediaMetrics` 的 `cell = None`，每个 `MediaMetric` 给 `displayable = false`、`fallback = None` | [render.md](render.md#6-layout-布局) · [render.md](render.md#7-view-视口投影) |
+| 布局与视口输入 | server → render | `layout`：`&DocModel`、宽度、`MediaMetrics`；`render_view`：`ViewInput<'_>` | MVP1 `MediaMetrics` 的 `cell = None`，每个 `MediaMetric` 给 `intrinsic = None`、`displayable = false`、`fallback = None` | [render.md](render.md#6-layout-布局) · [render.md](render.md#7-view-视口投影) |
 | 缓存、调度与版本绑定 | server → render/protocol | `DocModelKey`、`DocLayoutKey`、`parse`/`layout`/`render_view` | server 持有缓存实例、淘汰与并发调度；版本与路径在投影阶段补充 | [render.md](render.md#8-缓存键并发与错误) |
 | 链接解析证据 | server/index → core | `DocumentLink::classify` 的 `LinkResolution` | 目标存在性、锚点证据与越界判断由 server/index 提供；core 只分类 | [core.md](core.md#53-链接分类) |
-| Bus 运行时机与事件投影 | server → core Bus | `register_service`、`dispatch_command`、`dispatch_query`、`flush_events` | server 串行分派命令、安排查询快照；Bus 不持有线程锁 | [core.md](core.md#73-分派事件刷新与并发边界) |
-| 原语目录与协议投影 | server → protocol | 12 服务原语 + 9 控制原语、描述符、错误/warning 投影 | server 启动核对描述符、路由与 Bus 注册一致；协议层只定义数据与映射 | [protocol.md](protocol.md#6-描述符注册表与类型化编解码) |
-| media 占位与 View 装配 | server View 装配 → render/protocol | `MediaMetrics`、`RenderView` → `View` | 固定空媒体投影与文本降级；MVP1 不调用运行时媒体服务 | [media.md](media.md#2-mvp1-媒体链路与模块边界) |
+| Bus 运行时机与事件投影 | server → core Bus | `register_service`、`dispatch_command`、`dispatch_query`、`flush_events` | server 串行分派命令、安排查询快照；Bus 不持有线程锁；命令/查询保留服务前缀，事件允许跨服务订阅同一 topic，同一服务重复订阅同一 topic 返回 `DuplicateEvent` | [core.md](core.md#73-分派事件刷新与并发边界) |
+| 原语目录、警告与协议投影 | server → protocol | 12 服务原语 + 9 控制原语、描述符、错误/warning 投影 | server 启动核对描述符、路由与 Bus 注册一致；显式启用 `index.pinyin` 时 `search.query`、`search.find`、`workspace.status` 正常回复携带 `index.pinyin_unsupported`，仍按原文匹配且不改变结果与退出码；协议层只定义数据与映射 | [protocol.md](protocol.md#6-描述符注册表与类型化编解码) · [protocol.md](protocol.md#55-search) |
+| 时间转换 | protocol → core/server | `Timestamp::from_unix_millis`、`Timestamp::unix_millis` | 有符号 UTC 毫秒与 RFC 3339 UTC 毫秒字符串双向转换；越界返回校验错误 | core History series 与 server 历史库边界共用；wire 格式不变 | [protocol.md](protocol.md#33-时间范围与通用值) |
+| 清单变化事件 | server workspace → clients/protocol 消费方 | 可见路径集合变化、扫描状态或覆盖变化、数量不变的改名 | `workspace.scan_updated`（现有 payload，不含额外字段）；从首次变化起最多 250 ms 合并后发送最新摘要 | 投递队列溢出或事件丢失时由 `runtime.resync_required` 触发按 scope 重新查询当前快照，订阅保持；server 负责发布，clients 负责重新读取列表 | [protocol.md](protocol.md#52-workspace) · [protocol.md](protocol.md#44-job-类型与运行时事件) |
+| media 占位与 View 装配 | server `src/media/` 占位与 View 装配 → render/protocol | `MediaMetrics`（View 装配创建实例，layout 消费）、`RenderView` → `View` | 固定空媒体投影与文本降级；MVP1 不调用运行时媒体服务 | [media.md](media.md#2-mvp1-媒体链路与模块边界) |
 
 ### 5.2 需要 clients 提供的契约
 
@@ -172,7 +175,7 @@ core 与 render 在调用线程上同步执行，不持有锁、线程池、异�
 | --- | --- | --- | --- |
 | `SourceMap`、`DocModel`、`DocLayout` | server 持有缓存；由 render 纯函数构建 | 构建后不可变；必须满足 `Send + Sync`；通过 `Arc` 共享 | render 生成诊断；fatal 错误由阶段错误类型返回 server |
 | `Workspace`、`Document`、`History`、`Bus` | server | core 只提供值类型与纯操作；server 串行化命令与历史写入 | 模块错误转为 `ErrorReport`；server 投影到 `ErrorInfo` |
-| `HistoryIdSource`、`Timestamp`、配置层、观察输入 | server 注入 | core 不读取系统时钟/环境/文件；ID 由 server 生成或重放 | 历史转换无错误返回；持久化失败由 server 以 `Lagged` 与 warning 表达 |
+| `HistoryIdSource`、`Timestamp`、配置层、观察输入 | server 注入 | core 不读取系统时钟/环境/文件；ID 由 server 生成或重放 | 历史转换无错误返回；MVP1 持久化失败对阅读路径以 `history_state = Lagged` 与 `history.lagged` 警告表达，`HistoryError::Unavailable` 只保留给 server 内部历史存储边界与后续查询路径，不作为 MVP1 协议回复错误 |
 | protocol 原语、描述符与注册表 | server 启动时组装与持有 | `PrimitiveRegistry` 由 server 串行构建；protocol 不持有运行时状态 | protocol 返回 `ProtocolError`/`ValidationError`；server 投影为 `Reply` 与 `ErrorInfo` |
 | `View` 与投影 | server View 装配 | `RenderView` 无媒体描述；投影补充文档版本、路径与链接分类 | server 负责把 render 诊断与错误映射为 protocol `ViewDiagnostic`/`ErrorInfo` |
 | 媒体占位 | server View 装配与 `src/media/` 占位 | MVP1 只构造不可显示指标；运行时服务与缓存留待后续阶段 | 媒体降级以普通文本行和 `layout.media_fallback` 诊断表达 |
