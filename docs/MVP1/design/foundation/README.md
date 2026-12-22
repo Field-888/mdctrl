@@ -1,6 +1,6 @@
 # MVP1 foundation 阶段设计
 
-> 文档状态：草案 · 最后复核：2026-12-23
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 **维护人**：Field-888
 
@@ -173,16 +173,16 @@ foundation 的设计原则直接承接[产品愿景第 6 节](../../../vision.md
 
 ### 5.1 内部文档索引
 
-foundation 的阶段设计按主题拆分为以下子文档，均已按“逐份完成”的方式建立并保持草案状态，后续在评审和实现过程中持续修订。
+foundation 的阶段设计按主题拆分为以下子文档，均已按“逐份完成”的方式建立并保持评审中状态，后续在评审与实现过程中同步更新。
 
 | 文档 | 内容 | 状态 |
 | --- | --- | --- |
-| [protocol.md](protocol.md) | MVP1 协议子集：控制原语与服务原语、消息与信封、基础值、载荷、错误与警告、事件、能力协商、描述符、注册表、编解码与校验 | 草案 |
-| [core.md](core.md) | Workspace、Document、History、Bus、Error 的 MVP1 实现子集：模型、状态转换、公共 API、配置与路径规则 | 草案 |
-| [render.md](render.md) | parse、DocModel、layout、RenderView、SourceMap/SourceIndex、GFM 与扩展、CJK/宽度/断行、媒体降级、缓存键与 `Send + Sync` 约束 | 草案 |
-| [media.md](media.md) | server 内 media 在 MVP1 的职责、占位与文本降级规则、与 render/view/client 的边界 | 草案 |
-| [interfaces.md](interfaces.md) | foundation 提供和需要的跨模块接口、线程与生命周期约束、错误边界 | 草案 |
-| [testing.md](testing.md) | foundation 内部测试层次、关键场景、夹具、快照与属性测试、CI 命令与验收对应 | 草案 |
+| [protocol.md](protocol.md) | MVP1 协议子集：控制原语与服务原语、消息与信封、基础值、载荷、错误与警告、事件、能力协商、描述符、注册表、编解码与校验 | 评审中 |
+| [core.md](core.md) | Workspace、Document、History、Bus、Error 的 MVP1 实现子集：模型、状态转换、公共 API、配置与路径规则 | 评审中 |
+| [render.md](render.md) | parse、DocModel、layout、RenderView、SourceMap/SourceIndex、GFM 与扩展、CJK/宽度/断行、媒体降级、缓存键与 `Send + Sync` 约束 | 评审中 |
+| [media.md](media.md) | server 内 media 在 MVP1 的职责、占位与文本降级规则、与 render/view/client 的边界 | 评审中 |
+| [interfaces.md](interfaces.md) | foundation 提供和需要的跨模块接口、线程与生命周期约束、错误边界 | 评审中 |
+| [testing.md](testing.md) | foundation 内部测试层次、关键场景、夹具、快照与属性测试、CI 命令与验收对应 | 评审中 |
 
 ### 5.2 阅读路径
 
@@ -228,7 +228,7 @@ flowchart TB
   T --> I
 ```
 
-图中六份子文档均已建立并保持草案状态。README 只保留总体定位、边界、原则和导航，不复制子文档中的字段表、类型定义、算法和测试用例；同一信息只在一个位置维护。
+图中六份子文档均已建立并保持评审中状态。README 只保留总体定位、边界、原则和导航，不复制子文档中的字段表、类型定义、算法和测试用例；同一信息只在一个位置维护。
 
 ## 6 跨模块接口与关键决策摘要
 
