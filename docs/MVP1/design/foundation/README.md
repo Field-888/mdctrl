@@ -264,7 +264,7 @@ P2 与 P9 分别涉及 `request_wait` 的返回类型和自动任务的 Job 归�
 | `SearchSnippet.text` 为源码原样切片 | 字段语义 | [protocol 第 5.5 节](protocol.md#55-search) | server、clients |
 | 文本字段保留原文，`Span.text` 由 layout 替换控制字符，其余由 client 在显示时替换 | 字段语义，`U+FFFD` 替换范围包含 C1 与双向控制符 | [protocol 第 7.1 节](protocol.md#71-序列化与-wire-约定)、[render 第 6.1 节](render.md#61-宽度字素簇与断行) | server、clients |
 | 布局片段的切分规则 | `Span` 的数量可能增加，字段不变 | [render 第 6.3 节](render.md#63-媒体降级样式与源码索引) | server、clients |
-| 只读启动时只提供部分服务原语 | `Catalog` 与 `Welcome.primitives` 的内容 | [protocol 第 6.2 节](protocol.md#62-原语-trait注册表与启动校验) | server、clients |
+| 只读检查时目录为 9 个控制原语加 2 个服务原语，`Welcome.primitives` 与 `Catalog` 的 ID 集合相同 | `Catalog` 与 `Welcome.primitives` 的内容 | [protocol 第 6.2 节](protocol.md#62-原语-trait注册表与启动校验) | server、clients |
 
 foundation 侧跨模块接口以 `interfaces.md` 为汇总位置，阶段级跨方向接口由阶段 manager 汇总到 `docs/MVP1/interfaces.md`；接口验收对应由 `testing.md` 维护。每个接口说明提供方、使用方、输入、输出、错误与线程/生命周期约束；尚未关闭的协作事项保留在 Issue 中跟踪，不把未确认的接口写成既定事实。
 

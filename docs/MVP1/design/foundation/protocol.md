@@ -305,7 +305,7 @@ sequenceDiagram
 
 `TerminalProfile` 包含宽高、可选单元格像素尺寸、`ColorDepth`（`Mono`、`Ansi16`、`Ansi256`、`TrueColor`）、`ImageProtocol`（`None`、`HalfBlock`、`Kitty`、`Sixel`、`ITerm2`）与 `ThemeMode`（`Light`、`Dark`、`Unknown`）。`RuntimeLimits` 包含 `max_message_bytes`、`max_inflight_requests`、`max_event_queue`、`max_results` 与 `max_view_lines`；具体数值由 server 在启动配置中确定，protocol 只定义字段和语义，client 按 `Welcome` 中公布的限额裁剪请求。
 
-版本协商按 major 与 minor 进行：major 一致时双方使用较低的 minor，major 不同时返回 `protocol.version_mismatch`。`WireSchemaVersion` 在 daemon transport 的握手信封校验，不匹配返回 `protocol.version_mismatch` 并关闭会话；embedded 使用 typed 值不做信封字节解码，但仍按同一版本语义比较 `Hello` 与 `Welcome` 的 wire schema 版本，不匹配同样拒绝握手。原语协商区分 required 与 optional：`Hello` 声明 required/optional `PrimitiveId`，MVP1 客户端声明所需服务原语（控制原语由 runtime 固定提供，也可按同一规则列入），`Welcome.primitives` 返回 server 支持的协商结果；required 缺失返回 `protocol.unsupported_primitive` 并列出缺失项，optional 缺失时使用降级路径。server capability 区分 required 与 optional，required 缺失返回 `protocol.unsupported_capability`；client capability 为单一集合，缺失时双方走降级路径。`Welcome.server_capabilities` 返回 server 支持的 server capability 集合，`Welcome.client_capabilities` 返回已确认的 client capability 集合，不把协商结果简化为双方字段的简单交集。MVP1 的 server capability 与 client capability 默认集合均为空，12 个服务原语由 embedded User 会话直接调用；`Hello` 与 `Welcome` 的能力字段仍完整协商，`workspace.read`、`workspace.propose`、`workspace.undo` 等能力在 Agent、Plugin 与写入阶段启用。`Hello` 与 `Welcome` 的重复项、重复握手、握手超时与握手前请求由 server 校验：重复握手返回 `protocol.invalid_message`，握手前请求返回 `runtime.handshake_required`，握手超时返回 `runtime.handshake_timeout`。
+版本协商按 major 与 minor 进行：major 一致时双方使用较低的 minor，major 不同时返回 `protocol.version_mismatch`。`WireSchemaVersion` 在 daemon transport 的握手信封校验，不匹配返回 `protocol.version_mismatch` 并关闭会话；embedded 使用 typed 值不做信封字节解码，但仍按同一版本语义比较 `Hello` 与 `Welcome` 的 wire schema 版本，不匹配同样拒绝握手。原语协商区分 required 与 optional：`Hello` 声明 required/optional `PrimitiveId`，MVP1 客户端只需声明所用的服务原语，9 个控制原语由 runtime 固定提供，也可按同一规则列入；`Welcome.primitives` 返回 server 当前可用的全部原语 ID，与 `Catalog` 的 ID 集合相同，包含控制原语，不随 `Hello` 的声明裁剪；required 缺失返回 `protocol.unsupported_primitive` 并列出缺失项，optional 缺失时使用降级路径。server capability 区分 required 与 optional，required 缺失返回 `protocol.unsupported_capability`；client capability 为单一集合，缺失时双方走降级路径。`Welcome.server_capabilities` 返回 server 支持的 server capability 集合，`Welcome.client_capabilities` 返回已确认的 client capability 集合，不把协商结果简化为双方字段的简单交集。MVP1 的 server capability 与 client capability 默认集合均为空，12 个服务原语由 embedded User 会话直接调用；`Hello` 与 `Welcome` 的能力字段仍完整协商，`workspace.read`、`workspace.propose`、`workspace.undo` 等能力在 Agent、Plugin 与写入阶段启用。`Hello` 与 `Welcome` 的重复项、重复握手、握手超时与握手前请求由 server 校验：重复握手返回 `protocol.invalid_message`，握手前请求返回 `runtime.handshake_required`，握手超时返回 `runtime.handshake_timeout`。
 
 ### 4.3 控制原语
 
@@ -323,7 +323,7 @@ sequenceDiagram
 | `runtime.job.status` | `JobStatusRequest` | `JobInfo` | `runtime.job_not_found` |
 | `runtime.job.cancel` | `JobCancelRequest` | `JobInfo` | `runtime.job_not_found` |
 
-`Pong` 返回 server 时间；`ServerStatus` 包含协议版本、`ServerInfo`、运行时长、会话数、限制与 server capability；`Catalog` 返回按 `PrimitiveId` 排序的原语描述符和 server capability。`Subscribe` 携带 scope 列表与可选 topic 过滤，返回 `subscription_id`；`Unsubscribe` 只关闭对应订阅。`CancelRequest`/`CancelResult` 使用 `RequestId`，表示取消请求已受理，原请求最终结果仍由原 `RequestId` 返回；未知或已结束的请求返回 `runtime.request_not_found`，被取消的**原请求**最终返回 `runtime.cancelled`，`runtime.cancel` 自身不返回 `runtime.cancelled`。`JobStatusRequest` 与 `JobCancelRequest` 使用 `JobId` 并返回 `JobInfo`。
+`Pong` 返回 server 时间；`ServerStatus` 包含协议版本、`ServerInfo`、运行时长、会话数、限制与 server capability；`Catalog` 返回按 `PrimitiveId` 排序的原语描述符和 server capability。`Subscribe` 携带 scope 列表与可选 topic 过滤，返回 `subscription_id`；`Unsubscribe` 只关闭对应订阅。`CancelRequest`/`CancelResult` 使用 `RequestId`，表示取消请求已受理，原请求最终结果仍由原 `RequestId` 返回；未知的请求，以及回复已经产生的请求，返回 `runtime.request_not_found`。取消与正常完成同时发生时，client 以原请求实际返回的回复为准，它可能是成功结果，也可能是 `runtime.cancelled`。被取消的**原请求**最终返回 `runtime.cancelled`，`runtime.cancel` 自身不返回 `runtime.cancelled`。`JobStatusRequest` 与 `JobCancelRequest` 使用 `JobId` 并返回 `JobInfo`。
 
 ### 4.4 运行时错误与会话控制
 
@@ -489,7 +489,14 @@ MVP1 的 12 个服务原语描述符统一声明 `principals: [User]`、`capabil
 
 每个内置原语由一个单元标记类型实现 `Primitive`，关联 `Request`、`Reply` 与 `descriptor()`；Job 原语同时实现 `JobPrimitive`，其 `Reply` 为 `Accepted`，`Result` 为 `IndexJobResult`。`Primitive` 与 `JobPrimitive` 定义在 `registry` 模块，描述符返回 `'static` 引用，不持有运行时状态。插件动态命令不在 MVP1 目录中，后续阶段复用 `PrimitiveDescriptor` 与 `PluginCommandRequest`/`PluginCommandResult` 时再注册。
 
-`PrimitiveRegistry` 由 server 启动时构造：收集 `runtime` 与 workspace、document、search、index 四个域中 MVP1 原语的静态描述符集合，逐个 `register`；注册表包含 9 个控制描述符与 12 个服务描述符，`Catalog` 按 ID 排序输出这些描述符。长期文档中的 `workspace.config.get`/`workspace.config.set`、write、history 查询、health、media、agent、plugin 描述符由各自阶段启用，当前保留在长期文档中；server 收到这些原语 ID 时按未知原语返回 `protocol.unsupported_primitive`。server 以只读方式启动时可以只提供其中一部分服务原语，`Catalog` 与 `Welcome.primitives` 只列出实际可用的原语，其余同样返回 `protocol.unsupported_primitive`。server 启动时还需要把注册表、路由表与 Bus 注册集合核对一致，具体校验流程由 server 的 assembly 设计承担。
+`PrimitiveRegistry` 由 server 启动时构造：收集 `runtime` 与 workspace、document、search、index 四个域中 MVP1 原语的静态描述符集合，逐个 `register`；完整启动时注册表包含 9 个控制描述符与 12 个服务描述符，`Catalog` 按 ID 排序输出这些描述符。长期文档中的 `workspace.config.get`/`workspace.config.set`、write、history 查询、health、media、agent、plugin 描述符由各自阶段启用，当前保留在长期文档中；server 收到这些原语 ID 时按未知原语返回 `protocol.unsupported_primitive`。server 以只读方式启动时可以只提供其中一部分服务原语，控制原语始终全部提供。MVP1 的两种目录如下：
+
+| 启动方式 | 控制原语 | 服务原语 | 目录合计 |
+| --- | --- | --- | --- |
+| 完整启动 | 9 | 12 | 21 |
+| 只读检查 | 9 | 2：`workspace.status`、`index.status` | 11 |
+
+`PrimitiveRegistry` 只收录当前可用的原语，`Catalog` 与 `Welcome.primitives` 都由它导出，三者的 ID 集合相同。目录之外的原语在握手中被列为 required 时握手失败，在请求中出现时该请求失败，错误码都是 `protocol.unsupported_primitive`。server 启动时还需要核对服务原语描述符、路由表与 Bus 注册集合一致；控制原语由 transport 直接处理，不进入路由表与 Bus。具体流程由 server 的 assembly 设计承担。
 
 ### 6.3 类型化编解码
 

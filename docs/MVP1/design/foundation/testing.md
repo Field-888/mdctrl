@@ -92,7 +92,7 @@ protocol 测试验证 wire 契约、值类型不变量、序列化行为、描�
 | 消息信封与元数据 | `Request`/`Response`/`Event`、`RequestMeta`/`ResponseMeta`、`EventScope` | 可选字段省略与读取规则；scope 形状正确；元数据范围合法 | [protocol.md](protocol.md#41-消息信封与事件范围) |
 | 控制原语 DTO | 9 个控制原语的请求/回复、Job 与订阅载荷 | 编解码往返一致；空载荷为 `{}`；错误码与约束一致 | [protocol.md](protocol.md#43-控制原语) |
 | 服务原语 DTO | 12 个服务原语的请求/回复、事件、错误与 warning | 编解码往返一致；枚举为 `snake_case`；默认字段与可选字段正确 | [protocol.md](protocol.md#5-服务原语与领域载荷) |
-| 描述符与注册表 | 静态描述符集合、重复 ID、非法策略、命名空间 | 合法目录按 ID 排序；非法描述符/重复项返回校验错误 | [protocol.md](protocol.md#61-原语描述符与策略) |
+| 描述符与注册表 | 静态描述符集合、21 个与 11 个原语的两种目录、重复 ID、非法策略、命名空间 | 合法目录按 ID 排序，`Catalog` 只含已注册的描述符；非法描述符/重复项返回校验错误 | [protocol.md](protocol.md#61-原语描述符与策略) |
 | 类型化编解码 | `encode/decode_request/response/job_result`、原语不匹配、尾随数据、超限 | 原语一致且字段往返；非法输入映射正确 `ProtocolError` | [protocol.md](protocol.md#63-类型化编解码) |
 | 警告常量 | `index.pinyin_unsupported`、`history.lagged` 的承载 | 作为 `Warning.code` 合法使用；不进入错误族；序列化正确 | [protocol.md](protocol.md#55-search) · [protocol.md](protocol.md#57-history-最小集) |
 | 兼容夹具 | 未知字段、缺失可选字段、未知枚举、非法数值 | 按协议忽略、映射 `Unknown` 或拒绝 | [protocol.md](protocol.md#71-序列化与-wire-约定) |
