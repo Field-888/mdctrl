@@ -303,7 +303,7 @@ pub enum SearchResponse {
 - 打开命中：取 `highlights` 中第一个源码区间作为 `DocumentViewRequest.source_span`
   传入；`highlights` 为空时不传 `source_span`，从文档起点打开（例如仅命中 `path`
   的派生字段）；不自行计算布局行；
-- server 返回的 `View.viewport.start_line` 是包含命中的实际视口，TUI 保存并在文档
+- server 返回的 `View.viewport.start_line` 是按当前文档定位的实际视口，索引滞后时可能看不到命中。TUI 保存并在文档
   面板打开，保留搜索会话与选中项以便返回；高亮前按[跳转后的核对](#62-跳转后的核对)确认；
 - `snippet.text` 是 `source_span` 对应源码的原样切片，可能含有 Markdown 标记。显示时
   从 `source_span.start` 起逐个标量推进行列，把 `highlights` 换算为片段内的位置，再按
@@ -380,7 +380,12 @@ pub enum JumpTarget {
 pub enum JumpCheck {
     None,
     /// The whole snippet: decoded spans need the source around the hit.
-    Snippet { snippet: SearchSnippet },
+    Snippet {
+        snippet: SearchSnippet,
+        version: Option<DocumentVersion>,
+        verified: Vec<SourceSpan>, // merged, disjoint source ranges
+        mismatch: bool,
+    },
     LinkTo(DocumentPath),
 }
 
@@ -401,7 +406,13 @@ pub enum JumpVerdict {
 
 解码只覆盖不需要额外数据的写法：反斜杠加 ASCII 标点取该标点；十进制与十六进制数字实体取对应字符；`&amp;`、`&lt;`、`&gt;`、`&quot;`、`&apos;`、`&nbsp;` 取对应字符；Tab 对应一个或多个空格；以行结束符开头的单元对应一个空格；其余标量保持不变，最后替换控制字符。原文含有其他命名实体时为 `Unknown`，不为此引入完整的实体表。
 
-汇总时，任一片段为 `Mismatch` 则整体为 `Mismatch`；否则任一片段为 `Unknown`，或没有任何片段与命中相交，则为 `Unknown`；其余为 `Match`。只核对视口内可见的片段，命中的其余部分滚动进入视口时再核对，未确认的部分不显示高亮。
+**汇总以完整覆盖为准**。没有 `highlights` 时跳过核对，不显示正文高亮。其余情况按下列顺序判断：
+
+1. 任一片段为 `Mismatch`，本次跳转的整体结果就是 `Mismatch`，即使其他片段尚未进入视口也不再高亮。
+2. 对每个比较成功的片段，仅记录它与各命中区间的交集。按源码行和标量列合并重叠或相接的右开区间，不能用显示宽度或扩展后的字素簇范围补足覆盖。无法解码的片段不计入覆盖。
+3. 只有每个非空命中区间都被已验证区间的并集完整覆盖，且没有无法核对的部分，才得到 `Match`。区间之间的 Markdown 标记无需覆盖。其余情况为 `Unknown`，包括只看到相同前缀、一个区间完全缺失或命中跨页尚未看完。整组通过后才把区间交给渲染器。
+
+正常滚动时只为同一次跳转、同一路径和同一 `DocumentVersion` 累积已验证区间，不保留额外正文，也不主动请求后续页。按 `RequestId` 与视图代次丢弃迟到回复。文档版本变化时清空核对记录，从新视口重新核对；切换路径、改选命中或替换检索结果时丢弃旧跳转记录。
 
 | 结果 | 行为 |
 | --- | --- |
@@ -409,11 +420,11 @@ pub enum JumpVerdict {
 | `Mismatch` | 保留 server 给出的视口，不显示高亮，提示“位置可能已变化” |
 | `Unknown` | 同上，提示“无法确认命中位置” |
 
-后两种情况都在 `index.updated` 后刷新来源列表，不在 client 搜索正文来猜测新位置。例如索引时原文为 `a &amp; b`，之后改成 `a &lt; b`：区间与列数完全相同，但原文解码得到 `&`，View 显示 `<`，结果为 `Mismatch`。
+后两种情况都在 `index.updated` 后刷新来源列表，不在 client 搜索正文来猜测新位置。例如索引时原文为 `a &gt; b`，之后改成 `a &lt; b`：区间与列数完全相同，但原文解码得到 `>`，View 显示 `<`，结果为 `Mismatch`。
 
 核对只能证明该处显示的正是命中的文字，不能证明文档没有改动。文档改动后，同一坐标恰好又是相同文字时仍会高亮，这对用户没有误导。
 
-**元数据命中**。命中位于 frontmatter 时正文没有对应文字。同时满足下列条件时按元数据处理，优先于上面的汇总：返回的 `start_line` 为 0；命中区间早于视口中第一个带源码区间的片段，或者文档没有布局行；随后取得的 `DocumentMetadata.frontmatter` 不为空。此时把上下文窗格切到元数据页签，提示“命中位于元数据”，窄布局下提示按 `m` 查看。索引可能落后，因此只指出位置，不声称片段中的键仍然存在。`frontmatter` 为空时按 `Mismatch` 处理。
+**元数据命中**。若 `start_line` 为 0，且全部命中区间的终点都不晚于首个带源码坐标的片段起点，或已确认整篇文档没有布局行，可检查同一路径、同一版本的 `DocumentMetadata.frontmatter`。它非空时切换到元数据页签，提示“命中可能位于元数据”，窄布局下提示按 `m` 查看。此时不显示正文高亮，也不声称原键仍存在。元数据缺失、版本不符或只有当前页没有源码坐标时，仍按正文核对结果处理。
 
 ## 7 索引更新、重建与 Job 状态
 
@@ -533,7 +544,8 @@ pub struct IndexTaskView {
 - 跳转核对：索引落后时命中与反链都不显示错误高亮；元数据命中切换页签，frontmatter 已删除
   时不切换；大纲版本失配后重新定位；含组合字符的高亮；实体与转义换成等长的其他实体、转义或
   普通文字时为 `Mismatch`，未收录的命名实体与片段截断处为 `Unknown`，多个区间中一个不一致时
-  全部不高亮；
+  全部不高亮；“中文检索”只剩“中文”、第二段消失或跨页未读完时为 `Unknown`；同版本翻页补齐后才高亮，
+  不跨版本拼接验证结果；`**中文**检索` 的两个区间均核对成功时无需覆盖中间的 `**`；
 - 显示安全：摘要、标题、路径、外部地址、元数据与错误消息含 ESC 序列、C1、双向控制符时，
   `CellGrid` 中只出现 `U+FFFD`，摘要高亮不错位；
 - 搜索：去抖、过期响应丢弃、空结果/截断/错误、`highlights` 首个区间跳转、空
