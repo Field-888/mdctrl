@@ -128,7 +128,7 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | `status` | 未初始化、正常、索引状态 `missing`/`error`、workspace 错误、`index.pinyin_unsupported` 警告 | 工作区/索引字段完整；错误码/退出码正确；执行前后工作区文件不变，不建立索引库与历史库；警告保留且不改变退出码 |
 | JSON 信封 | 成功、协议错误、warnings（含 `index.pinyin_unsupported`）、TTY/非 TTY、`--quiet`/`--verbose` | 单对象、字段稳定；stdout/stderr 分离；warnings 不改变退出码 |
 | 退出码映射 | 工作区/数据/协议/内部/中断/用法 | 与 [cli.md](cli.md#33-退出码) 映射一致 |
-| 生命周期与超时 | 服务端 `runtime.timeout`、本地等待超时、断线、SIGPIPE、锁释放、无临时文件残留 | 服务端超时保留 `Ok(reply)` 的 error/warnings 与退出码 4；本地等待超时 `Err(ClientError::Timeout)` 合成带 `details.origin="client_wait"` 的 `ErrorInfo`/退出码 4；不泄漏锁/临时目录 |
+| 生命周期与超时 | 服务端 `runtime.timeout`、本地等待超时、断线、SIGPIPE、锁释放、无临时文件残留；`client.close` 失败、清理步骤失败、线程超时 | 服务端超时保留 `Ok(reply)` 的 error/warnings 与退出码 4；本地等待超时 `Err(ClientError::Timeout)` 合成带 `details.origin="client_wait"` 的 `ErrorInfo`/退出码 4；不泄漏临时目录；锁与退出码符合 [`finish` 的情形表](cli.md#43-执行流程)，只有线程超时时锁保留到进程退出 |
 | 进程集成 | `assert_cmd` + 临时工作区：`init → search/find/status`；`open` TUI 通过 fake terminal/脚本 | 真实二进制行为与单元契约一致 |
 
 ### 3.4 跨模块契约
