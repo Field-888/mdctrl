@@ -36,12 +36,14 @@
 | 接口与用途 | 输入 | 输出与错误 | 前置条件与生命周期 | 状态 |
 | --- | --- | --- | --- | --- |
 | `init_workspace`：创建或补全工作区 | `InitOptions` | `InitReport`；`workspace.*`、`path.rejected` | 会话前调用，返回时已释放锁 | 已确认（[#18](https://github.com/Field-888/mdctrl/issues/18)），字段见[公共入口](assembly.md#2-公共入口) |
-| `start_embedded`：启动服务 | `ServerOptions` | `ServerHandle` 与处于 Handshaking 的 `EmbeddedClient`；`workspace.*` | 工作区已初始化。不等待初扫与索引 | 已确认，同上 |
-| `ServerHandle::shutdown`：关闭服务 | 无 | 成功时锁已释放；超时返回 `internal` | 每个句柄调用一次，`Drop` 兜底 | 已确认，同上 |
-| `EmbeddedClient`：会话客户端 | 由 transport 定义 | 由 transport 定义 | 关闭它只结束会话，不释放锁 | 已确认由 transport 实现、crate 根导出 |
+| `start_embedded`：启动服务 | `ServerOptions` | `ServerHandle` 与处于 Handshaking 的 `EmbeddedClient`；`workspace.*` | 不等待初扫与索引。`Full` 按[状态表](workspace.md#32-启动时的状态判断)补全，`Inspect` 要求工作区已初始化 | 已确认，同上 |
+| `StartupMode`：选择完整启动或只读检查 | `ServerOptions.mode` | — | `Inspect` 不建库、不补全、不补记，见[只读检查模式](assembly.md#33-只读检查模式) | 新增公共类型，待跨模块确认 |
+| `ServerHandle::shutdown`：关闭服务 | 无 | 成功时锁已释放；超时返回 `internal` | 按值消费句柄，`Drop` 执行同一流程且不会重复执行 | 已确认，同上 |
+| `EmbeddedClient`：会话客户端 | 由 transport 定义 | 由 transport 定义 | 关闭它只结束会话，不停止 server，不释放锁 | 已确认由 transport 实现、crate 根导出 |
+| `ServerMessage`、`ClientError`：client 收到的消息与本地错误 | 由 transport 定义 | — | `EmbeddedClient` 的公共方法使用它们，必须能在 crate 外命名 | 新增导出，待跨模块确认 |
 | `report_to_error_info`：错误投影 | `ErrorReport` | `ErrorInfo` | 按值接收报告，无状态 | server 负责投影已确认。签名沿用 clients 草案，公共 API 定稿前由双方确认 |
 
-四个入口和它们的选项、报告类型是 `mdctrl-server` 在 MVP1 的全部公共 API。
+上表列出的入口与类型是 `mdctrl-server` 在 MVP1 的全部公共 API，其余类型保持 `pub(crate)`。使用方只有 `mdctrl-cli`，`mdctrl-tui` 仍然只依赖 protocol。
 
 ### 2.2 transport 与 policy 使用的内部契约
 

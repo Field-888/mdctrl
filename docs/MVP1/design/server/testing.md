@@ -81,14 +81,16 @@ CI 默认浅克隆，取不到该提交。联网获取或改 CI 配置都不属�
 | A-06 | U | 慢消费者 | 工作队列填满后继续分派 | 分派线程不阻塞，队列有空位后按序补发 |
 | A-07 | U | 取消与超时 | 等待路径的请求分别被取消和到期 | 返回 `runtime.cancelled` 与 `runtime.timeout`，`ReplySink` 各回调一次，等待表清空 |
 | A-08 | Q | SQL 中断 | 长查询运行中到期 | 查询被中断，返回 `runtime.timeout`，连接可继续使用 |
-| A-09 | I | 正常关闭 | 扫描、解析、重建进行中调用 `shutdown` | 30 s 内返回，`server.json` 已删除，可立即重新启动 |
-| A-10 | I | 关闭超时 | 让一个假工作线程不响应 | 返回 `internal` 并列出线程名，同一进程内再次启动得到 `workspace.locked` |
-| A-11 | I | `Drop` 兜底 | 不调用 `shutdown` 直接丢弃句柄 | 锁已释放 |
+| A-09 | I | 正常关闭 | 扫描、解析、重建进行中调用 `shutdown`，分别先关闭 client 和保留 client | 两种次序都在 30 s 内返回，`server.json` 已删除，可立即重新启动。保留的 client 收到 `runtime.session_closing`，之后关闭它返回成功 |
+| A-10 | I | 关闭超时 | 让一个假工作线程不响应 | 返回 `internal` 并列出线程名，同一进程内再次启动得到 `workspace.locked`，随后的 `Drop` 不再次等待 |
+| A-11 | I | `Drop` 兜底 | 不调用 `shutdown` 直接丢弃句柄；另在 `shutdown` 返回后观察 `Drop` | 前者锁已释放，后者关闭流程只执行一次 |
 | A-12 | I | 处理器 panic | 注入一次查询 panic | 该请求返回 `internal`，之后的请求正常 |
 | A-13 | U | 错误投影 | 遍历全部错误码 | `code`、`retryable`、`related` 与协议一致，不含绝对路径 |
 | A-14 | F | 日志 | 写入含密钥样式文本与绝对路径的字段，并模拟磁盘写满 | 已脱敏，按大小轮转，写满不影响服务 |
-| A-15 | I | 会话关闭 | 存在等待请求和手动 Job 时关闭 client | 两者取消，server 继续持锁，自动索引任务继续 |
+| A-15 | I | 会话关闭 | 存在等待请求和手动 Job 时，分别关闭 client 和直接丢弃 client | 两者取消，server 继续持锁，另一进程启动得到 `workspace.locked`，自动索引任务继续。随后 `shutdown` 成功并释放锁 |
 | A-16 | C | 时间转换 | 对 `-1`、`0`、`1` 毫秒、闰日和有效范围的两端做双向转换，另测两端各越界 1 ms 及非法文本 | 毫秒值往返不变，wire 字符串为 UTC 毫秒格式，非法输入返回错误 |
+| A-17 | I | 只读检查模式 | 以 `Inspect` 启动，环境依次为：未初始化、只有 `mdctrl.toml`、没有索引库、索引库损坏、存在切换记录、存在待补历史 | 前两者返回 `workspace.not_initialized` 且目录内容不变。其余环境握手成功，两个状态原语返回[规定结果](assembly.md#33-只读检查模式)。关闭后除锁文件、日志和 SQLite 的 `-shm`、`-wal` 外，工作区所有文件的字节与启动前相同，没有 `history.db` 或 `index.db` 被创建 |
+| A-18 | I | 检查模式的目录 | 在 `Inspect` 会话中读取目录，再调用其余 10 个服务原语 | 目录只含两个服务原语，其余返回 `protocol.unsupported_primitive`，没有历史、索引与解析线程 |
 
 ### 3.2 W 组：工作区
 

@@ -35,7 +35,7 @@ src/dispatch/
   error.rs               ServerError、ReportError、report_to_error_info
 src/assembly/
   mod.rs                 start_embedded、init_workspace
-  options.rs             ServerOptions、InitOptions、InitReport、InitItem
+  options.rs             ServerOptions、StartupMode、InitOptions、InitReport、InitItem
   start.rs               启动阶段与逆序回收
   runtime.rs             分派循环、后续任务队列、定时器
   pipeline.rs            读取、解析、历史、发布的串接
@@ -49,7 +49,7 @@ src/logging/
 
 ## 2 公共入口
 
-crate 根导出 `init_workspace`、`start_embedded`、`ServerHandle`、`EmbeddedClient`、选项与报告类型，以及错误投影函数。导出边界和“可服务即可握手”的语义已在 [#18](https://github.com/Field-888/mdctrl/issues/18#issuecomment-7882773718) 确认，字段由本文细化，与 clients 设计中的草案一致。
+crate 根导出 `init_workspace`、`start_embedded`、`ServerHandle`、选项与报告类型、错误投影函数，以及由 transport 定义的 `EmbeddedClient`、`ServerMessage` 和 `ClientError`。导出边界和“可服务即可握手”的语义已在 [#18](https://github.com/Field-888/mdctrl/issues/18#issuecomment-7882773718) 确认，字段由本文细化，与 clients 设计中的草案一致。
 
 ```rust
 #[derive(Clone, Debug)]
@@ -64,6 +64,16 @@ pub struct ServerOptions {
     pub root_hint: Option<PathBuf>,
     /// Start point of the upward root search.
     pub cwd: PathBuf,
+    pub mode: StartupMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StartupMode {
+    /// Reading and search. Completes local state and runs background work.
+    #[default]
+    Full,
+    /// Reports existing state only. See section 3.3.
+    Inspect,
 }
 
 #[derive(Clone, Debug)]
@@ -103,9 +113,21 @@ pub fn report_to_error_info(report: ErrorReport) -> ErrorInfo;
 | `root_hint` | init 时是要创建工作区的目录，start 时是查找起点。两者都先规范化为绝对路径，目录不存在返回 `workspace.not_found` |
 | `cwd` | 没有 `root_hint` 时使用。CLI 打开工作区外的文件时，可以把它设为该文件的父目录 |
 | `InitReport` | 只描述本次做了什么，不含绝对路径。CLI 负责转换成文本或 JSON，字段值使用 `snake_case` |
+| `mode` | 默认 `Full`。`Inspect` 供 `mdctrl status` 使用，见[第 3.3 节](#33-只读检查模式)。它是新增的公共字段，待跨模块确认 |
 | `ServerHandle` | 持有工作区锁、分派入口、线程登记和 transport 句柄。它是工作区的唯一所有者 |
-| `EmbeddedClient` | 由 transport 实现，只持有通道。关闭或丢弃它只结束会话，不释放工作区锁 |
-| `shutdown` | 正常退出必须调用。`Drop` 执行同一流程作为保护，失败时只能写日志 |
+| `EmbeddedClient` | 由 transport 实现，只持有通道。关闭或丢弃它只结束会话，不停止 server，也不释放工作区锁 |
+| `shutdown` | 正常退出必须调用，返回结果后才能认为锁已释放。`Drop` 执行同一流程作为保护，失败时只能写日志 |
+
+`ServerHandle` 内部以 `Option<RunningServer>` 保存资源。`shutdown(self)` 与 `Drop` 都调用同一个 `close_running`，它先用 `Option::take` 取走资源再执行[关闭流程](#8-关闭)，因此流程最多执行一次：调用过 `shutdown` 后，随之发生的 `Drop` 看到 `None`，直接返回。
+
+```rust
+pub struct ServerHandle {
+    workspace_id: WorkspaceId,
+    running: Option<RunningServer>,
+}
+```
+
+调用方的退出顺序固定为：恢复终端，关闭 client，调用 `ServerHandle::shutdown`，再根据结果决定退出码。先关闭 client 可以让会话内的请求和手动 Job 及早取消。漏掉这一步时，`shutdown` 会代为结束会话，结果相同。
 
 `init_workspace` 在调用线程上同步执行，结束时释放锁，不创建 Bus、线程和会话。步骤见[工作区初始化](workspace.md#3-初始化)。
 
@@ -164,6 +186,38 @@ struct StartupBundle {
 ```
 
 锁守卫始终留在调用线程，最后才释放。Bus 不满足 `Send`，所以必须在分派线程上构造。`StartupBundle` 的字段都满足 `Send`。分派线程在发送 `Ready` 前失败时，先停止自己启动的线程，再把错误交回调用线程。
+
+### 3.3 只读检查模式
+
+`mdctrl status` 只报告现状，不能因为启动了 server 就补全工作区、建立索引或补记历史。`StartupMode::Inspect` 沿用同一套会话和消息，只裁掉有持久副作用的步骤：
+
+| 步骤 | `Full` | `Inspect` |
+| --- | --- | --- |
+| 根与锁 | 按需创建 `.mdctrl/` 和 `lock` | `.mdctrl/` 与 `meta.toml` 必须已经存在，否则返回 `workspace.not_initialized`，不创建任何文件。随后正常取锁，写 `server.json`，退出时删除 |
+| 配置 | 读取并监听变化 | 只读取一次 |
+| 历史库 | 打开、恢复、递增启动序号、补记 | 不打开，不启动历史线程 |
+| 索引库 | 打开、恢复切换、自动构建与更新 | 以只读方式打开并读取元数据，随后关闭。不修复、不改名、不删除文件，不启动索引线程 |
+| 扫描 | 枚举并读取内容，持续监听 | 只枚举一次，得到文档数和失败区域，不读取正文，不监听 |
+| 原语 | 12 个服务原语 | `workspace.status` 与 `index.status`。其余服务原语不进入目录，返回 `protocol.unsupported_primitive` |
+
+因此 `Inspect` 只写锁文件、`server.json` 和日志，不改动用户文档、共享配置、`meta.toml`、历史库与索引库。只读打开 WAL 模式的索引库时，SQLite 可能创建 `-shm` 与 `-wal` 文件，它们属于临时运行状态。
+
+各种现状的返回结果如下：
+
+| 现状 | 结果 |
+| --- | --- |
+| 找不到工作区 | `start_embedded` 返回 `workspace.not_found` |
+| 有标记但没有 `meta.toml` | `start_embedded` 返回 `workspace.not_initialized`，提示运行 `mdctrl init` |
+| 有历史库却没有 `meta.toml`，或元数据损坏 | `workspace.state_invalid`，与 `Full` 相同 |
+| 工作区被其他进程占用 | `workspace.locked`，与 `Full` 相同 |
+| 没有 `index.db`，或只有未完成切换的候选库 | `index.status` 的 `state` 为 `missing`，`index_version` 为 0，没有 `task` |
+| `index.db` 损坏或结构版本不支持 | `state` 为 `error`，`last_error` 说明原因，文件保持不变 |
+| `index.db` 可读 | `state` 为 `stale`，返回库中记录的版本、文档数和覆盖。`stale` 表示尚未与当前文件核对，不表示已经发现差异 |
+| 历史库缺失、损坏或曾经滞后 | 不检查，`workspace.status` 不带 `history.lagged` 警告 |
+
+枚举完成前 `scan_summary.state` 为 `scanning`，完成后为 `ready` 或 `incomplete`。`documents` 是按扫描规则枚举到的文件数，不排除随后可能无法读取的文件。
+
+没有采用的两种做法：把检查做成会话外的同步函数，会让 `status` 绕开协议另立一套输出模型；保留完整启动而只改写“只读”的定义，则会在用户只想查看状态时建库和补记历史，与[长期命令约定](../../../crates/mdctrl-cli/commands.md)矛盾。
 
 ## 4 线程与通道
 
@@ -395,6 +449,8 @@ impl<P: Primitive + 'static> BusQuery for ProtocolQuery<P> {
 2. 路由表的键；
 3. 各服务注册到 Bus 的协议键，由注册包装记录。
 
+`Inspect` 模式下三个集合都只包含 `workspace.status` 与 `index.status`，检查规则不变。
+
 MVP1 的 12 个服务原语是 `workspace.status`、六个 `document.*`、两个 `search.*` 和三个 `index.*`。其他域的描述符不进入目录，握手时请求它们会得到 `protocol.unsupported_primitive`。
 
 `runtime.*` 控制原语的描述符也进入目录，供 `runtime.catalog` 和 policy 使用，但没有路由，由 transport 直接处理。transport 若把它们送进 `dispatch`，返回 `protocol.unsupported_primitive`。
@@ -458,7 +514,7 @@ sequenceDiagram
   B-->>D: 各线程到达安全点后报告停止
   D->>B: 历史线程提交已接受的观察后停止
   D-->>H: 分派线程退出，Bus 释放
-  H->>T: 关闭通道并等待线程
+  H->>T: 关闭通道，client 此后得到 Disconnected
   H->>H: 删除 server.json，排空日志
   H->>H: 最后释放工作区锁
 ```
@@ -471,7 +527,7 @@ sequenceDiagram
 
 ### 8.2 超时与异常
 
-`shutdown` 的总等待上限为 30 s。到期仍有线程未停止时：
+`shutdown` 的总等待上限为 30 s，从调用时起算，与请求超时、client 本地等待和 CLI 命令总时限相互独立。transport 的停止也计入其中，`ServerHandle` 把同一个截止时刻传给每一步。到期仍有线程未停止时：
 
 1. 记录线程名和当前任务类型；
 2. 不关闭该线程使用的数据库，不删除 `server.json`；
@@ -482,7 +538,9 @@ sequenceDiagram
 
 | 情形 | 处理 |
 | --- | --- |
-| client 关闭或被丢弃 | transport 调用 `close_session`，该会话的请求与 Job 取消，server 继续持锁直到 `shutdown` |
+| client 关闭或被丢弃 | transport 调用 `close_session`，该会话的请求与 Job 取消。server 不进入排空，自动任务继续，锁保留到 `shutdown` |
+| 没有先关闭 client 就调用 `shutdown` | transport 停止接入并发送 `runtime.session_closing`，会话随排空结束。之后再关闭 client 直接返回成功 |
+| 启动中途失败 | `StartupGuard` 逆序回收并释放锁，不产生 `ServerHandle` 与 `EmbeddedClient` |
 | CLI 提前返回或 panic | `ServerHandle::drop` 执行同样的关闭流程 |
 | 分派线程异常退出 | 调用方从通道断开得知。`shutdown` 等待其余线程停止，再释放锁 |
 | 进程被终止 | 操作系统释放锁，下次启动按各库的恢复规则处理 |

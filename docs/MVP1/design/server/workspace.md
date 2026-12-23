@@ -127,6 +127,8 @@ WorkspaceId 为 `ws-` 加 32 位十六进制数，由标准库的随机哈希种
 | schema 大于 1 | `workspace.schema_unsupported` |
 | schema 等于 1 | 按 `Workspace::classify` 得到 `Ready` 或 `LocalOnly`，正常启动 |
 
+以上是完整启动的处理。[只读检查模式](assembly.md#33-只读检查模式)不补全任何内容：只有 `mdctrl.toml` 而没有 `meta.toml` 时，同样返回 `workspace.not_initialized`，其余各行结果相同。
+
 `LocalOnly` 使用默认的共享配置。schema 从 1 开始，MVP1 没有可迁移的旧版本，遇到小于 1 的值按损坏处理。
 
 ## 4 配置
