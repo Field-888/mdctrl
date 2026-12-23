@@ -63,6 +63,8 @@
 
 ### 4.1 foundation
 
+设计入口：[foundation 阶段设计](foundation/README.md)
+
 - MVP1 使用的协议原语、消息类型、事件与错误模型；
 - core 的 Workspace、Document、History 领域模型与 Bus；
 - Markdown 解析、DocModel、布局与 RenderView，以及对畸形输入的处理；
