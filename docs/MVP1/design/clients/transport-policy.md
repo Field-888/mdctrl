@@ -165,7 +165,6 @@ struct Session {
    `runtime.handshake_required`。会话创建超过 10 s 后才到达的 `runtime.hello` 返回
    `runtime.handshake_timeout` 并关闭会话。该判断在收到请求时进行，不设后台定时器；
    从未握手的 client 不占用其他资源，随 `shutdown` 一起回收。
-
 4. server 校验：
    - `ProtocolVersion` major 相等，minor 取双方较低值；major 不同返回
      `protocol.version_mismatch`；
@@ -618,7 +617,6 @@ start_embedded
   `runtime.resync_required` 最先到达且只有一条；`workspace.scan_updated` 覆盖数量不变改名
   与分页 `scan_updated_at` 变化；
 - 锁：发布事件与 client 调用并发执行时不出现死锁，分派线程的 `publish` 不等待 client；
-
 - 警告：`index.pinyin_unsupported` 在搜索、查找、状态的正常回复中独立保留；
 - policy：User 允许列表、未知原语、能力缺失、非 User 主体、事件订阅过滤；
 - 错误：`ErrorReport` 多错误投影、warnings 独立、协议错误码映射；

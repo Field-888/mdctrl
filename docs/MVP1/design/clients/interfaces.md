@@ -133,7 +133,6 @@ MVP1 无 `media.*` 事件；`View.media` 固定为空数组，媒体内容由 se
 | `ServerOptions.mode` 与 `StartupMode` | `mdctrl-server` assembly | `mdctrl status` 的只读检查 | 新增公共类型，待跨模块确认 |
 | `ServerCore`：按原语 ID 分派、取消、关闭会话、分配 JobId | `mdctrl-server` dispatch | transport 映射协议请求，回复已投影为 `Reply<Value>` | 内部契约，见 [server 接口约定](../server/interfaces.md#22-transport-与-policy-使用的内部契约) |
 | `EventSink` 与 `ServerEvent`：`document.changed`、`workspace.*`、`index.*`、`history.changed` | `mdctrl-server` dispatch | 按订阅过滤并投递；载荷与 scope 已由发布事件的服务编码 | 内部契约。`runtime.job.*` 由 transport 自己产生，不来自该接口 |
-
 | 索引 Job 启动/取消/状态与 `IndexJobResult` 执行语义 | `mdctrl-server` index 服务 | `index.update`/`index.rebuild` 手动 Job 与自动任务 | 由 server index 实现；transport 只管理本会话手动 Job 表与协议事件，自动任务仅经 `index.status` 可见 |
 | `ErrorReport → ErrorInfo` 投影 | `mdctrl-server` error/assembly 或 `core` 错误映射 | CLI 启动/初始化错误、transport Reply | 已确认由 server 统一投影；CLI 只映射输出/退出码 |
 | `index.pinyin_unsupported` 警告码与触发语义 | `mdctrl-protocol`（`domain::index::warnings`）、`mdctrl-server` | 搜索、查找与状态查询 | 已按 #23 P5 确认；clients 通用展示，不作为错误 |

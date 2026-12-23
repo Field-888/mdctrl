@@ -79,22 +79,26 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | 请求关联 | 并行请求、乱序响应、重复 RequestId、在途上限 | 按 RequestId 匹配；冲突/过载错误；响应 generation 回传 |
 | 完整回复 | 带 warning 成功回复、`ok=false` 业务错误、服务端 `runtime.timeout` | 均保持 `Ok(reply)`，保留 server `ErrorInfo` 与 warnings，不转为 `Err` |
 | 超时与取消 | 本地等待超时、通道断开、cancel 在途、cancel 已完成/未知 | 本地等待/断开返回 `Err(ClientError)`；`runtime.timeout`/`runtime.cancelled`/`runtime.request_not_found`；迟到响应丢弃 |
-| 幂等键 | 重复请求执行中、完成后重试 | `runtime.request_in_progress`/缓存结果；容量淘汰语义 |
+| 幂等键 | 重复请求执行中、成功后重试、可重试错误后重试 | `runtime.request_in_progress`/相同 `job_id`/重新执行；容量淘汰语义 |
+| Job 订阅竞态 | 任务在 `Accepted` 前、订阅前、订阅后完成；终态后到达旧进度 | client 都得到终态且不倒退，见 [Job 表](transport-policy.md#53-job-表) |
 | Job（手动/自动） | 手动 `index.update`/`rebuild` Accepted、进度、完成、失败、取消、未知 Job；自动任务仅经 `index.status.task` | 手动 Job 进会话表且事件/`runtime.job.status` 一致；自动任务无 Job 表、无 `runtime.job.*`，查询/取消返回 `runtime.job_not_found`；终态结果可解码 |
 | 订阅/事件 | `Session`/`Workspace`/`Document`/`Job` scope、topic 过滤、同 scope 顺序、事件合并、队列溢出 | 只投递匹配事件；`Session` scope 接收 `resync_required`/`session_closing`；无 `media.*` 事件；溢出保留订阅 |
 | policy | User 允许/未知原语/能力缺失/非 User/未授权 scope | 允许或 `protocol.unsupported_primitive`/`permission.denied` |
 | 错误投影与警告 | `ErrorReport` 多错误、`history.lagged`、`index.pinyin_unsupported` | primary `ErrorInfo` + `details.related`；warnings 独立，pinyin 警告不改变结果 |
-| 关闭/排空 | shutdown、client close、通道断开、重复关闭 | `runtime.session_closing`、线程 join、锁释放、无泄漏 |
+| 关闭/排空 | client close 后 server 仍运行；shutdown、分派线程退出、重复关闭 | close 不释放锁；shutdown 发送 `runtime.session_closing`，返回后锁已释放，等待中的调用得到 `Disconnected` |
+| 并发 | 分派线程持续发布事件，同时 client 请求、轮询、关闭 | 无死锁；`publish` 不等待 client |
 
 ### 3.2 TUI
 
 | 测试目标 | 场景与输入 | 预期结果/验收 |
 | --- | --- | --- |
 | 事件循环 | 输入/响应/事件乱序、帧预算、消息洪峰 | 输入优先；状态一致；每帧合并绘制；退出恢复 |
-| 输入解析 | 各模式键位、粘贴、组合键、resize、未知序列 | 动作映射正确；粘贴不触发快捷键；未知事件忽略 |
+| 输入解析 | [键位表](tui-interaction.md#21-默认键位)的每一行、粘贴、组合键、resize、未知序列 | 动作映射正确；同一模式和焦点下无冲突；粘贴不触发快捷键；未知事件忽略 |
+| 跳转核对 | 索引落后时的检索命中与反链、元数据命中、大纲版本失配 | 不在错误文字上显示高亮；提示准确；重新查询后定位正确 |
+| 链接选择 | 同一行多个链接、折行链接、四种 `kind` | 每个链接都能选中；只有 `Document` 打开文档 |
 | 视图状态 | latest/exact、generation、宽度不匹配、版本变化 | 过期响应丢弃；`document.version_mismatch` 重试；滚动/选择夹紧 |
 | 事件刷新 | `document.changed`、`workspace.scan_updated`、`index.updated`/`failed`、`runtime.resync_required` | 对应区域失效/重查；文档版本与索引版本独立；resync 不重放 |
-| 文件树 | 分页、展开/折叠、扫描覆盖不完整、删除当前文档、数量不变改名触发 `workspace.scan_updated`、分页期间 `scan_updated_at` 变化 | 树结构正确；提示覆盖有限；选择回退；改名后刷新；分页从第一页重读 |
+| 文件树 | 分页、展开/折叠、扫描覆盖不完整、删除当前文档、数量不变改名触发 `workspace.scan_updated`、分页期间 `scan_updated_at` 变化、清单持续变化、超过 50 000 篇 | 树结构正确；提示覆盖有限；选择回退；改名后刷新；分页从第一页重读且最多重试 3 次；输入不受影响 |
 | 阅读与锚点 | 大纲、反链、链接跳转、目标失败/锚点缺失 | 跳转正确；失败保留当前视图；导航栈正确 |
 | 搜索/查找 | 去抖、空结果、截断、错误、`highlights` 为空/多个、`index.pinyin_unsupported` 警告 | 结果顺序保持；按 source_span 跳转；索引不可用区分为错误；警告不影响结果与失败状态 |
 | 索引面板 | 首次构建（自动）、手动更新/重建确认、失败保留旧索引、busy、自动任务无取消入口、已接受手动 Job 取消、`runtime.job_not_found` | 自动任务进度来自 `index.status.task`；仅本会话接受且可取消的手动 Job 显示取消入口；错误提示可操作；不重复提交 |
@@ -115,7 +119,9 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | `open` | 正常 TUI launch、缺少路径、非法路径、`--pane` 非法、锁冲突 | 参数错误 2；路径/工作区错误 3；TUI 退出码传递；锁释放 |
 | `search` | 中文两字/多字、空结果、`--path` 前缀、limit 边界、索引缺失、`index.pinyin_unsupported` 警告 | 结果/字段与协议一致；空结果 0；`index.unavailable` 4；顺序保持；警告不改变 `ok` 与退出码 |
 | `find` | 模糊路径、分页截断、`--path`、索引缺失、`index.pinyin_unsupported` 警告 | 结果顺序；空结果 0；索引不可用 4；警告不改变 `ok` 与退出码 |
-| `status` | 正常、索引状态 `missing`/`error`、workspace 错误、`index.pinyin_unsupported` 警告 | 工作区/索引字段完整；错误码/退出码正确；不触发重建；警告保留且不改变退出码 |
+| 索引等待 | 全新工作区、构建失败、超出 30 s、索引落后 | 与 [cli.md](cli.md#24-mdctrl-search-query) 的结果表一致；总时限不因重试延长 |
+| 信号 | 等待期间、TUI 运行中置位中断标志；依赖获批后发送真实信号 | 终端恢复、锁释放、退出码 130；第二次信号立即退出 |
+| `status` | 未初始化、正常、索引状态 `missing`/`error`、workspace 错误、`index.pinyin_unsupported` 警告 | 工作区/索引字段完整；错误码/退出码正确；执行前后工作区文件不变，不建立索引库与历史库；警告保留且不改变退出码 |
 | JSON 信封 | 成功、协议错误、warnings（含 `index.pinyin_unsupported`）、TTY/非 TTY、`--quiet`/`--verbose` | 单对象、字段稳定；stdout/stderr 分离；warnings 不改变退出码 |
 | 退出码映射 | 工作区/数据/协议/内部/中断/用法 | 与 [cli.md](cli.md#33-退出码) 映射一致 |
 | 生命周期与超时 | 服务端 `runtime.timeout`、本地等待超时、断线、SIGPIPE、锁释放、无临时文件残留 | 服务端超时保留 `Ok(reply)` 的 error/warnings 与退出码 4；本地等待超时 `Err(ClientError::Timeout)` 合成带 `details.origin="client_wait"` 的 `ErrorInfo`/退出码 4；不泄漏锁/临时目录 |
@@ -126,7 +132,8 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 - **手写夹具**：TUI `Backend` 测试使用内存后端，响应/事件由固定 protocol DTO 构造；不依赖真实 server 实现。
 - **embedded 集成**：CLI 测试启动真实 embedded server，使用临时工作区与少量 Markdown 夹具；断言协议响应、输出与退出码。
 - **协议夹具复用**：与 protocol/foundation 共享枚举/View/search 夹具；不复制不同版本的 DTO 定义。
-- **接口确认**：server 入口/事件句柄的契约测试在 [#18](https://github.com/Field-888/mdctrl/issues/18) 确认后补齐；枚举 wire 值按 [#19](https://github.com/Field-888/mdctrl/issues/19) 结论固化；[#23](https://github.com/Field-888/mdctrl/issues/23) 的 clients 项 P1/P2/P5/P7/P9 纳入契约与集成测试。
+- **跨方向契约**：三个方向共同依赖的契约及其用例、失败判定和落地任务见 [server 测试设计](../server/testing.md#39-跨方向契约的归属)，编号相同，不在此重复定义。
+- **接口确认**：枚举 wire 值按 [#19](https://github.com/Field-888/mdctrl/issues/19) 结论固化；[#23](https://github.com/Field-888/mdctrl/issues/23) 的 clients 项 P1/P2/P5/P7/P9 纳入契约与集成测试。
 - **foundation 对齐**：MVP1 媒体按普通 `ViewLine` 降级文本处理（`View.media = []`、无 `media.*` 事件）；订阅 scope 使用 `Session`/`Workspace`/`Document`/`Job`，不订阅 `Index`/媒体 scope；平台基线为 Ubuntu-24.04 LTS。
 
 ## 4 手工验证矩阵

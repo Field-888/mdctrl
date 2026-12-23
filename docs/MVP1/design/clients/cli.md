@@ -215,7 +215,6 @@ mdctrl status [--json]
 - `Inspect` 只提供这两个服务原语，因此 `Hello.required_primitives` 也只列这两个；
 - 文件枚举在启动后进行。CLI 每 50 ms 查询一次 `workspace.status`，直到
   `scan_summary.state` 不再是 `scanning`，最多等待 5 s，超出时按实际状态输出；
-
 - JSON `data`：
 
 ```json
@@ -244,7 +243,6 @@ mdctrl status [--json]
 - 索引缺失或损坏是要报告的内容而不是命令失败，所以退出码为 0；`index.status` 不返回
   `index.unavailable`；
 - 任一请求失败时返回 `ok=false` 与对应 `ErrorInfo`，`data` 不伪造状态；
-
 - `workspace.status` 在显式启用 `index.pinyin` 时可携带 `index.pinyin_unsupported`
   警告；按 `warnings` 输出，不影响 `ok` 与退出码。
 
