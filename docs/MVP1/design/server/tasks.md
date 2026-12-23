@@ -83,7 +83,7 @@ flowchart TB
 | SV-17 | 日志 | `logging` | SV-03 | `tracing`、`tracing-subscriber` | A-14 |
 | SV-18 | 故障恢复与端到端联调 | 全部 | 其余任务 | TUI、CLI、P2、P5、P7、P9 | E-06、E-08、E-10、E-11、S-18（三个原语联调），复测全部 E 组 |
 
-`FD-xx` 是 foundation 的开发任务编号，“clients 任务 N”对应 [clients 任务拆分](../clients/tasks.md#2-开发任务拆分)。SV-03 与 clients 任务 2 互相需要对方：两边都以 SV-01 固定的契约类型和内存替身先行开发，各自完成后再合并执行 E-14，因此不构成循环等待。E-09、E-13、E-16 的界面部分分别在 clients 任务 6、7、8 合并时执行，这些任务依赖相应的 server 任务，因此不列为 server 任务的前置条件；server 侧先用 `EmbeddedClient` 验证协议行为。
+`FD-xx` 是 foundation 的开发任务编号，“clients 任务 N”对应 [clients 任务拆分](../clients/tasks.md#2-开发任务拆分)。SV-03 与 clients 任务 2 互相需要对方：两边都以 SV-01 固定的契约类型和内存替身先行开发，各自完成后再合并执行 E-14，因此不构成循环等待。E-05、E-09 的界面部分在 clients 任务 6 合并时执行，E-13、E-16 分别在任务 7、8 合并时执行，这些任务依赖相应的 server 任务，因此不列为 server 任务的前置条件；server 侧先用 `EmbeddedClient` 验证协议行为。
 
 ## 4 任务说明
 
