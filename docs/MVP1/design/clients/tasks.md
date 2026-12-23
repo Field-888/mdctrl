@@ -24,13 +24,13 @@
 | 顺序 | 任务与目标 | 实现范围 | 前置依赖 | 测试与验收 |
 | --- | --- | --- | --- | --- |
 | 1 | **依赖与模块骨架**：加入已批准依赖，建立 TUI/CLI/server transport/policy 模块与编译边界 | workspace `Cargo.toml`、各 crate `Cargo.toml`、`src/mod.rs` 骨架 | #17 已确认、#18 已确认 | `cargo check --workspace`；`cargo clippy --workspace --all-targets -- -D warnings`；依赖许可证与体积基线记录，核实 `signal-hook` 与 crossterm 共用同一版本 |
-| 2 | **policy 与 embedded 会话**：实现 principal、能力目录、授权、握手、会话状态、请求关联/取消/幂等、会话端点与关闭、`request_wait` 完整回复与手动 Job 表 | `mdctrl-server/src/policy/*`、`transport/{embedded,session,request,job,error}.rs` | 1、SV-01 的 `dispatch` 契约、FD-02、#23 P2/P9 | 用内存 `ServerCore` 替身测试握手/协商/请求/Job/policy；与 SV-03 合并时执行 E-14、A-15；`Ok(Reply)`/`Err(ClientError)` 与两类超时区分；`runtime.*` 错误映射 |
+| 2 | **policy 与 embedded 会话**：实现 principal、能力目录、授权、握手、会话状态、请求关联/取消/幂等、会话端点与关闭、`request_wait` 完整回复与手动 Job 表 | `mdctrl-server/src/policy/*`、`transport/{embedded,session,request,job,error}.rs` | 1、SV-01 第一次合并的 `dispatch` 契约、FD-02、#23 P2/P9 | 用内存 `ServerCore` 替身测试握手/协商/目录/请求/Job/policy；请求槽与慢消费者、取消的四种情形；与 SV-03 合并时执行 E-04、E-12、E-14、A-15；`Ok(Reply)`/`Err(ClientError)` 与两类超时区分；`runtime.*` 错误映射 |
 | 3 | **订阅与事件投递**：订阅表、`ServerEvent` 包装、scope/topic 过滤、有界队列、合并、溢出发 resync | `transport/{subscription,event}.rs`、`embedded.rs` | 2、#23 P7 | 事件过滤/顺序/合并/溢出/resync/关闭测试；E-03 与 E-15 的 transport 部分；`workspace.scan_updated` 数量不变改名与分页刷新测试；无事件泄漏 |
-| 4 | **CLI 基础与 init/status**：手写参数解析、`CliIo`、JSON 信封/退出码、`init_workspace` 接入、`status` 查询、embedded client 启动/关闭 | `mdctrl-cli/src/{cli,app,client,error,output}/*`、`signal.rs`、`commands/{init,status}.rs` | 1–3、SV-02、SV-03、#23 P2/P5。`status` 需要 `StartupMode` 确认，信号注册需要 `signal-hook` 获批 | 参数/信封/退出码快照；`init` 幂等/嵌套根；`status` 只读、字段与拼音警告；中断标志与退出码 130；服务端/本地超时输出区分；锁释放 |
-| 5 | **TUI 基础框架**：终端探测与恢复、同步事件循环、输入解析/模式、Cell Grid/主题/CJK、三栏/响应式布局 | `mdctrl-tui/src/{app,event,input,terminal,theme,state,pane,raster,testkit}*` | 1（依赖已确认） | 无 TTY 事件循环；输入映射；布局/主题/CJK/宽度属性与快照测试 |
+| 4 | **CLI 基础与 init/status**：手写参数解析、`CliIo`、JSON 信封/退出码、`init_workspace` 接入、`status` 查询、embedded client 启动/关闭 | `mdctrl-cli/src/{cli,app,client,error,output}/*`、`signal.rs`、`commands/{init,status}.rs` | 1–3、FD-03、SV-02、SV-03、#23 P2/P5。`status` 另需 SV-04（`workspace.status`）、SV-10（`index.status`）与 `StartupMode` 确认，信号注册需要 `signal-hook` 获批 | 参数/信封/退出码快照；`init` 幂等/嵌套根；`status` 只读、字段与拼音警告；中断标志与退出码 130；服务端/本地超时输出区分；`finish` 各情形的锁与退出码；输出的显示安全 |
+| 5 | **TUI 基础框架**：终端探测与恢复、同步事件循环、输入解析/模式、Cell Grid/主题/CJK、三栏/响应式布局 | `mdctrl-tui/src/{app,event,input,terminal,theme,state,pane,raster,testkit}*` | 1（依赖已确认）、FD-03（View 与各域 DTO）。宽度与控制字符夹具来自 FD-10、FD-12，未完成时先用手工夹具 | 无 TTY 事件循环；输入映射；布局/主题/CJK/宽度属性与快照测试；`sanitize` 的属性测试与 K-06 |
 | 6 | **TUI 文件树与文档阅读**：`document.list`、`document.view`、`document.outline`、`document.backlinks`、View 缓存、generation/失效刷新 | `state/{tree,view,context,navigation}.rs`、`pane/{file_tree,document,context,status}.rs` | 3、5、SV-05、SV-06、SV-13（反链）、SV-14（刷新）、#23 P7 | 打开/滚动/缓存/宽度变化/大纲/反链/链接选择/导航栈契约与集成测试；E-05、E-09；`scan_updated` 改名刷新与分页重读 |
-| 7 | **TUI 搜索、查找与索引面板**：`search.query`/`search.find`、命中跳转、去抖/过期、`index.status/update/rebuild`、自动/手动任务展示与降级 | `state/{search,index}.rs`、`pane/overlay.rs`、事件分发 | 6、SV-11、SV-12、SV-15、SV-16、#23 P5/P9 | E-13；两字/多字搜索、高亮映射与跳转核对、截断、空结果、拼音警告、索引不可用/busy/重建失败、自动任务无取消入口、手动 Job 取消与 resync 测试 |
-| 8 | **CLI open/search/find 与 TUI 适配**：`CliBackend` 实现 `Backend`，`open` 生命周期、`search`/`find` 查询与人类/JSON 输出 | `mdctrl-cli/src/tui_backend.rs`、`wait.rs`、`path.rs`、`commands/{open,search,find}.rs`、`output/human.rs` | `search`/`find`：4、SV-11、SV-12；`open`：4–7；#23 P2/P5 | E-16；`assert_cmd` 进程测试；冷启动等待、过期索引提示与前缀规范化；`open` 退出码/锁释放；搜索/查找 JSON 与分析输出快照；警告与超时区分 |
+| 7 | **TUI 搜索、查找与索引面板**：`search.query`/`search.find`、命中跳转、去抖/过期、`index.status/update/rebuild`、自动/手动任务展示与降级 | `state/{search,index}.rs`、`pane/overlay.rs`、事件分发 | 6、SV-11、SV-12、SV-15、SV-16、#23 P5/P9 | E-13、S-19 的界面部分；两字/多字搜索、高亮映射与跳转核对、截断、空结果、拼音警告、索引不可用/busy/重建失败、自动任务无取消入口、手动 Job 取消与 resync 测试 |
+| 8 | **CLI open/search/find 与 TUI 适配**：`CliBackend` 实现 `Backend`，`open` 生命周期、`search`/`find` 查询与人类/JSON 输出 | `mdctrl-cli/src/tui_backend.rs`、`wait.rs`、`path.rs`、`commands/{open,search,find}.rs`、`output/human.rs` | `search`/`find`：4、SV-11、SV-12，E-17 的端到端部分另需 SV-15；`open`：4–7；#23 P2/P5 | E-07、E-16、E-17；`assert_cmd` 进程测试；冷启动等待、过期索引提示与前缀规范化；`open` 退出码/锁释放；搜索/查找 JSON 与分析输出快照；警告与超时区分 |
 | 9 | **错误、降级与性能收敛**：统一错误映射、`protocol.limit_exceeded`/`runtime.overloaded` 退避、媒体降级文本、健康入口占位、窄终端/大文档性能 | 各模块错误路径、缓存/去抖/每帧上限、`testkit` | 2–8 | 错误/恢复测试；40/60/80/120 列与颜色矩阵；无泄漏/无 panic；性能基线记录 |
 | 10 | **CI、文档与验收**：新增 `check_docs.py`、CI 步骤/快照策略、测试矩阵落地、阶段 `testing.md` 证据与演示 | `.github/workflows/ci.yml`、`scripts/check_docs.py`、tests、`docs/MVP1/testing.md`（阶段 manager 汇总） | 1–9 | fmt/clippy/test/doc、CLI/文档检查、MSRV CI 通过；按 [ci-testing.md](ci-testing.md#5-验收标准与证据) 完成验收 |
 
@@ -41,6 +41,7 @@
   互相依赖：双方以 SV-01 固定的 `dispatch` 类型为界，各用内存替身开发，再合并联调；
 - `SV-xx` 见 [server 任务拆分](../server/tasks.md#3-任务总表)，`FD-xx` 为 foundation 的开发
   任务。含 CLI 或 TUI 的跨方向用例随任务 4、6、7、8 执行，不推迟到任务 10；
+- 任务 4 的 `init`、参数与信封不依赖 SV-04 与 SV-10，可以先合并，`status` 在两者完成后补上；
 - `search` 与 `find` 不依赖 TUI，可以在任务 5～7 之前合并，尽早验证完整的检索链路；
 - 任务 7 的索引操作只在 TUI 提供；CLI `index` 属于 MVP2，不提前实现；
 - 任务 10 的 `testing.md` 汇总由阶段 manager 负责，本方向提供命令、环境、提交号与

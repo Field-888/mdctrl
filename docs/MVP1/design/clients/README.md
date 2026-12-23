@@ -172,10 +172,10 @@ Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门�
 
 | 事项 | 类型 | 影响范围 | 设计位置 |
 | --- | --- | --- | --- |
-| `ServerOptions.mode` 与 `StartupMode` | 新增公共 API | `mdctrl status` 的只读行为 | [server 装配设计](../server/assembly.md#33-只读检查模式) |
+| `ServerOptions.mode` 与 `StartupMode`；只读检查模式的目录与 `Welcome.primitives` 为 9 个控制原语加 2 个服务原语 | 新增公共 API 与握手内容 | `mdctrl status` 的只读行为 | [server 装配设计](../server/assembly.md#33-只读检查模式) |
 | 从 `mdctrl-server` 根导出 `ServerMessage`、`ClientError` | 新增公共 API | `EmbeddedClient` 的调用方 | [transport-policy.md](transport-policy.md#51-客户端会话-api) |
 | `TuiOptions.interrupt`、`TuiOutcome::Interrupted`、索引请求的 `idempotency_key` | `mdctrl-tui` 公共 API | CLI 与 TUI 之间 | [tui.md](tui.md#3-公共入口与-backend-接口) |
-| 路径前缀使用 `Option<String>` 与 `validate_path_prefix`；`SearchSnippet.text` 为源码原样切片；`scan_updated_at` 严格递增 | protocol 类型与字段语义 | 搜索、查找、文件树、高亮 | [server 接口约定](../server/interfaces.md#41-foundation) |
+| 路径前缀使用 `Option<String>` 与 `validate_path_prefix`；`SearchSnippet.text` 为源码原样切片；`scan_updated_at` 严格递增且同一次运行内可比较先后；文本字段保留原文，由 client 在显示前替换控制字符 | protocol 类型与字段语义 | 搜索、查找、文件树、高亮、终端安全 | [server 接口约定](../server/interfaces.md#41-foundation) |
 | `signal-hook` 0.3 | 新增依赖 | `mdctrl-cli` | [cli.md](cli.md#45-信号处理) |
 
 ## 6 验收对应
