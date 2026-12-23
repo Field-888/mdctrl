@@ -154,10 +154,10 @@ pub(crate) fn target_line(
 | 坐标来源 | 是否带文档版本 | 可靠程度 | client 的核对方法 |
 | --- | --- | --- | --- |
 | 大纲、正文链接的锚点 | `DocumentOutline.version` | 精确。请求 View 时带上该版本，不一致返回 `document.version_mismatch`，重新取大纲后再试 | 不需要 |
-| 检索命中 | 没有，只有 `IndexVersion` | 尽力。索引落后于文件时可能相差几行 | 用 `SearchSnippet.text` 取出高亮文字，与 View 中同一区间的文字比较 |
+| 检索命中 | 没有，只有 `IndexVersion` | 尽力。索引落后于文件时可能相差几行 | 以 `SearchSnippet` 的原文为依据，与 View 中对应片段的文字比较，得出一致、不一致或无法判断，后两种都不显示高亮。规则见[跳转后的核对](../clients/tui-interaction.md#62-跳转后的核对) |
 | 反链 | 同上 | 尽力 | 检查该区间内是否有链接，且 `resolved_path` 为当前目标文档 |
 
-`SearchHit` 和 `Backlink` 不携带文档指纹，本阶段不扩展协议。尽力定位时 server 仍按当前内容解释坐标，视口可能不含命中文本。核对不一致时，client 不显示高亮，提示位置可能已变化，并在收到 `index.updated` 后重新查询。命中位于 frontmatter 时没有对应的布局行，处理见[frontmatter 字段定位](search-links.md#23-frontmatter-字段定位)。
+`SearchHit` 和 `Backlink` 不携带文档指纹，本阶段不扩展协议。尽力定位时 server 仍按当前内容解释坐标，视口可能不含命中文本。核对不能确认一致时，client 不显示高亮并给出提示，在收到 `index.updated` 后重新查询。逐字片段可以直接比较；实体、转义等片段先把同一区间的原文解码再比较，不能解码时视为无法判断，不能因为区间相交就视为一致。核对只能证明该处显示的是要找的文字，不能证明文档没有改动。命中位于 frontmatter 时没有对应的布局行，处理见[frontmatter 字段定位](search-links.md#23-frontmatter-字段定位)。
 
 View 中的 `Span` 按 render 的切分规则与源码对应：区间在同一源码行且列数等于文本标量数时逐字对应，否则只能整体对应。这条规则由切分方式保证，投影时片段逐个复制，不合并、不拆分，client 才能据此在片段内部显示高亮。
 

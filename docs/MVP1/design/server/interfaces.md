@@ -155,6 +155,7 @@ pub(crate) enum JobOutcome {
 | --- | --- | --- | --- | --- |
 | 基础值、域 DTO、描述符、`codec`、`Validate` | protocol | 全部原语 | 先做不依赖协议类型的根发现、锁与状态机，对应 [#14](https://github.com/Field-888/mdctrl/issues/14) | 长期设计已确认，阶段设计在 [#24](https://github.com/Field-888/mdctrl/pull/24) 评审 |
 | `validate_path_prefix` 与 `Option<String>` 前缀字段 | protocol | `document.list`、`search.*` 的前缀校验 | 用同等规则的内部函数代替 | 待跨模块确认（[#24](https://github.com/Field-888/mdctrl/pull/24)） |
+| 控制字符替换：layout 输出不含终端控制字符，协议的其他文本字段保留原文 | render、protocol | View 直接投影，其余字段不改写，由 client 显示时处理 | 用固定片段验证投影 | 待跨模块确认（[#24](https://github.com/Field-888/mdctrl/pull/24)） |
 | `link_target_text`、`SourceMap` | render | 物化链接目标与锚点 | 用固定模型验证目标解析 | 阶段设计在 #24 评审 |
 | `Timestamp::{from_unix_millis, unix_millis}` | protocol | 观察时间、事件、数据库列 | 用固定时间夹具开发，持久化接入前对齐转换接口 | 已确认（P6） |
 | `Workspace::classify`、`validate_document_path`、`assemble_config` | core | 启动、路径、配置 | 无法开始 | 已确认 |
