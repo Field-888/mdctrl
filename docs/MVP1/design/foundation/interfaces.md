@@ -107,6 +107,7 @@ render 向 server 提供解析、模型构建、布局、视口切片与缓存�
 | `render_view` | render → server | `ViewInput<'_>`（含 `DocModel`、`DocLayout`、路径、版本、视口） | `RenderView` 或 `ViewError` | 视口宽度必须与布局一致；不重排、不访问文件 | [render.md](render.md#7-view-视口投影) |
 | `MediaMetrics` 类型契约 | render → server View 装配 | 类型定义（无运行输入） | `MediaMetrics`、`MediaMetric` 类型 | render 定义类型；server 构造实例，render layout 消费；MVP1 中 `MediaMetrics.cell = None`，每个 `MediaMetric` 的 `intrinsic = None`、`displayable = false`、`fallback = None` | [render.md](render.md#6-layout-布局) |
 | 缓存键类型 | render → server | `DocumentFingerprint`、`ParserVersion`、`ParseOptionsVersion`、`width` | `DocModelKey`、`DocLayoutKey` | 键不包含路径与修订号；缓存实例、淘汰与失效调度由 server 持有 | [render.md](render.md#8-缓存键并发与错误) |
+| 链接文本物化 | render → server view、index | `&SourceMap`、`DocLink.target`/`anchor` 的 `ByteSpan` | `MaterializedText` 或 `SourceError` | 必须使用同一 `DocModel` 的 `source_map`；server 在持有模型时完成物化，之后不再传递 `DocLink` | [render.md](render.md#3-源码位置与文本模型) |
 | 诊断与阶段错误 | render → server | 解析/构建/布局/投影输入 | `ParseDiagnostic`、`DocDiagnostic`、`LayoutDiagnostic`、`RenderDiagnostic`、阶段错误 | render 只生成解析与布局诊断；server 绑定文档版本并投影为 protocol 诊断，另基于原始 frontmatter 生成 `document.tag_conflict` 文档级诊断 | [render.md](render.md#8-缓存键并发与错误) · [protocol.md](protocol.md#54-view) |
 | 线程安全约束 | render → server | `Arc<SourceMap>`、`Arc<DocModel>`、`Arc<DocLayout>` | 可跨线程共享的不可变值 | `SourceMap`、`DocModel`、`DocLayout` 必须以编译期断言满足 `Send + Sync` | [render.md](render.md#8-缓存键并发与错误) |
 
@@ -129,6 +130,7 @@ clients 的 MVP1 接口由 protocol 类型与 server 投影后的 `View` 构成�
 | --- | --- | --- | --- | --- | --- |
 | protocol 公共类型 | protocol → clients | 请求/回复/事件载荷、基础值 | 类型化 DTO、`Reply`、`ErrorInfo`、`Warning` | 枚举 wire 值为 `snake_case`；字段与校验由 protocol 定义 | [protocol.md](protocol.md#4-消息运行时与握手) |
 | `View` 载荷 | server（源自 render）→ clients | 文档路径、版本、视口 | `View`、`ViewLine`、`Span`、`ViewDiagnostic` | 每次返回完整视口；`display_width` 是栅格化唯一宽度依据 | [protocol.md](protocol.md#54-view) · [render.md](render.md#7-view-视口投影) |
+| 片段内高亮换算 | render 切分规则 → server 投影 → clients | `Span.text`、`Span.source_span`、目标 `SourceSpan` | 逐字对应时得到标量区间，否则只能整体对应 | 换算单位是 Unicode 标量，显示时扩展到完整字素簇；`SearchSnippet.text` 是源码切片，可直接按行列推进 | [render.md](render.md#63-媒体降级样式与源码索引) · [protocol.md](protocol.md#55-search) |
 | 样式 token 与 ViewLink | protocol → clients | `style_token`、修饰字段、`ViewLink` | 语义样式与链接目标分类 | 未知 token 回退 `text`；client 先应用 token 再叠加修饰 | [protocol.md](protocol.md#54-view) · [render.md](render.md#7-view-视口投影) |
 | 媒体 View 形状 | protocol → clients | `View.media`、`ViewLine.media_id` | MVP1 固定为空数组与空值 | clients 按普通布局行显示媒体降级文本，不依赖媒体描述符或媒体事件 | [protocol.md](protocol.md#54-view) · [media.md](media.md#5-clients-展示边界) |
 | 错误与警告形状 | protocol → clients | `ErrorInfo`、`Warning`、`Reply` | 稳定错误码、retryable、可读 message、warnings | CLI 退出码与文案由 clients 映射；warnings 不改变成功状态 | [protocol.md](protocol.md#41-消息信封与事件范围) |

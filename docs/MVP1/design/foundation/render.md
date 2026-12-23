@@ -145,6 +145,14 @@ parser、doc-model 和索引内部使用 `ByteSpan`；layout 在断行、缩进�
 | `raw_text` | 保留 HTML、公式与 frontmatter 原文，不做语义解码 |
 | `normalize_label` | 折叠空白、去除首尾空白并按 Unicode 小写归一化，用于链接/脚注引用匹配 |
 
+`link_target_text` 是 server 取得链接目标文本的唯一入口，签名为：
+
+```rust
+pub fn link_target_text(source: &SourceMap, span: ByteSpan) -> Result<MaterializedText, SourceError>;
+```
+
+`DocLink` 只保存字节区间，离开对应的 `SourceMap` 就无法还原文本。server 在仍持有 `Arc<DocModel>` 时，用 `DocModel.source_map` 物化 `target` 与 `anchor`，并把 `source_span` 换算为 `SourceSpan`；此后的分类、索引写入和投影只传递物化结果，不再传递脱离模型的 `DocLink`。`SourceError` 表示模型与源码不匹配，server 按内部缺陷记录，并把该链接当作无效目标，不影响同一文档的其他链接。
+
 helper 不缓存、不访问文件或全局状态；调用方可以在单次构建或布局中缓存结果。超出源码范围或落在非 UTF-8 字符边界的区间返回 `SourceError`，由阶段错误类型传播或转为诊断，不在库内静默吞掉。
 
 ## 4 parse 解析前端
@@ -257,7 +265,7 @@ flowchart TB
 
 ### 5.2 链接与媒体节点
 
-`DocLink` 保存 `target`、可选 `anchor`、`syntax`（`Inline`、`Reference`、`Autolink`、`Wiki`、`Image`）、`source_span`；`target` 指向原始目标区间，`anchor` 指向 `#fragment` 中 `#` 之后的区间。render 提取原始链接值与语法形式，不解析工作区路径、不访问文件系统、不判断目标存在性；最终 `LinkKind` 分类由 server/index 提供解析证据后交由 core 的 `DocumentLink::classify` 完成。
+`DocLink` 保存 `target`、可选 `anchor`、`syntax`（`Inline`、`Reference`、`Autolink`、`Wiki`、`Image`）、`source_span`；`target` 指向原始目标区间，`anchor` 指向 `#fragment` 中 `#` 之后的区间。两个区间都属于 `DocModel.source_map`，物化方式见[第 3 节](#3-源码位置与文本模型)。render 提取原始链接值与语法形式，不解析工作区路径、不访问文件系统、不判断目标存在性；最终 `LinkKind` 分类由 server/index 提供解析证据后交由 core 的 `DocumentLink::classify` 完成。
 
 `MediaNode` 保存 `id`、`kind`（`Formula`、`Mermaid`、`Image`）、`source: Option<ByteSpan>`、`target: Option<ByteSpan>`、`alt: Option<ByteSpan>` 与 `span: ByteSpan`。公式与 Mermaid 的 `source` 指向内容区间；图片的 `target` 指向解析后的目标区间，`alt` 指向替代文本区间。render 只识别、描述媒体并绑定源码位置，不读取图片、不加载远程资源、不生成公式或图表资源；MVP1 媒体在 layout 阶段转为普通文本行，后续媒体阶段的资源生成与占位扩展在 `MediaNode` 上继续构建。
 
@@ -379,6 +387,20 @@ MVP1 的媒体降级规则如下：
 
 layout 结合块上下文与 `DocSpan.style` 生成 `ResolvedStyle`：标题层级、引用、列表标记、代码、链接与表头分别映射到语义角色；`LayoutSpan.link` 保留 `LinkId`，不解析链接目标。`SourceIndex` 在行生成时同步记录每行覆盖的源码区间、每段的源码位置与续行映射；续行、硬断、缩进与表格堆叠都写入映射，搜索命中、诊断、大纲与反链跳转都通过同一索引定位。
 
+**片段与源码的对应**。`LayoutSpan` 的文本不一定等于源码：实体与转义会被解码，Tab 会展开，列表标记由布局生成。client 需要在片段内部定位高亮时，只能依据 `text` 与 `source_span` 判断能否逐字换算，因此 layout 生成片段时遵守固定的切分规则，每个片段属于且仅属于下列一类：
+
+| 类别 | 内容 | `source_span` |
+| --- | --- | --- |
+| 逐字片段 | `text` 与 `source_span` 覆盖的源码逐个 Unicode 标量相同 | 位于同一源码行 |
+| 单元片段 | 恰好对应一个不可再分的转换单元：一个实体、一个反斜杠转义、一个 Tab、一个折叠为空格的行结束符（连同其后被块语法消耗的前缀）、一个被替换的控制字符、一处物理限制占位，或含有上述单元的一个字素簇 | 覆盖该单元的全部源码 |
+| 生成片段 | 没有源码对应的内容，如列表标记的替换符号、边框、缩进和引用前缀 | `None` |
+
+转换单元不与前后的逐字文本合并。例如 `a&amp;b` 生成 `a`、`&`、`b` 三个片段，中间一个的 `source_span` 覆盖 5 列。切分只影响片段边界，断行、避头尾和宽度仍按完整的字素簇流计算，不因片段变多而改变。
+
+由此可以得到一个确定的判定：`source_span` 位于同一源码行，且列数等于 `text` 的标量数时，片段中第 `i` 个标量对应 `start.column + i`。逐字片段按定义满足这一点。单元片段中，实体、转义和含有它们的字素簇解码后必然变短，展开为多个空格的 Tab 会变长，行结束符跨行，都不会满足条件；宽度为 1 的 Tab、单个控制字符等只有一个标量，即使满足条件也只有唯一的对应位置。该判定的正确性来自切分规则，不能用于没有遵守该规则的文本。
+
+不满足条件的片段只能整体对应 `source_span`，高亮落在其中时覆盖整个片段。
+
 layout 诊断与 `DocModel` 诊断在 view 中合并，诊断携带源码位置或相关位置，用于 client 标记和定位。诊断只描述布局调整、降级或物理限制，正文内容通过换行、硬断、堆叠或文本降级保留；媒体降级与布局调整在 MVP1 固定产生上述结果。
 
 ## 7 view 视口投影
@@ -405,7 +427,7 @@ pub struct ViewInput<'a> {
 - `viewport` 原样保留，view 不生成额外行，也不调整块高度；
 - 滚动与翻页只改变 `start_line`，宽度变化由 server 生成新的 `DocLayout`。
 
-`RenderView` 包含 `document`、`version`、`viewport`、`total_lines`、`lines` 与 `diagnostics`，MVP1 不携带媒体描述；server 投影 protocol `View` 时把 `media` 固定为空数组。`RenderLine` 由 `LayoutLine` 复制 `block_id`、`display_width`、`source_span` 与 `spans`，其 `kind` 使用 render 的 `RenderLineKind`（`Text`、`Code`、`TableRow`、`Rule`，并保留 `Media` 变体但 MVP1 不产出）；`LayoutLine.kind` 的 `LineKind::Blank` 在 `render_view` 中归一化为 `RenderLineKind::Text`、`spans = []`、`display_width = 0`，其余取值原样对应。server 投影 protocol `View` 时 `RenderLineKind` 与 protocol `LineKind` 的同名取值一一投影，protocol 的 `Media` 变体保留但 MVP1 不生成。`RenderSpan` 保留文本、显示宽度、`RenderStyle`、可选 `LinkId`、可选 `AnchorId` 与 `source_span`，view 不改写文本、不重新计算宽度。`RenderStyle` 与 layout 的 `ResolvedStyle` 字段一致，由 view 从 `ResolvedStyle` 投影得到，包含 `token`、`emphasis`、`strong`、`strikethrough` 与 `code`；server 把 `token` 展开为 protocol `style_token` 并保留修饰字段组合。标题锚点由 `DocModel.outline` 的 `BlockId → AnchorId` 映射提供，只写入标题行的标题片段。
+`RenderView` 包含 `document`、`version`、`viewport`、`total_lines`、`lines` 与 `diagnostics`，MVP1 不携带媒体描述；server 投影 protocol `View` 时把 `media` 固定为空数组。`RenderLine` 由 `LayoutLine` 复制 `block_id`、`display_width`、`source_span` 与 `spans`，其 `kind` 使用 render 的 `RenderLineKind`（`Text`、`Code`、`TableRow`、`Rule`，并保留 `Media` 变体但 MVP1 不产出）；`LayoutLine.kind` 的 `LineKind::Blank` 在 `render_view` 中归一化为 `RenderLineKind::Text`、`spans = []`、`display_width = 0`，其余取值原样对应。server 投影 protocol `View` 时 `RenderLineKind` 与 protocol `LineKind` 的同名取值一一投影，protocol 的 `Media` 变体保留但 MVP1 不生成。`RenderSpan` 保留文本、显示宽度、`RenderStyle`、可选 `LinkId`、可选 `AnchorId` 与 `source_span`，view 不改写文本、不重新计算宽度，也不合并或拆分片段，[片段与源码的对应](#63-媒体降级样式与源码索引)原样成立；server 投影为 protocol `Span` 时同样逐个对应。`RenderStyle` 与 layout 的 `ResolvedStyle` 字段一致，由 view 从 `ResolvedStyle` 投影得到，包含 `token`、`emphasis`、`strong`、`strikethrough` 与 `code`；server 把 `token` 展开为 protocol `style_token` 并保留修饰字段组合。标题锚点由 `DocModel.outline` 的 `BlockId → AnchorId` 映射提供，只写入标题行的标题片段。
 
 `RenderDiagnostic` 包含 `severity`、`code`、`message`、可选 `source_span` 与 `related: Vec<SourceSpan>`。诊断按视口过滤：带源码位置的诊断在对应布局行落入当前视口时返回，带位置诊断映射不到布局行时按文档级诊断处理；`DocModel` 诊断位置转换失败时按无位置诊断处理；没有源码位置的文档级诊断在当前视口包含文档起始行时返回；workspace 级健康发现保留在 health 域，不进入 `RenderView`。view 保留诊断严重度、代码、消息与位置，server 将其转换为 protocol `ViewDiagnostic`。
 

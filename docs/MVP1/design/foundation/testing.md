@@ -132,6 +132,8 @@ render 测试验证纯函数解析、语义模型、布局、视口投影与缓�
 | 宽度与断行 | CJK、全角标点、组合字符、emoji、ZWJ、ambiguous-width 字符、Tab、长 URL、宽代码、40/60/80/100/120 列 | 字素簇不拆分；ambiguous-width 按非 CJK/宽度 1；避头尾正确；硬断有诊断；显示宽度不超过布局宽度 | [render.md](render.md#61-宽度字素簇与断行) |
 | 块布局 | 各块类型、表格列宽压缩/堆叠、代码换行、控制字符、脚注区、极窄物理限制 | 结构、样式、诊断正确；内容不静默截断；控制字符替换为 `U+FFFD` 并产生 `layout.control_character`，表格压缩/堆叠产生对应诊断，极窄产生 `layout.physical_limit` | [render.md](render.md#62-块布局规则) |
 | 媒体降级 | 公式/Mermaid/图片，`displayable = false`，缺 fallback | 生成普通文本降级行，保留 `SourceSpan`/`block_id`，产生 `layout.media_fallback` | [render.md](render.md#63-媒体降级样式与源码索引) |
+| 片段与源码的对应 | 逐字文本、实体、反斜杠转义、展开为 1 列和多列的 Tab、行内代码中的换行、控制字符、基字符后接实体形式的组合符、列表标记；CRLF 与 BOM 源码；全部宽度 | 每个片段只属于一类；逐字片段与源码切片逐标量相同；判定条件成立时按列偏移切出的源码与片段文本相同，或片段只有一个标量；切分前后断行与宽度一致 | [render.md](render.md#63-媒体降级样式与源码索引) |
+| 链接文本物化 | 带转义、实体、空格与锚点的目标；越界与非字符边界的区间 | 文本与解码结果一致；非法区间返回 `SourceError`；同一模型内的区间总能物化 | [render.md](render.md#3-源码位置与文本模型) |
 | 视口与投影 | 空行、越界 start_line、height 0、width 0、宽度不匹配、诊断视口过滤、锚点映射 | 切片与 `RenderView` 正确；width 0 返回 `InvalidViewport`，正宽度失配返回 `WidthMismatch`，layout width 0 返回 `ZeroWidth`；不修改布局 | [render.md](render.md#7-view-视口投影) |
 | 缓存键与并发 | 内容/parser/options/width 变化、跨路径与修订复用、`Send + Sync` 断言 | 键组成与失效矩阵正确；同内容跨路径可复用；编译期断言通过 | [render.md](render.md#8-缓存键并发与错误) |
 | 确定性 | 相同输入重复执行；属性测试随机 Unicode 文档 | 输出逐项一致；断行/宽度不变量成立 | [render.md](render.md#8-缓存键并发与错误) |
