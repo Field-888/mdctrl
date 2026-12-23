@@ -165,6 +165,7 @@ CLI 不自动补上末尾的 `/`，否则用户无法按文件名前缀过滤；
 ```text
 deadline = 命令开始 + 30 s
 start_embedded(Full) → hello
+if remaining(deadline) <= 500 ms: return 按本地超时处理并关闭会话
 reply = 查询(deadline)
 while reply.error == index.unavailable and remaining(deadline) > 500 ms:
     status = index.status(deadline)
@@ -658,7 +659,7 @@ impl EmbeddedClientAdapter {
   除锁、`server.json`、日志与 SQLite 伴随文件外没有变化；
 - `--path`：第 2.4 节表中的每一行，`docs` 与 `docs/` 在含 `docs-old/` 的夹具中结果不同；
 - 索引等待：用可控时钟与假后端覆盖第 2.4 节结果表的每一行；多次重试后总时长仍不超过
-  30 s；构建失败后立即返回；追平等待不超过 2 s；在核对开始后 1.9 s 分别阻塞状态查询和重新检索，验证最迟在 2 s 结束；命令剩余不足 2 s 时以命令截止时刻为准；
+  30 s；握手后只剩 500 ms 时不发首个查询并以 4 退出；构建失败后立即返回；追平等待不超过 2 s；在核对开始后 1.9 s 分别阻塞状态查询和重新检索，验证最迟在 2 s 结束；命令剩余不足 2 s 时以命令截止时刻为准；
 - 结果核对：用脚本化后端在检索回复与状态查询之间提交新版本，状态为 `ready` 与 `stale` 时
   都重新查询；版本每次都领先时在 5 次后结束；重新查询失败、状态查询失败时保留上一次成功
   结果并提示，退出码 0；`--quiet` 不显示提示；JSON 信封的字段不变；
