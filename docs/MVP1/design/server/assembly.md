@@ -116,7 +116,7 @@ pub fn report_to_error_info(report: ErrorReport) -> ErrorInfo;
 | `mode` | 默认 `Full`。`Inspect` 供 `mdctrl status` 使用，见[第 3.3 节](#33-只读检查模式)。它是新增的公共字段，待跨模块确认 |
 | `ServerHandle` | 持有工作区锁、分派入口、线程登记和 transport 句柄。它是工作区的唯一所有者 |
 | `EmbeddedClient` | 由 transport 实现，只持有通道。关闭或丢弃它只结束会话，不停止 server，也不释放工作区锁 |
-| `shutdown` | 正常退出必须调用，返回结果后才能认为锁已释放。`Drop` 执行同一流程作为保护，失败时只能写日志 |
+| `shutdown` | 正常退出必须调用，返回后锁是否已释放见[第 8.2 节](#82-超时与异常)。`Drop` 执行同一流程作为保护，失败时只能写日志 |
 
 `ServerHandle` 内部以 `Option<RunningServer>` 保存资源。`shutdown(self)` 与 `Drop` 都调用同一个 `close_running`，它先用 `Option::take` 取走资源再执行[关闭流程](#8-关闭)，因此流程最多执行一次：调用过 `shutdown` 后，随之发生的 `Drop` 看到 `None`，直接返回。
 
@@ -198,7 +198,7 @@ struct StartupBundle {
 | 历史库 | 打开、恢复、递增启动序号、补记 | 不打开，不启动历史线程 |
 | 索引库 | 打开、恢复切换、自动构建与更新 | 以只读方式打开并读取元数据，随后关闭。不修复、不改名、不删除文件，不启动索引线程 |
 | 扫描 | 枚举并读取内容，持续监听 | 只枚举一次，得到文档数和失败区域，不读取正文，不监听 |
-| 原语 | 12 个服务原语 | `workspace.status` 与 `index.status`。其余服务原语不进入目录，返回 `protocol.unsupported_primitive` |
+| 原语 | 9 个控制原语与 12 个服务原语 | 9 个控制原语，以及 `workspace.status`、`index.status`。其余服务原语不进入目录，返回 `protocol.unsupported_primitive` |
 
 因此 `Inspect` 只写锁文件、`server.json` 和日志，不改动用户文档、共享配置、`meta.toml`、历史库与索引库。只读打开 WAL 模式的索引库时，SQLite 可能创建 `-shm` 与 `-wal` 文件，它们属于临时运行状态。
 
@@ -476,11 +476,19 @@ impl<P: Primitive + 'static> BusQuery for ProtocolQuery<P> {
 2. 路由表的键；
 3. 各服务注册到 Bus 的协议键，由注册包装记录。
 
-`Inspect` 模式下三个集合都只包含 `workspace.status` 与 `index.status`，检查规则不变。
+`Inspect` 模式下，三个集合都只包含 `workspace.status` 与 `index.status`，检查规则不变。
 
-MVP1 的 12 个服务原语是 `workspace.status`、六个 `document.*`、两个 `search.*` 和三个 `index.*`。其他域的描述符不进入目录，握手时请求它们会得到 `protocol.unsupported_primitive`。
+这三个集合只描述服务原语。目录另外包含 9 个 `runtime.*` 控制原语，两种模式下都全部可用：
 
-`runtime.*` 控制原语的描述符也进入目录，供 `runtime.catalog` 和 policy 使用，但没有路由，由 transport 直接处理。transport 若把它们送进 `dispatch`，返回 `protocol.unsupported_primitive`。
+| 集合 | `Full` | `Inspect` |
+| --- | --- | --- |
+| `PrimitiveRegistry`，即 `ServerCore::catalog`、`runtime.catalog` 与 `Welcome.primitives` | 9 + 12 | 9 + 2 |
+| 路由表的键 | 12 | 2 |
+| Bus 的协议键 | 12 | 2 |
+
+控制原语没有路由，由 transport 直接处理，它们的描述符供 `runtime.catalog` 和 policy 使用。transport 若把它们送进 `dispatch`，返回 `protocol.unsupported_primitive`。
+
+MVP1 的 12 个服务原语是 `workspace.status`、六个 `document.*`、两个 `search.*` 和三个 `index.*`。不在目录中的原语，列为握手必需项时握手失败，握手后直接调用时该请求失败，错误码都是 `protocol.unsupported_primitive`。
 
 ## 7 错误投影
 
@@ -554,22 +562,27 @@ sequenceDiagram
 
 ### 8.2 超时与异常
 
-`shutdown` 的总等待上限为 30 s，从调用时起算，与请求超时、client 本地等待和 CLI 命令总时限相互独立。transport 的停止也计入其中，`ServerHandle` 把同一个截止时刻传给每一步。到期仍有线程未停止时：
+`shutdown` 的总等待上限为 30 s，从调用时起算，与请求超时、client 本地等待和 CLI 命令总时限相互独立。transport 的停止也计入其中，`ServerHandle` 把同一个截止时刻传给每一步。
 
-1. 记录线程名和当前任务类型；
-2. 不关闭该线程使用的数据库，不删除 `server.json`；
-3. 锁文件句柄转为进程生命周期持有，直到进程退出才由系统释放；
-4. 返回 `internal`，`details` 列出未停止的线程名。
+能否释放锁只取决于一个条件：全部可能写入工作区的线程是否已经退出。它与 `shutdown` 是否返回错误无关：
 
-取消信号不能证明线程已经停止写入，所以不能提前释放锁。
+| 结果 | 返回 | 锁 |
+| --- | --- | --- |
+| 全部线程按时退出，清理成功 | `Ok(())` | 返回前释放 |
+| 全部线程已退出，但有清理步骤失败，如删除 `server.json`、写出日志、关闭数据库时报错 | `internal`，`details.stage` 为首个失败的步骤 | 继续执行其余清理，返回前释放 |
+| 到期仍有线程未退出 | `internal`，`details.threads` 列出线程名 | 不释放，锁文件句柄转为进程生命周期持有，进程退出时由系统释放 |
+
+到期时记录未停止的线程名和当前任务类型，不关闭该线程使用的数据库，也不删除 `server.json`。取消信号不能证明线程已经停止写入，所以不能提前释放锁。遗留的 `server.json` 不影响下次启动，见[server.json](workspace.md#23-serverjson)。
+
+`Drop` 执行同一流程，锁的处理也相同，区别只是错误无法返回，只写入日志。调用方不能把 `shutdown` 返回错误理解为锁一定未释放，也不能在 `internal` 之后假定可以在同一进程内重新启动。
 
 | 情形 | 处理 |
 | --- | --- |
 | client 关闭或被丢弃 | transport 调用 `close_session`，该会话的请求与 Job 取消。server 不进入排空，自动任务继续，锁保留到 `shutdown` |
 | 没有先关闭 client 就调用 `shutdown` | transport 停止接入并发送 `runtime.session_closing`，会话随排空结束。之后再关闭 client 直接返回成功 |
 | 启动中途失败 | `StartupGuard` 逆序回收并释放锁，不产生 `ServerHandle` 与 `EmbeddedClient` |
-| CLI 提前返回或 panic | `ServerHandle::drop` 执行同样的关闭流程 |
-| 分派线程异常退出 | 调用方从通道断开得知。`shutdown` 等待其余线程停止，再释放锁 |
+| CLI 提前返回或 panic | `ServerHandle::drop` 执行同样的关闭流程，锁按上表处理 |
+| 分派线程异常退出 | 调用方从通道断开得知。`shutdown` 等待其余线程停止，再按上表处理锁 |
 | 进程被终止 | 操作系统释放锁，下次启动按各库的恢复规则处理 |
 
 ## 9 日志

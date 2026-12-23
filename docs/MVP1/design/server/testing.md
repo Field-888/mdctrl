@@ -75,22 +75,22 @@ CI 默认浅克隆，取不到该提交。联网获取或改 CI 配置都不属�
 | --- | --- | --- | --- | --- |
 | A-01 | I | 启动不等待初扫 | 初扫用屏障暂停，调用 `start_embedded` | 返回 Handshaking 的 client，握手成功，`document.list` 的 `scan_complete` 为 `false` |
 | A-02 | I | 启动失败与降级 | 按[启动顺序](assembly.md#31-顺序)在 11 个步骤分别注入故障 | 致命故障返回对应错误并逆序回收，已取得的锁立即释放。日志不可写、历史暂时拒写、索引不可用或监听失败时仍可握手和阅读，验证各自降级行为，关闭后可重新取得锁 |
-| A-03 | C | 目录一致 | 比较描述符、路由和 Bus 注册。再分别移除一项 | 正常时为 12 个服务原语，缺项时启动失败 |
+| A-03 | C | 目录一致 | 比较服务原语的描述符、路由和 Bus 注册，再比较目录、`runtime.catalog` 与 `Welcome.primitives`。随后分别移除一项 | 三方均为 12 个服务原语，目录为 21 个且三处 ID 相同，缺项时启动失败。控制原语送入 `dispatch` 时返回 `protocol.unsupported_primitive` |
 | A-04 | U | 命名空间边界 | 注册其他命名空间的命令和查询，再由同一服务重复订阅同一 topic | 前两者返回 `NamespaceConflict`，重复订阅返回 `DuplicateEvent` |
 | A-05 | U | 跨服务事件订阅 | 两个不同服务依次订阅同一 `document.changed`，连续发布两次 | 每次发布都按注册顺序各投递一次，处理器不等待其他线程、不递归分派 |
 | A-06 | U | 慢消费者 | 工作队列填满后继续分派；另对同一批路径重复提交 10 万次，并让后续任务超过 8192 条 | 分派线程不阻塞，队列有空位后按序补发。待发区按键合并，长度不超过[规定上限](assembly.md#4-线程与通道)，超限后登记一次完整对账 |
 | A-07 | U | 取消与超时 | 等待路径的请求分别被取消和到期；另让 Job 命令在到期后才被处理 | 返回 `runtime.cancelled` 与 `runtime.timeout`，`ReplySink` 各回调一次，等待表清空。到期的 Job 命令不登记任务 |
 | A-08 | Q | SQL 中断 | 长查询运行中到期 | 查询被中断，返回 `runtime.timeout`，连接可继续使用 |
 | A-09 | I | 正常关闭 | 扫描、解析、重建进行中调用 `shutdown`，分别先关闭 client 和保留 client | 两种次序都在 30 s 内返回，`server.json` 已删除，可立即重新启动。保留的 client 收到 `runtime.session_closing`，之后关闭它返回成功 |
-| A-10 | I | 关闭超时 | 让一个假工作线程不响应 | 返回 `internal` 并列出线程名，同一进程内再次启动得到 `workspace.locked`，随后的 `Drop` 不再次等待 |
-| A-11 | I | `Drop` 兜底 | 不调用 `shutdown` 直接丢弃句柄；另在 `shutdown` 返回后观察 `Drop` | 前者锁已释放，后者关闭流程只执行一次 |
+| A-10 | I | 关闭失败与锁 | 甲：让一个假工作线程不响应。乙：线程全部退出，但令 `server.json` 无法删除 | 都返回 `internal`。甲的详情列出线程名，同一进程内再次启动得到 `workspace.locked`，进程退出后另一进程可以启动，随后的 `Drop` 不再次等待。乙的详情给出失败步骤，锁已释放，立即重新启动成功 |
+| A-11 | I | `Drop` 兜底 | 不调用 `shutdown` 直接丢弃句柄，分别在正常与 A-10 的两种环境下执行；另在 `shutdown` 返回后观察 `Drop` | 锁的结果与 `shutdown` 相同，错误只写入日志。`shutdown` 之后的 `Drop` 不重复执行关闭流程 |
 | A-12 | I | 处理器 panic | 注入一次查询 panic | 该请求返回 `internal`，之后的请求正常 |
 | A-13 | U | 错误投影 | 遍历全部错误码 | `code`、`retryable`、`related` 与协议一致，不含绝对路径 |
 | A-14 | F | 日志 | 写入含密钥样式文本与绝对路径的字段，并模拟磁盘写满 | 已脱敏，按大小轮转，写满不影响服务 |
 | A-15 | I | 会话关闭 | 存在等待请求和手动 Job 时，分别关闭 client 和直接丢弃 client | 两者取消，server 继续持锁，另一进程启动得到 `workspace.locked`，自动索引任务继续。随后 `shutdown` 成功并释放锁 |
 | A-16 | C | 时间转换 | 对 `-1`、`0`、`1` 毫秒、闰日和有效范围的两端做双向转换，另测两端各越界 1 ms 及非法文本 | 毫秒值往返不变，wire 字符串为 UTC 毫秒格式，非法输入返回错误 |
 | A-17 | I | 只读检查模式 | 以 `Inspect` 启动，环境依次为：未初始化、只有 `mdctrl.toml`、没有索引库、索引库损坏、存在切换记录、存在待补历史 | 前两者返回 `workspace.not_initialized` 且目录内容不变。其余环境握手成功，两个状态原语返回[规定结果](assembly.md#33-只读检查模式)。关闭后除锁文件、日志和 SQLite 的 `-shm`、`-wal` 外，工作区所有文件的字节与启动前相同，没有 `history.db` 或 `index.db` 被创建 |
-| A-18 | I | 检查模式的目录 | 在 `Inspect` 会话中读取目录，再调用其余 10 个服务原语 | 目录只含两个服务原语，其余返回 `protocol.unsupported_primitive`，没有历史、索引与解析线程 |
+| A-18 | I | 检查模式的目录 | 在 `Inspect` 会话中读取目录，逐个调用 9 个控制原语和 12 个服务原语；另以 `document.view` 为必需原语握手 | 目录恰好含 9 个控制原语与 `workspace.status`、`index.status`，与 `Welcome.primitives` 相同。控制原语按各自语义处理，其余 10 个服务原语与该次握手返回 `protocol.unsupported_primitive`。没有历史、索引与解析线程 |
 
 ### 3.2 W 组：工作区
 
@@ -258,7 +258,7 @@ CI 默认浅克隆，取不到该提交。联网获取或改 CI 配置都不属�
 | E-01 | C | DTO 往返 | 12 个服务原语的请求、回复和错误经 `codec` 编解码 | 内容不变，枚举为 `snake_case` |
 | E-02 | C | 事件完整 | 逐项触发[事件表](interfaces.md#32-事件) | topic、scope 与 payload 正确，没有绝对路径 |
 | E-03 | C | Job 次序与订阅竞态 | 分别让任务在 `Accepted` 送达前、送达后订阅建立前、订阅建立后完成 | 三种情形 client 都先收到 `Accepted`，`finish` 只有一次。订阅建立后查询 `runtime.job.status` 都能得到终态，之后到达的较旧事件不改变终态 |
-| E-04 | C | 授权 | 以非 User 主体调用 12 个原语 | `index.update` 与 `index.rebuild` 被拒绝，其余按协议处理 |
+| E-04 | C | 授权 | 分别以 User 和其他主体调用 12 个服务原语 | User 全部进入 `dispatch`，其他主体全部返回 `permission.denied` 且不进入 `dispatch` |
 | E-05 | C | 宽度规则 | 用 render 的宽度夹具在 120、100、80、60、40 列比较 `display_width` 与 TUI 栅格化 | 全部一致，覆盖 F5，ZWJ 序列按整个字素簇占 2 列 |
 | E-06 | E | CLI 流程 | 依次执行 `init`、`status`、`search`、`find`、`open` | `status` 不创建索引库与历史库，索引为 `missing`。随后的 `search` 等待首次建库后返回结果。各命令成功时退出码为 0 |
 | E-07 | E | 争锁提示 | `open` 运行时再执行 `search` | 显示工作区已被占用，不等待 |

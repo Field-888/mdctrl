@@ -143,12 +143,13 @@ crates/mdctrl-server/src/
 | 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | [`index.md`](index.md) |
 | 中文检索首选 `libsimple` 的 `simple` 分词器，不带词典，由 server 生成查询表达式 | 以逐字短语匹配支持两字词与词内子串，构建和召回效果由 SV-09 验证 | [中文检索验证方案](search-links.md#6-中文检索验证方案) |
 | frontmatter 的字段坐标由索引模块从原始文本抽取并核验 | render 只提供整段 `frontmatter_span`，按字符串首次出现猜坐标会出错 | [`search-links.md`](search-links.md) |
-
 | `ServerHandle` 是工作区锁的唯一所有者，关闭 client 不影响 server | 会话与进程级资源的生命周期分开，任何退出路径都只释放一次锁 | [关闭](assembly.md#8-关闭) |
 | `mdctrl status` 使用只读检查模式 | 查看状态不应建库、补全工作区或补记历史 | [只读检查模式](assembly.md#33-只读检查模式) |
 | `launch_seq` 表示一次进程运行，重连沿用原值 | 提交结果不明时才能用原来的键核验，不会重复记录 | [启动序号与重连](history.md#31-启动序号与重连) |
 | 检索片段从索引保存的源码中原样截取 | client 只凭协议字段就能准确换算高亮，代价是索引库约增加一份源码 | [片段与高亮](search-links.md#33-片段与高亮) |
-| 文件树读取整体替换的列表，`scan_updated_at` 严格递增 | 初扫期间分页可以收敛，同毫秒更新和时钟回拨时仍能区分清单 | [清单与状态](workspace.md#8-已发布清单与状态) |
+| 索引路径只有内容、标记与缺口都与目标一致才算完成 | 只比较指纹会留下过期标记和覆盖缺口，增量与重建需要同一标准 | [完成判定](index.md#44-路径的完成判定) |
+| 能否释放锁只看写入线程是否全部退出 | 清理失败不影响数据安全，线程仍在运行时释放锁则可能出现两个写入者 | [超时与异常](assembly.md#82-超时与异常) |
+| 文件树读取整体替换的列表，`scan_updated_at` 严格递增 | 初扫期间分页可以收敛，同毫秒更新和时钟回拨时仍能区分清单与先后 | [清单与状态](workspace.md#8-已发布清单与状态) |
 
 ### 5.1 待确认的接口补充
 
@@ -156,9 +157,9 @@ crates/mdctrl-server/src/
 
 | 补充 | 影响范围 | 设计位置 |
 | --- | --- | --- |
-| `ServerOptions.mode` 与 `StartupMode` | server 公共 API，CLI 的 `status` | [`assembly.md`](assembly.md#33-只读检查模式) |
+| `ServerOptions.mode` 与 `StartupMode`；`Inspect` 的目录为 9 个控制原语加 2 个服务原语 | server 公共 API 与 `Catalog`、`Welcome.primitives` 的内容，CLI 的 `status` | [`assembly.md`](assembly.md#33-只读检查模式) |
 | 从 crate 根导出 `ServerMessage`、`ClientError` | server 公共 API，CLI | [`interfaces.md`](interfaces.md#21-cli-使用的公共入口) |
-| 前缀字段类型与 `validate_path_prefix`、`scan_updated_at` 严格递增、`SearchSnippet.text` 为源码切片 | protocol 类型与字段语义，由 foundation 阶段设计定义 | [`interfaces.md`](interfaces.md#41-foundation) |
+| 前缀字段类型与 `validate_path_prefix`、`scan_updated_at` 严格递增且同一次运行内可比较先后、文本字段保留原文并由 client 处理控制字符、`SearchSnippet.text` 为源码切片 | protocol 类型与字段语义，由 foundation 阶段设计定义 | [`interfaces.md`](interfaces.md#41-foundation) |
 
 ## 6 依赖选型与引入顺序
 

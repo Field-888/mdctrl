@@ -38,7 +38,7 @@
 | `init_workspace`：创建或补全工作区 | `InitOptions` | `InitReport`；`workspace.*`、`path.rejected` | 会话前调用，返回时已释放锁 | 已确认（[#18](https://github.com/Field-888/mdctrl/issues/18)），字段见[公共入口](assembly.md#2-公共入口) |
 | `start_embedded`：启动服务 | `ServerOptions` | `ServerHandle` 与处于 Handshaking 的 `EmbeddedClient`；`workspace.*` | 不等待初扫与索引。`Full` 按[状态表](workspace.md#32-启动时的状态判断)补全，`Inspect` 要求工作区已初始化 | 已确认，同上 |
 | `StartupMode`：选择完整启动或只读检查 | `ServerOptions.mode` | — | `Inspect` 不建库、不补全、不补记，见[只读检查模式](assembly.md#33-只读检查模式) | 新增公共类型，待跨模块确认 |
-| `ServerHandle::shutdown`：关闭服务 | 无 | 成功时锁已释放；超时返回 `internal` | 按值消费句柄，`Drop` 执行同一流程且不会重复执行 | 已确认，同上 |
+| `ServerHandle::shutdown`：关闭服务 | 无 | 线程全部退出时锁已释放，清理失败仍返回 `internal`；线程超时返回 `internal`，锁保留到进程退出，见[超时与异常](assembly.md#82-超时与异常) | 按值消费句柄，`Drop` 执行同一流程且不会重复执行 | 已确认，同上 |
 | `EmbeddedClient`：会话客户端 | 由 transport 定义 | 由 transport 定义 | 关闭它只结束会话，不停止 server，不释放锁 | 已确认由 transport 实现、crate 根导出 |
 | `ServerMessage`、`ClientError`：client 收到的消息与本地错误 | 由 transport 定义 | — | `EmbeddedClient` 的公共方法使用它们，必须能在 crate 外命名 | 新增导出，待跨模块确认 |
 | `report_to_error_info`：错误投影 | `ErrorReport` | `ErrorInfo` | 按值接收报告，无状态 | server 负责投影已确认。签名沿用 clients 草案，公共 API 定稿前由双方确认 |
@@ -55,7 +55,7 @@
 | `ServerCore::cancel`：取消请求 | transport | 尽力而为，最终结果仍经 `ReplySink` 返回 | 内部 |
 | `ServerCore::close_session`：会话结束 | transport | 取消该会话的等待请求与 Job | 内部 |
 | `ServerCore::attach_events`：接入事件 | transport | 启动时调用一次。`EventSink::publish` 不得阻塞或回调 `ServerCore` | 内部 |
-| `ServerCore::catalog`：原语目录 | transport、policy | 启动后不变，包含控制原语与 12 个服务原语 | 内部 |
+| `ServerCore::catalog`：原语目录 | transport、policy | 启动后不变。包含 9 个控制原语与本次启动可用的服务原语，`Full` 为 12 个，`Inspect` 为 2 个。transport 用它填写 `Welcome.primitives` | 内部 |
 | `ServerCore::workspace_info`、`limits` | transport | 填写 `Welcome` | 内部 |
 | `ServerCore::next_job_id` | transport | JobId 由同一来源分配，自动索引任务不会与会话 Job 重号 | 内部 |
 | `JobTicket`、`JobSink`：Job 进度与终态 | transport | 见下文 | 内部 |
@@ -142,8 +142,8 @@ pub(crate) enum JobOutcome {
 
 | 检查 | 时机 | 结果 |
 | --- | --- | --- |
-| 描述符、路由、Bus 注册三方一致 | 启动时 | 不一致则启动失败 |
-| 描述符 `policy` 与授权结果一致 | 契约测试 | 12 个服务原语对 User 全部允许，`index.update` 与 `index.rebuild` 对非 User 主体拒绝 |
+| 服务原语的描述符、路由、Bus 注册三方一致 | 启动时 | 不一致则启动失败。控制原语不参与，见[原语目录](assembly.md#64-原语目录与路由) |
+| 描述符 `policy` 与授权结果一致 | 契约测试 | MVP1 的描述符都只允许 User。12 个服务原语对 User 全部允许，对其他主体全部返回 `permission.denied` |
 | `Execution::Job` 的原语都带 `JobTicket` | 分派时 | 缺失返回 `internal` |
 | 描述符声明的事件都有发布点 | 契约测试 | 按 3.2 节逐项触发 |
 
@@ -201,7 +201,7 @@ impl TransportHandle {
 | 服务端请求超时 | server 分派线程 | `timeout_ms`，默认 30 s，上限 300 s | `Ok(reply)`，错误码 `runtime.timeout` |
 | client 本地等待 | `EmbeddedClient::request_wait` | 由调用方给出，应大于服务端超时 | `Err(ClientError::Timeout)` |
 | CLI 命令总时限 | CLI | 由 clients 设计规定，每次请求按剩余时间换算前两项 | 退出码 4 |
-| 关闭上限 | `ServerHandle::shutdown` | 30 s，单独计算 | `internal`，锁保留到进程退出 |
+| 关闭上限 | `ServerHandle::shutdown` | 30 s，单独计算 | `internal`，有线程未退出，锁保留到进程退出 |
 
 两种请求超时由 P2 的返回值区分。服务端返回 `runtime.timeout` 时保留完整的 `Ok(reply)`，调用方可读取 `error()` 和 `warnings()`。本地等待到期或通道断开且未收到合法回复时，返回 `Err(ClientError)`。CLI 保留服务端的错误与警告。本地等待超时时，CLI 将 `ClientError::Timeout` 映射为 `runtime.timeout`，设置 `retryable=true` 和 `details.origin="client_wait"`，退出码为 4。警告不改变退出码。
 
