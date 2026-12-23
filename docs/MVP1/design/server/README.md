@@ -1,6 +1,6 @@
 # MVP1 server 阶段设计
 
-> 文档状态：已确认 · 最后复核：2026-12-23
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > 在 MVP1 中实现 embedded server 的工作区、文档、视图、历史与索引，为“找—读—跳转”提供数据和状态。
 
@@ -37,7 +37,7 @@ mdctrl open        持锁、装配服务、开放握手，后台初扫          
 
 | 领域 | 实现内容 | 相对长期设计的取舍 |
 | --- | --- | --- |
-| 装配 | `init_workspace`、`start_embedded`、`ServerHandle::shutdown`，服务注册、后台线程、有序关闭 | 只有 embedded，不建立 IPC 端点 |
+| 装配 | `init_workspace`、`start_embedded`（完整启动与只读检查）、`ServerHandle::shutdown`，服务注册、后台线程、有序关闭 | 只有 embedded，不建立 IPC 端点 |
 | 工作区 | 根发现、幂等初始化、独占锁、配置读取与热加载、扫描、监听、轮询、路径安全 | 不提供 `workspace.config.get/set`，配置由用户直接编辑文件 |
 | 文档 | 受控读取、版本、发布、解析调度、模型与布局缓存，六个 `document.*` 查询 | 没有 ServerWrite 来源 |
 | 视图 | DocLayout 切片与 `View` 投影，链接分类，源码定位 | 媒体一律显示源码或替代文本，没有健康诊断输入 |
@@ -143,6 +143,22 @@ crates/mdctrl-server/src/
 | 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | [`index.md`](index.md) |
 | 中文检索首选 `libsimple` 的 `simple` 分词器，不带词典，由 server 生成查询表达式 | 以逐字短语匹配支持两字词与词内子串，构建和召回效果由 SV-09 验证 | [中文检索验证方案](search-links.md#6-中文检索验证方案) |
 | frontmatter 的字段坐标由索引模块从原始文本抽取并核验 | render 只提供整段 `frontmatter_span`，按字符串首次出现猜坐标会出错 | [`search-links.md`](search-links.md) |
+
+| `ServerHandle` 是工作区锁的唯一所有者，关闭 client 不影响 server | 会话与进程级资源的生命周期分开，任何退出路径都只释放一次锁 | [关闭](assembly.md#8-关闭) |
+| `mdctrl status` 使用只读检查模式 | 查看状态不应建库、补全工作区或补记历史 | [只读检查模式](assembly.md#33-只读检查模式) |
+| `launch_seq` 表示一次进程运行，重连沿用原值 | 提交结果不明时才能用原来的键核验，不会重复记录 | [启动序号与重连](history.md#31-启动序号与重连) |
+| 检索片段从索引保存的源码中原样截取 | client 只凭协议字段就能准确换算高亮，代价是索引库约增加一份源码 | [片段与高亮](search-links.md#33-片段与高亮) |
+| 文件树读取整体替换的列表，`scan_updated_at` 严格递增 | 初扫期间分页可以收敛，同毫秒更新和时钟回拨时仍能区分清单 | [清单与状态](workspace.md#8-已发布清单与状态) |
+
+### 5.1 待确认的接口补充
+
+以下内容涉及公共 API 或协议语义，已写入设计供评审，在对应任务开始编码前仍需跨模块确认。P1～P9 的结论不受影响。
+
+| 补充 | 影响范围 | 设计位置 |
+| --- | --- | --- |
+| `ServerOptions.mode` 与 `StartupMode` | server 公共 API，CLI 的 `status` | [`assembly.md`](assembly.md#33-只读检查模式) |
+| 从 crate 根导出 `ServerMessage`、`ClientError` | server 公共 API，CLI | [`interfaces.md`](interfaces.md#21-cli-使用的公共入口) |
+| 前缀字段类型与 `validate_path_prefix`、`scan_updated_at` 严格递增、`SearchSnippet.text` 为源码切片 | protocol 类型与字段语义，由 foundation 阶段设计定义 | [`interfaces.md`](interfaces.md#41-foundation) |
 
 ## 6 依赖选型与引入顺序
 

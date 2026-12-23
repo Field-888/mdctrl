@@ -1,6 +1,6 @@
 # 工作区、扫描与监听
 
-> 文档状态：已确认 · 最后复核：2026-12-23
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > 说明根发现、初始化、独占锁、配置、扫描、监听与受控读取，以及对外可见的文档清单。
 
@@ -82,7 +82,7 @@ impl WorkspaceLock {
 
 文件格式和原子写入沿用[长期设计](../../../crates/mdctrl-server/workspace.md#serverjson)。embedded 下它只有诊断作用：
 
-- `mode` 固定为 `embedded`，不写 `endpoint`。枚举值写 `snake_case`，与 #19 的结论一致。长期文档示例中的 PascalCase 以后另行修正。
+- `mode` 固定为 `embedded`，不写 `endpoint`。枚举值写 `snake_case`，与 #19 的结论一致。
 - 写入失败只记日志，不影响服务。
 - 争锁方最多读取 64 KiB。文件缺失、损坏或 `workspace_id` 与 `meta.toml` 不符时，返回不带持有者信息的 `workspace.locked`。
 - 它不证明谁持有锁，也不能用来判断锁是否失效。

@@ -1,6 +1,6 @@
 # 开发任务
 
-> 文档状态：已确认 · 最后复核：2026-12-23
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > 把 server 方向拆成可以独立实现、测试、提交和验收的任务，并给出建议顺序。
 
@@ -64,24 +64,26 @@ flowchart TB
 
 | 编号 | 名称 | 模块 | 前置 | 外部依赖 | 用例 |
 | --- | --- | --- | --- | --- | --- |
-| SV-01 | 契约与工具 | `dispatch`、`util` | — | protocol、core 类型，`sha2`、P6 | A-13、A-16 |
-| SV-02 | 根、锁、初始化与配置 | `workspace` | SV-01 | `toml` | W-01 到 W-06、W-21 |
-| SV-03 | 分派与装配 | `assembly` | SV-01、SV-02 | transport 入口、P4、P9 | A-01 到 A-12、A-15 |
+| SV-01 | 契约与工具 | `dispatch`、`util` | — | FD-01、FD-02、FD-04，`sha2`、P6 | A-13、A-16、E-01、E-04、E-14（内存替身） |
+| SV-02 | 根、锁、初始化与配置 | `workspace` | SV-01 | FD-04，`toml` | W-01 到 W-06、W-21、E-07 |
+| SV-03 | 分派与装配 | `assembly` | SV-01、SV-02 | FD-03、FD-07，clients 任务 2，P4、P9 | A-01 到 A-12、A-15、A-17（工作区部分）、A-18、E-12、E-14 |
 | SV-04 | 扫描与受控读取 | `workspace`、`document` | SV-02、SV-03 | `ignore` | W-07 到 W-14、D-20、W-22（读取） |
-| SV-05 | 观察、解析与缓存 | `model`、`assembly/pipeline.rs`、`document` | SV-04 | render 解析接口、P8 | D-01 到 D-05、D-08 到 D-18、D-21 |
-| SV-06 | View 装配与定位 | `view`、`workspace/link_target.rs` | SV-05 | render 布局接口、P8 | V-01 到 V-11、V-13、S-12、D-22、W-22（资源探测） |
-| SV-07 | 基础历史 | `history` | SV-05 | `rusqlite`、P3、P6 | H-01 到 H-05、H-13、H-15、D-06、D-19 |
-| SV-08 | 历史滞后与恢复 | `history` | SV-07 | — | H-06 到 H-12、H-14、D-07 |
+| SV-05 | 观察、解析与缓存 | `model`、`assembly/pipeline.rs`、`document` | SV-04 | FD-05、FD-08、FD-09，P8 | D-01 到 D-05、D-08 到 D-18、D-21 |
+| SV-06 | View 装配与定位 | `view`、`workspace/link_target.rs` | SV-05 | FD-10、FD-11、FD-12，P8 | V-01 到 V-11、V-13 到 V-15、S-12、S-20、D-22、W-22（资源探测）、E-05 |
+| SV-07 | 基础历史 | `history` | SV-05 | FD-06，`rusqlite`、P3、P6 | H-01 到 H-05、H-13、H-15、D-06、D-19 |
+| SV-08 | 历史滞后与恢复 | `history` | SV-07 | — | H-06 到 H-12、H-14、H-16、H-17、D-07 |
 | SV-09 | 中文检索微型验证 | 仓库外的临时工程 | — | `rusqlite`、`libsimple`（P1） | 步骤 1～4、步骤 6 的初测 |
-| SV-10 | 索引建库与抽取 | `index` | SV-05、SV-09 | `rusqlite`、已选分词器、P6 | I-01、I-02、I-17、S-06 |
-| SV-11 | 中文全文检索 | `index` | SV-10 | P5 | S-01 到 S-10、S-18（全文检索）、I-12、A-08 |
+| SV-10 | 索引建库与抽取 | `index` | SV-05、SV-09 | `rusqlite`、已选分词器、P6 | I-01、I-02、I-17、I-24、S-06、A-17（索引部分） |
+| SV-11 | 中文全文检索 | `index` | SV-10 | P5 | S-01 到 S-10、S-18（全文检索）、I-12、A-08、E-16 |
 | SV-12 | 文件名查找 | `index` | SV-10 | `nucleo-matcher`、P5 | S-11、S-18（文件名查找）、I-20 |
-| SV-13 | 链接图 | `index` | SV-06、SV-10 | — | S-13 到 S-17、I-21、W-22（索引） |
-| SV-14 | 监听、对账与轮询 | `workspace` | SV-04 | `notify`、P7 | W-15 到 W-20、W-23 |
-| SV-15 | 增量更新与索引任务 | `index` | SV-10、SV-13 | transport 的 Job 登记、P9 | I-03 到 I-08、I-14 到 I-16、I-22 |
-| SV-16 | 重建与切换 | `index` | SV-15 | — | I-09 到 I-11、I-13、I-18、I-19、V-12 |
+| SV-13 | 链接图 | `index` | SV-06、SV-10 | — | S-13 到 S-17、S-19、I-21、W-22（索引） |
+| SV-14 | 监听、对账与轮询 | `workspace` | SV-04 | clients 任务 3，`notify`、P7 | W-15 到 W-20、W-23、W-24、E-02（工作区与文档事件）、E-09、E-15 |
+| SV-15 | 增量更新与索引任务 | `index` | SV-10、SV-13 | clients 任务 3，P9 | I-03 到 I-08、I-14 到 I-16、I-22、I-25、E-02（索引事件）、E-03、E-13 |
+| SV-16 | 重建与切换 | `index` | SV-15 | — | I-09 到 I-11、I-13、I-18、I-19、I-23、V-12 |
 | SV-17 | 日志 | `logging` | SV-03 | `tracing`、`tracing-subscriber` | A-14 |
-| SV-18 | 故障恢复与端到端联调 | 全部 | 其余任务 | TUI、CLI、P2、P5、P7、P9 | E-01 到 E-13、S-18（三个原语联调） |
+| SV-18 | 故障恢复与端到端联调 | 全部 | 其余任务 | TUI、CLI、P2、P5、P7、P9 | E-06、E-08、E-10、E-11、S-18（三个原语联调），复测全部 E 组 |
+
+`FD-xx` 是 foundation 的开发任务编号，“clients 任务 N”对应 [clients 任务拆分](../clients/tasks.md#2-开发任务拆分)。SV-03 与 clients 任务 2 互相需要对方：两边都以 SV-01 固定的契约类型和内存替身先行开发，各自完成后再合并执行 E-14，因此不构成循环等待。E-09、E-13、E-16 的界面部分分别在 clients 任务 6、7、8 合并时执行，这些任务依赖相应的 server 任务，因此不列为 server 任务的前置条件；server 侧先用 `EmbeddedClient` 验证协议行为。
 
 ## 4 任务说明
 
@@ -102,7 +104,7 @@ flowchart TB
 ### SV-03 分派与装配
 
 - **目标**：`start_embedded` 到 `shutdown` 的完整生命周期。
-- **范围**：Bus 分派线程、跨服务事件直接订阅、原语目录核对、等待队列、线程登记、逆序回收和有序关闭。
+- **范围**：完整启动与只读检查两种模式、Bus 分派线程、跨服务事件直接订阅、原语目录核对、等待队列、线程登记、逆序回收和有序关闭。
 - **非目标**：会话、请求表和订阅，这些属于 transport。
 - **完成条件**：使用测试服务时，启动、取消、超时、关闭和失败回收全部通过，`workspace.status` 可以查询。
 
@@ -204,7 +206,7 @@ flowchart TB
 ### SV-18 故障恢复与端到端联调
 
 - **目标**：达到 MVP1 验收要求。
-- **范围**：跨模块故障组合、契约测试、四种宽度的端到端用例、中文检索完整报告、Ubuntu 24.04 LTS 复测。
+- **范围**：跨模块故障组合、四种宽度的端到端用例、中文检索完整报告、Ubuntu 24.04 LTS 复测。契约测试在前面的任务中已经通过，这里只复测，不首次执行。
 - **完成条件**：满足[完成标准](testing.md#52-完成标准)。
 
 ## 5 外部前置条件
@@ -220,6 +222,7 @@ flowchart TB
 | protocol 时间转换（P6） | SV-01、SV-07、SV-10 | 固定时钟与数据库整数夹具 |
 | 清单成员变化通知（P7） | SV-14、SV-18 | 先验证事件合并与清单快照，联调时核对文件树 |
 | render 解析、布局与缓存键（P8） | SV-05、SV-06 | 用固定模型验证状态机，接入时使用 render 的 `DocModelKey` 和 `DocLayoutKey` |
+| 路径前缀校验、只读检查模式、`ServerMessage` 与 `ClientError` 导出 | SV-02、SV-03、SV-04 | 按[接口约定](interfaces.md#21-cli-使用的公共入口)先以内部类型实现，确认后再公开 |
 | transport 入口、Job 登记与取消（P9） | SV-03、SV-15、SV-18 | 用内存替身实现 `EventSink` 与 `JobSink` |
 | TUI 与 CLI | SV-18 | 直接通过 `EmbeddedClient` 运行集成测试 |
 
