@@ -123,8 +123,11 @@ pub struct FileTreeState {
     pub expanded: BTreeSet<DirKey>,
     pub scan_complete: bool,
     pub scan_updated_at: Option<Timestamp>,
+    /// Largest `updated_at` seen in `workspace.scan_updated`.
+    pub latest_event: Option<Timestamp>,
     pub truncated: bool,                  // more than MAX_TREE_DOCUMENTS
     pub load: Option<TreeLoad>,
+    /// Load again even if no newer event was seen.
     pub refresh_pending: bool,
     pub error: Option<ErrorInfo>,
 }
@@ -169,15 +172,26 @@ pub struct TreeLoad {
 | 数量上限 | 最多载入 50 000 篇。超过时停止翻页，在树顶部提示总数，并建议用 `f` 查找 |
 | 取消 | 退出、断线或收到 `runtime.resync_required` 时取消在途请求。已过期的回复按 `RequestId` 丢弃 |
 
-server 端的列表每 250 ms 最多替换一次，扫描完成后不再变化，因此重试在扫描期间才可能发生，扫描结束后必然收敛，见[清单与状态](../server/workspace.md#8-已发布清单与状态)。
+server 端的列表每 250 ms 最多替换一次，只在文档变化时替换，因此重试主要发生在扫描期间，工作区停止变化后必然收敛，见[清单与状态](../server/workspace.md#8-已发布清单与状态)。
 
-刷新由 `workspace.scan_updated` 触发，它覆盖新增、删除、改名和忽略规则变化，包括文档总数不变的改名：
+刷新由 `workspace.scan_updated` 触发，它覆盖新增、删除、改名和忽略规则变化，包括文档总数不变的改名。同一次 server 运行内 `scan_updated_at` 严格递增，可以比较先后，但不表示变化发生的时间：
 
-- 没有加载在进行时立即开始；已有加载时只设置 `refresh_pending`。加载完成后，若其 `scan_updated_at` 不早于最近一次事件的 `updated_at`，清除该标记，否则再加载一次。
+- 收到事件时，`latest_event` 取它与 `updated_at` 的较大者。`latest_event` 大于已显示的 `scan_updated_at` 时需要刷新；不大于时说明显示的清单已经包含该变化，忽略事件。例如加载期间到达的事件，其变化可能已在取得的清单中。
+- 需要刷新且没有加载在进行时立即开始；已有加载时等它完成，再用新的 `scan_updated_at` 重新比较，仍然落后才再加载一次。
+- 收到 `runtime.resync_required` 时事件可能已丢失，设置 `refresh_pending`，无论比较结果如何都重新加载一次。
+- 事件值等于 `Timestamp` 上限时不再递增，一律视为有新变化，见[边界情况](../server/workspace.md#8-已发布清单与状态)。
 - `scan_complete = false` 期间两次加载的开始时间至少相隔 1 s，最后一次事件一定会被处理。
 - 每帧最多处理一页，构建和替换不影响输入。`scan_complete = false` 时在树顶部显示“扫描尚未完成”。
 
-替换时按 `TreeKey` 恢复展开和选中状态。选中项已不存在时，退到最近的上级目录。当前打开的文档若已从清单中消失，由文档窗格重新请求 View 后显示空态，不由文件树判断。`document.changed` 只针对当前文档，不用来刷新文件树；标题的变化随下一次 `workspace.scan_updated` 更新。
+替换时按 `TreeKey` 恢复展开和选中状态。选中项已不存在时，退到最近的上级目录。当前打开的文档若已从清单中消失，由文档窗格重新请求 View 后显示空态，不由文件树判断。
+只修改内容不会触发文件树刷新：
+
+| 变化 | 文件树 |
+| --- | --- |
+| 当前文档的正文 | 不变，不发送 `document.list` |
+| 当前文档的标题或状态 | `document.changed` 之后重新取得的元数据就地更新该节点，不发送 `document.list` |
+| 其他文档的标题或状态 | 没有通知，随下一次因成员变化或重新同步而进行的加载更新，不保证时限 |
+| 新增、删除、改名、忽略规则 | 由 `workspace.scan_updated` 触发重新加载 |
 
 50 000 篇、每页 1000 项时共 50 次顺序请求。每项以约 200 字节估算，树与加载中的副本合计约 20 MB，实际数值在实现后测量。
 
@@ -250,7 +264,6 @@ pub enum SearchKind {
     FullText,
 }
 
-
 pub enum SearchResponse {
     Query(SearchQueryReply),
     Find(SearchFindReply),
@@ -286,8 +299,9 @@ pub enum SearchResponse {
 - server 返回的 `View.viewport.start_line` 是包含命中的实际视口，TUI 保存并在文档
   面板打开，保留搜索会话与选中项以便返回；高亮前按[跳转后的核对](#62-跳转后的核对)确认；
 - `snippet.text` 是 `source_span` 对应源码的原样切片，可能含有 Markdown 标记。显示时
-  从 `source_span.start` 起逐个标量推进行列，把 `highlights` 换算为片段内的位置，再扩展到
-  完整的字素簇；换行显示为空格，过长时在字素簇边界截断并加 `…`；
+  从 `source_span.start` 起逐个标量推进行列，把 `highlights` 换算为片段内的位置，再按
+  [不可信文本的显示](tui-rendering.md#44-不可信文本的显示)替换控制字符、扩展到完整的字素簇并截断。
+  片段可能含有 ESC、C1 或双向控制符，不能直接写入终端；
 - 结果按 `IndexVersion` 标记；`index.updated` 后丢弃旧结果并重新查询；`PageInfo`
   游标/页大小受 `limits.max_results` 约束；不跨版本拼接分页结果；
 - 中文两字与多字查询均直接交给 server；TUI 不做词边界假设或客户端模糊匹配；
@@ -337,7 +351,7 @@ pub enum JumpTarget {
 | --- | --- |
 | `Document` | 打开 `resolved_path`，带 `anchor` 时按上条规则定位 |
 | `Resource` | 在状态栏显示目标路径，提示终端内不支持打开。图片和其他文件不是 Markdown 文档，请求 `document.view` 会得到 `path.rejected` |
-| `External` | 在状态栏显示完整地址，供用户自行复制。不访问网络，不启动外部程序 |
+| `External` | 在状态栏显示替换控制字符后的完整地址，供用户自行复制。不访问网络，不启动外部程序，不输出 OSC 8 超链接 |
 | `Unresolved` | 提示目标不存在 |
 
 - 跳转使用 `source_span` 时 `source_position` 必须为 `None`（协议约束，二者互斥）；
@@ -352,21 +366,47 @@ pub enum JumpTarget {
 | 来源 | 请求方式 | 收到 View 后 |
 | --- | --- | --- |
 | 大纲、锚点 | `exact`，带 `DocumentOutline.version` | 直接显示。返回 `document.version_mismatch` 时重新取大纲，按 `anchor` 再定位一次，仍失败则以 `latest` 打开文档起点 |
-| 检索命中 | `latest` | 取出 `highlights` 对应的片段文字，与 View 中同一区间的文字比较 |
+| 检索命中 | `latest` | 以 `SearchSnippet` 的原文为依据，按下面的规则核对 `highlights` 覆盖的片段 |
 | 反链 | `latest` | 检查该区间内的片段是否带有链接，且 `resolved_path` 为跳转前的文档 |
 
 ```rust
 pub enum JumpCheck {
     None,
-    /// Highlighted source text taken from the search snippet.
-    Text(Vec<(SourceSpan, String)>),
+    /// The whole snippet: decoded spans need the source around the hit.
+    Snippet { snippet: SearchSnippet },
     LinkTo(DocumentPath),
+}
+
+pub enum JumpVerdict {
+    Match,
+    Mismatch,
+    Unknown,
 }
 ```
 
-- 核对一致时显示高亮。不一致时保留 server 给出的视口，不显示高亮，提示“位置可能已变化”，并在 `index.updated` 后刷新来源列表。不在 client 搜索正文来猜测新位置。
-- 区间落在解码过的片段（如实体）时，该片段不能逐字比较，只要源码区间相交就视为一致。
-- 命中位于元数据时正文没有对应文字：返回的 `start_line` 为 0，且命中区间早于视口中第一个带源码区间的片段，或者文档没有布局行。此时不显示“位置可能已变化”，而是把上下文窗格切到元数据页签并提示命中所在的键；窄布局下只提示按 `m` 查看。
+**检索命中的核对**。对视口中每个与 `highlights` 相交的 `Span`，从 `snippet.text` 取出相同坐标的原文，再与 `Span.text` 比较：
+
+| `Span` 的情形 | 比较方法 | 结果 |
+| --- | --- | --- |
+| 逐字片段，即 `source_span` 在同一源码行且列数等于标量数 | 取命中覆盖的部分，两侧都替换控制字符，并把 Tab 视为空格，再逐标量比较 | 相同为 `Match`，否则 `Mismatch` |
+| 单元片段，如实体、转义、Tab、行结束符 | 取该片段 `source_span` 覆盖的全部原文，按下面的规则解码后与 `Span.text` 比较 | 相同为 `Match`，不同为 `Mismatch`，不能解码为 `Unknown` |
+| 所需的原文超出 `snippet.source_span` | 没有依据 | `Unknown` |
+
+解码只覆盖不需要额外数据的写法：反斜杠加 ASCII 标点取该标点；十进制与十六进制数字实体取对应字符；`&amp;`、`&lt;`、`&gt;`、`&quot;`、`&apos;`、`&nbsp;` 取对应字符；Tab 对应一个或多个空格；以行结束符开头的单元对应一个空格；其余标量保持不变，最后替换控制字符。原文含有其他命名实体时为 `Unknown`，不为此引入完整的实体表。
+
+汇总时，任一片段为 `Mismatch` 则整体为 `Mismatch`；否则任一片段为 `Unknown`，或没有任何片段与命中相交，则为 `Unknown`；其余为 `Match`。只核对视口内可见的片段，命中的其余部分滚动进入视口时再核对，未确认的部分不显示高亮。
+
+| 结果 | 行为 |
+| --- | --- |
+| `Match` | 显示高亮 |
+| `Mismatch` | 保留 server 给出的视口，不显示高亮，提示“位置可能已变化” |
+| `Unknown` | 同上，提示“无法确认命中位置” |
+
+后两种情况都在 `index.updated` 后刷新来源列表，不在 client 搜索正文来猜测新位置。例如索引时原文为 `a &amp; b`，之后改成 `a &lt; b`：区间与列数完全相同，但原文解码得到 `&`，View 显示 `<`，结果为 `Mismatch`。
+
+核对只能证明该处显示的正是命中的文字，不能证明文档没有改动。文档改动后，同一坐标恰好又是相同文字时仍会高亮，这对用户没有误导。
+
+**元数据命中**。命中位于 frontmatter 时正文没有对应文字。同时满足下列条件时按元数据处理，优先于上面的汇总：返回的 `start_line` 为 0；命中区间早于视口中第一个带源码区间的片段，或者文档没有布局行；随后取得的 `DocumentMetadata.frontmatter` 不为空。此时把上下文窗格切到元数据页签，提示“命中位于元数据”，窄布局下提示按 `m` 查看。索引可能落后，因此只指出位置，不声称片段中的键仍然存在。`frontmatter` 为空时按 `Mismatch` 处理。
 
 ## 7 索引更新、重建与 Job 状态
 
@@ -466,20 +506,27 @@ pub struct IndexTaskView {
 - 健康入口：`H` 打开占位覆盖层，显示“健康检查将在 MVP2 提供”，不发送
   `health.check`。
 - 所有外部文本（文档、路径、搜索结果、错误消息）按不可信内容处理，不直接拼接为终端
-  控制序列或命令；终端输出只通过栅格化器写入。
+  控制序列或命令；先按[不可信文本的显示](tui-rendering.md#44-不可信文本的显示)替换控制字符，
+  终端输出只通过栅格化器写入。
 
 ## 9 测试重点
 
 - 文件树：分页、扫描覆盖不完整、展开/折叠不发送请求、刷新后保持选择、删除当前文档、
   数量不变的改名触发刷新、`scan_updated_at` 变化重置分页、连续变化 3 次后停止重试并
-  在 1 s 后恢复、超过 50 000 篇的提示、加载期间输入响应；
+  在 1 s 后恢复、超过 50 000 篇的提示、加载期间输入响应；事件值小于、等于、大于已显示的
+  `scan_updated_at` 时分别忽略、忽略、刷新，加载期间到达的事件最多再触发一次加载；
+  `runtime.resync_required` 总是重新加载；只改正文或当前文档标题时没有 `document.list` 请求；
 - 阅读：滚动/翻页、缓存、`max_view_lines`、诊断标记、媒体降级文本；
 - 大纲/反链：定位跳转、索引缺失降级、`IndexVersion` 过期；
 - 键位：表中每一行；输入框接收 `/`、`[`、`q`、`n`；60 列与 40 列下 `o`/`b`/`m`/`1`/`3`
   打开覆盖层，`Esc` 与 `Ctrl+C` 只关闭一层；
 - 链接：同一行三个链接依次选中、折行链接算一个、视口边缘翻页、四种 `kind` 的行为；
-- 跳转核对：索引落后时命中与反链都不显示错误高亮；元数据命中切换页签；大纲版本失配后
-  重新定位；含实体与组合字符的高亮；
+- 跳转核对：索引落后时命中与反链都不显示错误高亮；元数据命中切换页签，frontmatter 已删除
+  时不切换；大纲版本失配后重新定位；含组合字符的高亮；实体与转义换成等长的其他实体、转义或
+  普通文字时为 `Mismatch`，未收录的命名实体与片段截断处为 `Unknown`，多个区间中一个不一致时
+  全部不高亮；
+- 显示安全：摘要、标题、路径、外部地址、元数据与错误消息含 ESC 序列、C1、双向控制符时，
+  `CellGrid` 中只出现 `U+FFFD`，摘要高亮不错位；
 - 搜索：去抖、过期响应丢弃、空结果/截断/错误、`highlights` 首个区间跳转、空
   `highlights` 从起点打开、`find` 无坐标行为、`index.pinyin_unsupported` 警告不影响结果；
 - 导航栈：压栈/后退/前进、失败不压栈、锚点解析、版本变化后的行为；

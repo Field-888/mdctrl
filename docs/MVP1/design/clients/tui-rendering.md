@@ -210,7 +210,7 @@ mark dirty rows; convert CellGrid to ratatui Buffer / backend output
 - 脏行 diff 只跳过未变化行；resize、主题切换、CellGrid 重建时全量重绘；
 - 所有“本地 UI 文本”（标题、状态栏、按钮、帮助、错误）由 client 自己按
   `unicode-width`/字素簇断行或截断，截断在字素簇边界并追加 `…`；不与文档 View 的
-  断行规则混用。
+  断行规则混用。其中来自外部的内容先按[第 4.4 节](#44-不可信文本的显示)处理。
 
 ### 4.3 源码区间到单元格的映射
 
@@ -236,6 +236,47 @@ fn covered_range(span: &Span, target: &SourceSpan) -> Option<Range<usize>>;
 第 2 步的判断依赖 render 的切分规则：片段要么与源码逐个标量相同，要么恰好是一个转换单元，server 投影时不合并片段，见 [server 视图设计](../server/view.md#43-各类跳转)。没有遵守该规则的文本不能这样判断。`SearchSnippet` 不使用此函数，它的 `text` 就是源码切片，直接从 `source_span.start` 推进行列。
 
 高亮跨越强调标记时会得到多个区间，逐个处理，标记本身不在 View 中，因此显示为连续的文字。
+
+`covered_range` 只负责坐标换算，不判断内容是否仍与检索时相同。区间相交而文字已改变时它同样返回结果，因此检索命中必须先通过[跳转后的核对](tui-interaction.md#62-跳转后的核对)，再把区间交给 `RenderInput.highlights`。
+
+### 4.4 不可信文本的显示
+
+文档、文件名和错误消息都可能含有终端控制字符。protocol 按原文传递它们，只有 `Span.text` 已由 server 布局时替换。其余文本由 client 在显示前替换，规则与 render 相同：
+
+| 字符 | 显示为 |
+| --- | --- |
+| C0（`U+0000`～`U+001F`，不含 Tab、LF 与 CR LF）、孤立的 CR、`U+007F`、C1（`U+0080`～`U+009F`） | 每个标量一个 `U+FFFD` |
+| 双向嵌入、覆盖与隔离控制符（`U+202A`～`U+202E`、`U+2066`～`U+2069`） | 每个标量一个 `U+FFFD` |
+| LF、CR LF、`U+2028`、`U+2029` | 一个空格，CR LF 合为一个 |
+| Tab | 展开到 4 列的下一个 tab stop |
+
+适用范围是全部未经布局的外部文本：
+
+| 来源 | 显示位置 |
+| --- | --- |
+| `DocumentPath`、目录名、`title` | 文件树、状态栏、搜索与查找结果、反链、导航提示 |
+| `SearchSnippet.text` | 搜索结果摘要 |
+| `DocumentMetadata` 的标签、`owner`、`frontmatter` 键与值 | 元数据页签 |
+| 大纲标题、`ViewLink` 与 `DocumentLink` 的目标，包括 `External` 地址 | 大纲、状态栏 |
+| `ErrorInfo.message` 与 `hint`、`Warning`、`ViewDiagnostic`、`last_error` | 提示、索引面板、空态 |
+| 用户输入与粘贴内容 | 输入框 |
+
+处理顺序固定，先后颠倒会使高亮错位或漏掉由组合产生的宽度变化：
+
+1. 以原文的标量为单位计算高亮标记；
+2. 按上表替换，标记随标量一起移动；
+3. 切分扩展字素簇，簇内任一标量带标记则整个簇高亮；
+4. 展开 Tab，计算每个字素簇的宽度；
+5. 在字素簇边界截断并加 `…`。
+
+```rust
+/// Replaces terminal control characters. Idempotent, never allocates for clean text.
+fn sanitize(text: &str) -> Cow<'_, str>;
+```
+
+只替换显示用的副本。打开文档、发送请求和比较路径都使用原文。栅格化写入 `Cell` 前对 `Span.text` 再执行一次相同的检查，正常情况下没有变化；一旦发现控制字符，说明 server 的输出不符合约定，替换后记录诊断。标题栏、OSC 等终端序列中不放入任何外部文本。
+
+`mdctrl-cli` 的人类可读输出使用同样的规则。两个 crate 各有一份小函数，与 render 共用同一组测试夹具来保证一致，不为此增加公共 API。
 
 ## 5 样式、主题与颜色降级
 
@@ -352,7 +393,7 @@ pub struct TerminalCapabilities {
 | 高度 | 正常、5 行边界、3 行极小、1 行 |
 | 颜色 | `TrueColor`、`Ansi256`、`Ansi16`、`Mono`；`NO_COLOR` |
 | 背景/主题 | 深色、浅色、未知、切换 |
-| 文本 | ASCII、中文、全角标点、emoji、组合字符、ZWJ、制表符 |
+| 文本 | ASCII、中文、全角标点、emoji、组合字符、ZWJ、制表符、ESC 序列、C1、双向控制符 |
 | 内容 | 段落、标题、列表、引用、代码块、表格、媒体降级文本、诊断 |
 | 终端 | 测试后端/无 TTY（CI）、Ubuntu-24.04 LTS 终端/tmux（手工） |
 
@@ -360,6 +401,6 @@ pub struct TerminalCapabilities {
 链接选中/跳转高亮、诊断标记、主题/颜色降级、索引进度提示。快照只比较 Cell Grid 稳定
 表示，不包含转义序列细节；`insta` 快照变更需在 PR 说明原因。
 
-宽度与映射另有属性测试：任意字符串经栅格化后，各单元格宽度之和等于 `display_width`；任意区间的 `covered_range` 都落在字素簇边界上。用例包含实体、转义、Tab、行内代码中的换行、组合字符、ZWJ 序列，以及跨强调标记的高亮。
+宽度与映射另有属性测试：任意字符串经栅格化后，各单元格宽度之和等于 `display_width`；任意区间的 `covered_range` 都落在字素簇边界上。用例包含实体、转义、Tab、行内代码中的换行、组合字符、ZWJ 序列，以及跨强调标记的高亮。`sanitize` 另测：任意字符串处理后不含第 4.4 节表中的字符，执行两次与一次相同；片段中高亮之前有控制字符时，高亮仍落在原来的文字上。
 
 测试层次与 CI 命令见 [ci-testing.md](ci-testing.md)。

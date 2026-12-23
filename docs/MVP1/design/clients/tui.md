@@ -50,6 +50,7 @@ crates/mdctrl-tui/src/
     grid.rs         Cell、CellGrid、脏行 diff
     style.rs        style_token + 修饰字段 → CellStyle
     width.rs        字素簇、宽度、截断与 CJK 规则
+    text.rs         外部文本的控制字符替换
   theme.rs          主题 token、颜色降级、OSC 11/NO_COLOR
   terminal.rs       crossterm 终端探测、raw/alternate screen、输入轮询
   testkit.rs        无 TTY 测试后端、事件脚本与快照辅助
@@ -358,7 +359,7 @@ struct Subscriptions {
 
 | 事件 | 客户端动作 |
 | --- | --- |
-| `document.changed` | 只会收到当前文档的事件：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/元数据；`history_state=lagged` 显示警告但不阻塞阅读。路径与当前文档不同的迟到事件直接忽略 |
+| `document.changed` | 只会收到当前文档的事件：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/元数据。元数据回复中的标题与状态就地更新文件树中的对应节点，不请求文件清单；`history_state=lagged` 显示警告但不阻塞阅读。路径与当前文档不同的迟到事件直接忽略 |
 | `workspace.scan_updated` | 重新读取文件清单，见[文件树的加载与刷新](tui-interaction.md#32-加载与刷新)；更新扫描覆盖提示，并查询一次 `index.status` |
 | `workspace.config_changed` | 刷新 `workspace.status` 缓存与状态栏提示；不修改本地主题/键位 |
 | `index.updated` | 查询 `index.status`；标记搜索结果/反链过期，按需重新查询。当前文档的正文不变，View 只在含有断链或跨文档锚点时重新请求 |
@@ -494,8 +495,8 @@ DocumentViewRequest {
 
 | 场景 | TUI 行为 | 退出/恢复 |
 | --- | --- | --- |
-| 后端断开 / `BackendMessage::Closed` | 保留当前画面并显示连接断开；停止新请求 | 退出 TUI，CLI 返回运行时错误 |
-| `runtime.session_closing` | 显示服务关闭提示，取消在途可取消请求 | 恢复终端并返回 `ServerClosed` |
+| 后端断开 / `BackendMessage::Closed` | 停止新请求，恢复终端后由 CLI 在 stderr 说明连接断开 | 返回 `ServerClosed`，CLI 映射 4 |
+| `runtime.session_closing` | 显示服务关闭提示，取消在途可取消请求 | 恢复终端并返回 `ServerClosed`，CLI 映射 4 |
 | `workspace.locked` / 工作区错误 | 启动阶段直接显示可操作提示（由 CLI 预检/启动返回） | 退出，CLI 映射 3 |
 | `document.not_found` / `unreadable` | 文档面板空态与路径提示；可返回树 | 继续运行 |
 | `document.version_mismatch` | exact 请求失败后按 `latest` 重取一次；再次失败则保留旧 View 并提示 | 继续运行 |
@@ -531,6 +532,7 @@ DocumentViewRequest {
 - 定期查询：只在条件成立时进行、不重叠，任务结束或滞后恢复后停止；
 - 警告/Job：`index.pinyin_unsupported` 提示不阻塞；自动任务仅 `index.status` 进度，手动
   Job 取消入口条件；
+- 请求槽：帧预算不足而回复积压时，新请求得到 `runtime.overloaded`，取走回复后重试成功；
 - 错误：每类错误码的降级与终端恢复；panic hook；无 TTY 测试后端。
 
 布局、栅格化、交互与 CI 测试分别见 [tui-rendering.md](tui-rendering.md)、

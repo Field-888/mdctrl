@@ -87,6 +87,8 @@ MVP1 必需原语见 [interfaces 原语表](#22-服务原语)。
 
 `document.list`、`search.query` 与 `search.find` 的路径前缀是字符串前缀，类型为 `Option<String>`：`docs` 同时匹配 `docs/a.md` 与 `docs-old/a.md`，`docs/` 只匹配目录 `docs`。client 发送前用 protocol 的 `validate_path_prefix` 校验，不自动补上或去掉末尾的 `/`，规范化规则见 [CLI 命令](cli.md#24-mdctrl-search-query)。
 
+回复中的文本字段保留原文，可能含有终端控制字符。client 在显示前统一替换，JSON 输出不替换，见[不可信文本的显示](tui-rendering.md#44-不可信文本的显示)。`document.list` 的 `scan_updated_at` 与 `workspace.scan_updated` 的 `updated_at` 在同一次 server 运行内可以比较先后，用法见[文件树的加载与刷新](tui-interaction.md#32-加载与刷新)。
+
 显式启用 `index.pinyin` 时，`search.query`、`search.find` 与 `workspace.status` 的成功回复可携带
 `index.pinyin_unsupported` 警告（常量由 protocol `domain::index::warnings` 导出）；服务端仍按原文匹配，clients 只按通用 warning 展示，不改变 `ok` 或退出码。
 
