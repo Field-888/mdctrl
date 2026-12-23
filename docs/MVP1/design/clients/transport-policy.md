@@ -155,9 +155,10 @@ struct Session {
    - `protocol` 为当前 `ProtocolVersion`；
    - `wire_schema_version` 为当前 wire 版本；
    - `client` 为 `ClientInfo { kind, name, version }`；
-   - `required_primitives` 为 MVP1 必需原语集（见 [interfaces.md](interfaces.md#2-mvp1-原语与事件清单)）；
-   - `optional_primitives` 为本阶段可降级的原语（如 `index.rebuild` 可列入 optional，
-     但 MVP1 TUI 需要它，默认放入 required）；
+   - `required_primitives` 为当前命令实际使用的原语，`open` 为 MVP1 全部服务原语，其余
+     命令见 [cli.md](cli.md#43-执行流程)。`status` 使用的只读检查模式只提供两个原语，多列
+     会导致握手失败；
+   - `optional_primitives` 为缺少时可以降级的原语，MVP1 默认为空；
    - `required_server_capabilities` / `optional_server_capabilities` 与
      `client_capabilities` 按协议声明；MVP1 默认集合为空，保留扩展位；
    - `terminal` 来自终端探测或 CLI 默认 `TerminalProfile`。
@@ -197,10 +198,10 @@ struct Session {
 | --- | --- | --- |
 | client 调用 `close` 或被丢弃 | 会话进入 `Closed`，清空请求表、订阅与待取队列，调用 `ServerCore::close_session` | 取消该会话的在途请求与手动 Job。自动任务继续，锁保留 |
 | `ServerHandle::shutdown` | `begin_drain`：进入 `Draining`，新请求返回 `runtime.session_closed`，发送 `runtime.session_closing`，尽力投递已完成的回复；`stop`：进入 `Closed` | 按[关闭顺序](../server/assembly.md#8-关闭)取消任务、等待线程并释放锁 |
-| 分派线程异常退出 | 在途请求以 `runtime.session_closed` 结束，随后投递 `Closed { reason }` | `shutdown` 等待其余线程后释放锁 |
+| 分派线程异常退出 | `EventSink` 随该线程析构，端点由此得知。在途请求由 server 的守卫以 `internal` 完成，随后投递 `Closed { reason }` | `shutdown` 等待其余线程后释放锁 |
 
 - `Closed` 只在 server 主动结束会话时投递一次，之后 `poll` 返回 `Err(ClientError::Disconnected)`。`stop` 执行后不再投递任何消息，直接返回 `Disconnected`。
-- `close` 是幂等的：会话已由 server 关闭时直接返回成功。
+- 会话已由 server 关闭时，`close` 直接返回成功。
 - 重新连接使用新的 `SessionId` 与 `RequestId` 命名空间，必须重新握手、重新订阅并读取快照。embedded 下一个 `ServerHandle` 只提供一个 client，不支持会话内重连。
 
 ## 5 请求、取消、超时与 Job
@@ -260,7 +261,7 @@ pub enum ClientError {
 | `poll` | 最多 `timeout` | 返回下一条消息。零超时即非阻塞，TUI 每帧以零超时或帧预算调用 |
 
 - 收到合法 `Response` 时 `request_wait` 一律返回 `Ok(Reply<T>)`，包括 `ok=false`、业务错误、`Reply.warnings` 与服务端 `runtime.timeout`；只有本地等待到期、会话断开或未取得合法回复时才返回 `Err(ClientError)`。
-- 本地等待到期时，`request_wait` 对该请求发送一次 `runtime.cancel`，之后到达的回复被丢弃。`ClientError::Timeout` 仅表示本地等待到期，不能与服务端 `Reply.error.code = runtime.timeout` 混同。本地等待应长于 `RequestMeta.timeout_ms`，使正常情况下由服务端给出超时回复。
+- 本地等待到期时，`request_wait` 对该请求发送一次 `runtime.cancel`，之后到达的回复由端点直接丢弃并释放请求槽。`ClientError::Timeout` 仅表示本地等待到期，不能与服务端 `Reply.error.code = runtime.timeout` 混同。本地等待应长于 `RequestMeta.timeout_ms`，使正常情况下由服务端给出超时回复。
 - 取消是尽力而为，最终以原请求响应或 Job 终态为准。
 - `Protocol` 保留 `code`、`retryable` 与 `details`，供 TUI/CLI 分层处理。
 - TUI 的 `Backend` 适配器对所有操作都使用 `request` 与 `poll`，使回复以统一方式到达事件循环。
@@ -321,7 +322,6 @@ enum JobState { Queued, Running, Cancelling, Succeeded, Failed, Cancelled }
 
 struct JobRecord {
     job_id: JobId,
-    session_id: SessionId,
     primitive: PrimitiveId,
     state: JobState,
     progress: JobProgress,

@@ -378,24 +378,6 @@ struct Subscriptions {
 事件不保证跨 scope 全序；同一 scope 内顺序由 server 保证。TUI 不根据事件时间戳推断
 新旧，而以 `DocumentVersion`、`IndexVersion`、`RequestId` 与 generation 判断。
 
-### 6.2 事件处理表
-
-| 事件 | 客户端动作 |
-| --- | --- |
-| `document.changed` | 若是当前文档：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/链接；`history_state=lagged` 显示警告但不阻塞阅读。若是其他路径：刷新文件树/当前搜索结果的过期标记 |
-| `workspace.scan_updated` | 可见路径集合变化（含数量不变的改名，250 ms 合并）后刷新文件树（`document.list`）、分页与扫描覆盖提示；不按文档数判断是否刷新 |
-| `workspace.config_changed` | 刷新 `workspace.status` 缓存与状态栏提示；不修改本地主题/键位 |
-| `index.updated` | 更新 `IndexStatus` 缓存；标记搜索结果/反链过期，按需重新查询；自动任务完成也通过此处收敛；更新 View 的行内诊断/链接可重新请求当前 View |
-| `index.failed` | 更新索引状态与 `last_error`；保留旧索引/旧结果，显示失败提示 |
-| `history.changed` | MVP1 不使用，忽略且不触发 UI 刷新 |
-| `runtime.job.*` | 仅更新本会话手动 Job 的进度、终态；`completed/failed/cancelled` 后查询 `index.status`，按结果刷新搜索/反链 |
-| `runtime.resync_required` | 按 scopes 重新查询：`workspace.status`、`index.status`、当前 View、文件树与当前手动 Job（自动任务由 `index.status` 收敛）；保留订阅关系，不重放旧事件 |
-| `runtime.session_closing` | 停止新请求，提示服务关闭，走终端恢复并返回 `ServerClosed` |
-| 未知 topic | 忽略并记录诊断，不影响已有状态 |
-
-事件不保证跨 scope 全序；同一 scope 内顺序由 server 保证。TUI 不根据事件时间戳推断
-新旧，而以 `DocumentVersion`、`IndexVersion`、`RequestId` 与 generation 判断。
-
 ### 6.3 失效刷新与竞态
 
 1. 事件到达只标记失效并安排请求，不在事件处理函数中绘制；

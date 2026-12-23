@@ -159,11 +159,11 @@ CLI 不自动补上末尾的 `/`，否则用户无法按文件名前缀过滤；
 deadline = 命令开始 + 30 s
 start_embedded(Full) → hello
 reply = 查询                                     // 总是先查询，有索引时立即得到结果
-loop while reply.error == index.unavailable:
+while reply.error == index.unavailable and remaining(deadline) > 500 ms:
     status = index.status
-    if status.state in {ready, stale}: reply = 查询；continue
-    if status.task is None: break                // 构建失败，不再等待
-    if remaining(deadline) <= 500 ms: break
+    if status.state in {ready, stale} or status.task is None:
+        reply = 查询                             // 建成后得到结果，失败时得到最新的错误
+        if status.task is None: break            // 没有任务，继续等待没有意义
     sleep(退避 100 → 200 → 400 → 500 ms，检查中断标志)
 if reply.ok && index.status.state == stale:      // 已有索引，但尚未与文件核对
     wait_ready(min(2 s, remaining(deadline)))
