@@ -411,7 +411,7 @@ pub fn validate_path_prefix(prefix: &str) -> Result<(), ValidationError>;
 
 空串直接通过；非空前缀去掉至多一个末尾 `/` 后，其余部分必须满足 `DocumentPath` 的词法规则，因此 `/docs`、`docs//`、`../docs`、`.git/` 都不合法。DTO 的 `Validate` 不检查前缀，否则失败会被归为 `protocol.invalid_message`；server 在处理请求时调用该函数，并把失败投影为 `path.rejected`。CLI 使用同一函数在发送前快速失败。
 
-`DocumentListReply` 包含 `documents`、`page`、`scan_complete` 与 `scan_updated_at`。`scan_updated_at` 标识本页取自哪一份清单：同一 server 生命周期内，清单成员或扫描摘要每次对外更新都取严格更大的时间值。它通常等于更新时刻的 UTC 毫秒；同一毫秒内再次更新或系统时钟回拨时，取上一次的值加 1 ms，因此可能短暂领先于系统时钟。client 可以这样使用它：
+`DocumentListReply` 包含 `documents`、`page`、`scan_complete` 与 `scan_updated_at`。`scan_updated_at` 标识本页取自哪一份清单：同一 server 生命周期内，清单成员、文档摘要或扫描摘要每次对外更新都取严格更大的时间值。它通常等于更新时刻的 UTC 毫秒；同一毫秒内再次更新或系统时钟回拨时，取上一次的值加 1 ms，因此可能短暂领先于系统时钟。client 可以这样使用它：
 
 | 用法 | 是否允许 | 含义 |
 | --- | --- | --- |
@@ -421,6 +421,8 @@ pub fn validate_path_prefix(prefix: &str) -> Result<(), ValidationError>;
 | 当作变化发生的时间 | 不允许 | 只用于排序，界面不得把它显示为修改时间 |
 
 比较先后时使用 `Timestamp::unix_millis`；规范化字符串定长且统一为 UTC，按字节比较的结果与之相同。
+
+上限 `9999-12-31T23:59:59.999Z` 仍是有效版本，只能分配给一份清单。若下一次更新已无更大的可表示值，server 不得复用该值或回绕。此后本次运行的 `document.list` 返回已有的 `internal` 错误，client 放弃未完成的分页。重新连接后从第一页建立新的基准。
 
 `DocumentMetadataRequest { path }` 返回的 protocol `DocumentMetadata { summary, frontmatter }` 是“摘要 + frontmatter”载荷，不是 core 的 `DocumentMetadata` 领域模型（title、tags、lifecycle、frontmatter）。MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadataRequest { path: DocumentPath }`、`DocumentOutlineRequest { path: DocumentPath }`、`DocumentLinksRequest { path: DocumentPath, page: PageRequest }` 与 `DocumentBacklinksRequest { path: DocumentPath, page: PageRequest }`。它们作为 MVP1 新增的公共 DTO，把长期文档中对 `document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 的路径/分页描述落成具体类型，供 server 投影与 clients 调用共用；设计评审确认后同步补充到 protocol 长期实现文档的域类型清单。
 
@@ -467,7 +469,7 @@ MVP1 的 12 个服务原语描述符统一声明 `principals: [User]`、`capabil
 | 原语 | access | execution | 请求 → 回复 | 主要业务错误（另含通用 `permission.denied`、`protocol.limit_exceeded`、`internal`）与事件 |
 | --- | --- | --- | --- | --- |
 | `workspace.status` | `Read` | `Unary` | 空 → `WorkspaceStatus` | workspace 错误；`workspace.config_changed`、`workspace.scan_updated` 由 workspace 事件发布 |
-| `document.list` | `Read` | `Unary` | `DocumentListRequest` → `DocumentListReply` | `path.rejected`、`protocol.limit_exceeded` |
+| `document.list` | `Read` | `Unary` | `DocumentListRequest` → `DocumentListReply` | `path.rejected`、`protocol.limit_exceeded`、`internal` |
 | `document.metadata` | `Read` | `Unary` | `DocumentMetadataRequest` → `DocumentMetadata` | `document.*`、`path.rejected` |
 | `document.outline` | `Read` | `Unary` | `DocumentOutlineRequest` → `DocumentOutline` | `document.*`、`path.rejected` |
 | `document.view` | `Read` | `Unary` | `DocumentViewRequest` → `View` | `document.*`、`path.rejected`、`protocol.invalid_message` |
