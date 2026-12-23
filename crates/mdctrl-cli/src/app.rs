@@ -1,0 +1,100 @@
+//! Server life cycle of a command.
+
+use mdctrl_server::{ServerHandle, ServerOptions, report_to_error_info, start_embedded};
+use mdctrl_tui::{TuiError, TuiOptions, TuiOutcome};
+
+use crate::client::{EmbeddedClientAdapter, HelloProfile};
+use crate::error::CliFailure;
+use crate::tui_backend::CliBackend;
+
+/// Server and session of one command.
+///
+/// Field order matters: the client is dropped before the handle.
+pub(crate) struct ServerSession {
+    client: EmbeddedClientAdapter,
+    handle: ServerHandle,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by commands, clients tasks 4 and 8")
+)]
+impl ServerSession {
+    /// Starts a server and opens the session.
+    pub(crate) fn start(options: ServerOptions, hello: HelloProfile) -> Result<Self, CliFailure> {
+        let (handle, client) = start_embedded(options)
+            .map_err(|report| CliFailure::Startup(report_to_error_info(report)))?;
+        match EmbeddedClientAdapter::handshake(client, hello) {
+            Ok(client) => Ok(Self { client, handle }),
+            Err(error) => {
+                stop(handle)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Runs the terminal interface on this session. Call [`finish`](Self::finish) afterwards.
+    pub(crate) fn run_tui(&mut self, options: TuiOptions) -> Result<TuiOutcome, TuiError> {
+        mdctrl_tui::run(&mut CliBackend::new(&mut self.client), options)
+    }
+
+    /// Closes the session, then stops the server and releases the lock.
+    pub(crate) fn finish(self) -> Result<(), CliFailure> {
+        let Self { client, handle } = self;
+        let closed = client.close();
+        stop(handle)?;
+        closed.map_err(CliFailure::from)
+    }
+}
+
+fn stop(handle: ServerHandle) -> Result<(), CliFailure> {
+    handle
+        .shutdown()
+        .map_err(|report| CliFailure::Startup(report_to_error_info(report)))
+}
+
+#[cfg(test)]
+mod tests {
+    use mdctrl_protocol::domain::index::IndexStatusPrimitive;
+    use mdctrl_protocol::domain::workspace::WorkspaceStatusPrimitive;
+    use mdctrl_protocol::runtime::{ColorDepth, ImageProtocol, TerminalProfile, ThemeMode};
+    use mdctrl_protocol::{ClientKind, Primitive};
+    use mdctrl_server::StartupMode;
+
+    use super::*;
+
+    #[test]
+    fn a_session_reports_that_the_server_is_unavailable() {
+        let options = ServerOptions {
+            root_hint: None,
+            cwd: std::env::temp_dir(),
+            mode: StartupMode::Inspect,
+        };
+        let hello = HelloProfile {
+            kind: ClientKind::Cli,
+            required: vec![
+                WorkspaceStatusPrimitive::descriptor().id.clone(),
+                IndexStatusPrimitive::descriptor().id.clone(),
+            ],
+            optional: Vec::new(),
+            terminal: TerminalProfile {
+                width: 80,
+                height: 24,
+                cell_width_px: None,
+                cell_height_px: None,
+                color_depth: ColorDepth::Mono,
+                image_protocol: ImageProtocol::None,
+                theme_mode: ThemeMode::Unknown,
+            },
+        };
+        let Err(CliFailure::Startup(info)) = ServerSession::start(options, hello) else {
+            panic!("expected a startup failure");
+        };
+        assert_eq!(info.code.as_ref(), "internal");
+
+        // The rest of the life cycle needs a running server. Only the signatures are checked.
+        let _: fn(ServerSession) -> Result<(), CliFailure> = ServerSession::finish;
+        let _: fn(&mut ServerSession, TuiOptions) -> Result<TuiOutcome, TuiError> =
+            ServerSession::run_tui;
+    }
+}
