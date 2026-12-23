@@ -592,7 +592,7 @@ raw 模式下终端不会把 Ctrl+C 转换为 SIGINT，而是作为按键交给 
 | `ctrlc` 3.5 | MIT OR Apache-2.0，MSRV 1.71 | 引入 `nix`，每个进程只允许一个处理器，仍需自行实现标志 | 不采用 |
 | 直接使用 `libc::sigaction` | — | 不新增依赖，但需要自行编写 `unsafe` 信号处理函数 | 不采用 |
 
-`signal-hook` 由 `mdctrl-cli` 直接依赖，`mdctrl-tui` 与 `mdctrl-server` 不依赖它。它尚未获得人工确认，确认前任务 4 只实现标志的传递与检查，用测试直接置位来验证关闭流程，不修改依赖清单。
+`signal-hook` 由 `mdctrl-cli` 直接依赖，`mdctrl-tui` 与 `mdctrl-server` 不依赖它。依赖已于 2026-12-24 经 #27 确认并接入（workspace 统一声明 `signal-hook 0.3`，`default-features = false`；与 crossterm 共用 `0.3.18` 单版本节点）。`mdctrl-cli` 提供 `signal::install_signals()` 注册 SIGINT/SIGTERM，首个信号置位中断标志，第二个信号立即以 130 退出；`main` 将返回的标志传入 `CliIo.interrupt`。
 
 ## 5 embedded client 与 TUI 适配
 

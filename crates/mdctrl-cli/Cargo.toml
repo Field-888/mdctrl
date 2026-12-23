@@ -13,4 +13,5 @@ path = "src/main.rs"
 mdctrl-protocol = { workspace = true }
 mdctrl-server = { workspace = true }
 mdctrl-tui = { workspace = true }
+signal-hook = { workspace = true }
 thiserror = { workspace = true }

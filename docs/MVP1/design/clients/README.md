@@ -122,7 +122,7 @@ Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门�
 | `serde`、`serde_json` | CLI 信封 JSON 与测试夹具；复用 workspace 版本 | MIT/Apache-2.0 | `mdctrl-cli`、测试 | 复用 workspace/foundation 已有依赖，不新增重复版本；体积影响由 foundation 统一评估 | 已确认（#17） |
 | `thiserror` | 库错误类型 | MIT/Apache-2.0 | `mdctrl-tui`、`mdctrl-cli`、`mdctrl-server` | 小，过程宏仅编译期；复用 workspace | 已确认（#17） |
 | `anyhow` | 二进制入口错误汇总 | MIT/Apache-2.0 | `mdctrl-cli` 的 `main.rs` | 小；仅二进制入口使用 | 已确认（#17） |
-| `signal-hook` 0.3 | 接收 SIGINT/SIGTERM，恢复终端并有序关闭 | MIT/Apache-2.0 | `mdctrl-cli` | crossterm 在 Unix 上已使用同一系列，预计不增加新的依赖节点，任务 1 实测 | **候选，待人工确认**，比较见 [cli.md](cli.md#45-信号处理) |
+| `signal-hook` 0.3 | 接收 SIGINT/SIGTERM，恢复终端并有序关闭 | MIT/Apache-2.0 | `mdctrl-cli` | crossterm 0.29 已使用同一版本 `0.3.18`，未新增依赖节点；workspace 统一声明 `default-features = false`（与 crossterm 的 feature 合并） | 已确认并接入（2026-12-24，#27 记录），见 [cli.md](cli.md#45-信号处理) |
 | `insta` | TUI/CLI 快照测试 | Apache-2.0 | dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
 | `proptest` | 宽度、截断与解析属性测试 | MIT/Apache-2.0 | dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
 | `assert_cmd` | CLI 进程级测试 | MIT/Apache-2.0 | `mdctrl-cli` dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
@@ -176,7 +176,6 @@ Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门�
 | 从 `mdctrl-server` 根导出 `ServerMessage`、`ClientError` | 新增公共 API | `EmbeddedClient` 的调用方 | [transport-policy.md](transport-policy.md#51-客户端会话-api) |
 | `TuiOptions.interrupt`、`TuiOutcome::Interrupted`、索引请求的 `idempotency_key` | `mdctrl-tui` 公共 API | CLI 与 TUI 之间 | [tui.md](tui.md#3-公共入口与-backend-接口) |
 | 路径前缀使用 `Option<String>` 与 `validate_path_prefix`；`SearchSnippet.text` 为源码原样切片；`scan_updated_at` 严格递增且同一次运行内可比较先后；文本字段保留原文，由 client 在显示前替换控制字符 | protocol 类型与字段语义 | 搜索、查找、文件树、高亮、终端安全 | [server 接口约定](../server/interfaces.md#41-foundation) |
-| `signal-hook` 0.3 | 新增依赖 | `mdctrl-cli` | [cli.md](cli.md#45-信号处理) |
 
 ## 6 验收对应
 

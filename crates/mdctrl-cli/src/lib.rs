@@ -5,6 +5,7 @@
 mod app;
 mod client;
 mod error;
+pub mod signal;
 mod tui_backend;
 
 use std::ffi::OsString;

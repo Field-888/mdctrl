@@ -17,7 +17,7 @@
 3. 枚举 wire 值 [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认：固定枚举 wire 使用 `snake_case`；
 4. server/foundation 阶段设计接口按 #22/#23 确认；clients 已确认 P1/P2/P5/P7/P9，结论见 [interfaces.md](interfaces.md#5-跨方向确认结果)；
 5. 不新增 crate；不改协议语义；初始扫描与索引在后台运行，握手不等待它们完成；MVP1 平台基线为 Ubuntu-24.04 LTS；`libsimple` 仅在 SV-09 独立验证通过并获人工确认后加入 workspace；
-6. [README 第 5.1 节](README.md#51-待确认事项)的公共 API、协议语义与 `signal-hook` 依赖在使用它们的任务开始前确认。
+6. [README 第 5.1 节](README.md#51-待确认事项)的公共 API 与协议语义在使用它们的任务开始前确认；`signal-hook` 依赖已于 2026-12-24 确认并接入 `mdctrl-cli`。
 
 ## 2 开发任务拆分
 
@@ -26,7 +26,7 @@
 | 1 | **依赖与模块骨架**：加入已批准依赖，建立 TUI/CLI/server transport/policy 模块与编译边界 | workspace `Cargo.toml`、各 crate `Cargo.toml`、`src/mod.rs` 骨架 | #17 已确认、#18 已确认 | `cargo check --workspace`；`cargo clippy --workspace --all-targets -- -D warnings`；依赖许可证与体积基线记录，核实 `signal-hook` 与 crossterm 共用同一版本 |
 | 2 | **policy 与 embedded 会话**：实现 principal、能力目录、授权、握手、会话状态、请求关联/取消/幂等、会话端点与关闭、`request_wait` 完整回复与手动 Job 表 | `mdctrl-server/src/policy/*`、`transport/{embedded,session,request,job,error}.rs` | 1、SV-01 第一次合并的 `dispatch` 契约、FD-02、#23 P2/P9 | 用内存 `ServerCore` 替身测试握手/协商/目录/请求/Job/policy；请求槽与慢消费者、取消的四种情形；与 SV-03 合并时执行 E-04、E-12、E-14、A-15；`Ok(Reply)`/`Err(ClientError)` 与两类超时区分；`runtime.*` 错误映射 |
 | 3 | **订阅与事件投递**：订阅表、`ServerEvent` 包装、scope/topic 过滤、有界队列、合并、溢出发 resync | `transport/{subscription,event}.rs`、`embedded.rs` | 2、#23 P7 | 事件过滤/顺序/合并/溢出/resync/关闭测试；E-03 的 transport 部分与 E-15 甲（内存队列）；`workspace.scan_updated` 数量不变改名与分页刷新测试；无事件泄漏 |
-| 4 | **CLI 基础与 init/status**：手写参数解析、`CliIo`、JSON 信封/退出码、`init_workspace` 接入、`status` 查询、embedded client 启动/关闭 | `mdctrl-cli/src/{cli,app,client,error,output}/*`、`signal.rs`、`commands/{init,status}.rs` | 1–3、FD-03、SV-02、SV-03、#23 P2/P5。`status` 另需 SV-04（`workspace.status`）、SV-10（`index.status`）与 `StartupMode` 确认，信号注册需要 `signal-hook` 获批 | 参数/信封/退出码快照；`init` 幂等/嵌套根；`status` 只读、字段与拼音警告；中断标志与退出码 130；服务端/本地超时输出区分（E-12 的 CLI 部分）；`finish` 各情形的锁与退出码；输出的显示安全 |
+| 4 | **CLI 基础与 init/status**：手写参数解析、`CliIo`、JSON 信封/退出码、`init_workspace` 接入、`status` 查询、embedded client 启动/关闭 | `mdctrl-cli/src/{cli,app,client,error,output}/*`、`signal.rs`、`commands/{init,status}.rs` | 1–3、FD-03、SV-02、SV-03、#23 P2/P5。`status` 另需 SV-04（`workspace.status`）、SV-10（`index.status`）与 `StartupMode` 确认；信号注册依赖 `signal-hook` 已确认接入 | 参数/信封/退出码快照；`init` 幂等/嵌套根；`status` 只读、字段与拼音警告；中断标志与退出码 130；服务端/本地超时输出区分（E-12 的 CLI 部分）；`finish` 各情形的锁与退出码；输出的显示安全 |
 | 5 | **TUI 基础框架**：终端探测与恢复、同步事件循环、输入解析/模式、Cell Grid/主题/CJK、三栏/响应式布局 | `mdctrl-tui/src/{app,event,input,terminal,theme,state,pane,raster,testkit}*` | 1（依赖已确认）、FD-03（View 与各域 DTO）。宽度与控制字符夹具来自 FD-10、FD-12，未完成时先用手工夹具 | 无 TTY 事件循环；输入映射；布局/主题/CJK/宽度属性与快照测试；`sanitize` 的属性测试与 K-06 |
 | 6 | **TUI 文件树与文档阅读**：`document.list`、`document.view`、`document.outline`、`document.backlinks`、View 缓存、generation/失效刷新 | `state/{tree,view,context,navigation}.rs`、`pane/{file_tree,document,context,status}.rs` | 3、5、SV-05、SV-06、SV-13（反链）、SV-14（刷新）、#23 P7 | 打开/滚动/缓存/宽度变化/大纲/反链/链接选择/导航栈契约与集成测试；E-05、E-09；`scan_updated` 改名刷新与分页重读 |
 | 7 | **TUI 搜索、查找与索引面板**：`search.query`/`search.find`、命中跳转、去抖/过期、`index.status/update/rebuild`、自动/手动任务展示与降级 | `state/{search,index}.rs`、`pane/overlay.rs`、事件分发 | 6、SV-11、SV-12、SV-15、SV-16、#23 P5/P9 | E-13、S-19 的界面部分；两字/多字搜索、高亮映射与跳转核对、截断、空结果、拼音警告、索引不可用/busy/重建失败、自动任务无取消入口、手动 Job 取消与 resync 测试 |
@@ -70,7 +70,7 @@ feature 规则引入，不临时扩大依赖范围。
 | --- | --- | --- |
 | 新增依赖体积与 feature 影响 | TUI 二进制/构建体积 | [#17](https://github.com/Field-888/mdctrl/issues/17) 已确认；任务 1 建立 `cargo bloat`/release 基线并裁剪 feature |
 | 新增公共 API 与协议语义尚未确认 | `status` 只读、前缀、高亮、文件树分页 | 列于 [README 第 5.1 节](README.md#51-待确认事项)，未确认前不开始对应任务 |
-| `signal-hook` 未获批 | 外部信号到达时终端与锁的清理 | 先实现标志的传递与检查；未获批时外部信号按系统默认终止，锁由操作系统释放，终端可能需要用户执行 `reset` |
+| `signal-hook` 接入与信号测试 | 外部信号到达时终端与锁的清理 | 已确认并接入 `signal-hook 0.3`（2026-12-24）；`install_signals` 注册 SIGINT/SIGTERM 与第二次信号立即退出，子进程真实信号测试随任务 4 命令流程补充 |
 | 大工作区首次检索超过 30 s | CLI 无法一次完成首次建库 | 提示用 `mdctrl open` 建库；MVP1 不增加 `index` 命令 |
 | `request_wait` 返回语义与两类超时混淆 | CLI 错误输出、脚本退出码 | [#23](https://github.com/Field-888/mdctrl/issues/23) P2 已确认：合法回复返回 `Ok(reply)`，本地等待超时/断开返回 `Err(ClientError)`；CLI 测试覆盖服务端超时与本地等待超时 |
 | 拼音配置警告被误当错误 | 搜索/查找/status 失败或退出码变化 | [#23](https://github.com/Field-888/mdctrl/issues/23) P5 已确认：`index.pinyin_unsupported` 为通用 warning，仍按原文匹配，不改变 `ok`/退出码 |
