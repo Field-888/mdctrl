@@ -182,7 +182,8 @@ foundation 的阶段设计按主题拆分为以下子文档，均已按“逐份
 | [render.md](render.md) | parse、DocModel、layout、RenderView、SourceMap/SourceIndex、GFM 与扩展、CJK/宽度/断行、媒体降级、缓存键与 `Send + Sync` 约束 | 评审中 |
 | [media.md](media.md) | server 内 media 在 MVP1 的职责、占位与文本降级规则、与 render/view/client 的边界 | 评审中 |
 | [interfaces.md](interfaces.md) | foundation 提供和需要的跨模块接口、线程与生命周期约束、错误边界 | 评审中 |
-| [testing.md](testing.md) | foundation 内部测试层次、关键场景、夹具、快照与属性测试、CI 命令与验收对应 | 评审中 |
+| [testing.md](testing.md) | foundation 内部测试层次、关键场景、夹具、快照与属性测试、跨模块契约用例、CI 命令与验收对应 | 评审中 |
+| [tasks.md](tasks.md) | 开发任务 FD-01～FD-12、依赖关系、完成条件，以及与 server、clients 任务的衔接 | 评审中 |
 
 ### 5.2 阅读路径
 
@@ -194,6 +195,7 @@ foundation 的阶段设计按主题拆分为以下子文档，均已按“逐份
 | 实现 render | `render.md` → `core.md` → `protocol.md` → `media.md` → [render 长期文档](../../../crates/mdctrl-render/README.md) |
 | 接入 server / clients | `interfaces.md` → 对应模块设计 → `testing.md` |
 | 评审与验收 | 本文 → `interfaces.md` → 对应子文档 → `testing.md` |
+| 安排开发 | `tasks.md` → 对应子文档 → `testing.md` |
 
 ### 5.3 文档关系
 
@@ -206,6 +208,7 @@ flowchart TB
   M["media.md"]
   I["interfaces.md"]
   T["testing.md"]
+  K["tasks.md"]
 
   README --> P
   README --> C
@@ -213,6 +216,7 @@ flowchart TB
   README --> M
   README --> I
   README --> T
+  README --> K
   C --> P
   R --> C
   R --> P
@@ -226,9 +230,11 @@ flowchart TB
   T --> R
   T --> M
   T --> I
+  K --> T
+  K --> I
 ```
 
-图中六份子文档均已建立并保持评审中状态。README 只保留总体定位、边界、原则和导航，不复制子文档中的字段表、类型定义、算法和测试用例；同一信息只在一个位置维护。
+图中七份子文档均已建立并保持评审中状态。README 只保留总体定位、边界、原则和导航，不复制子文档中的字段表、类型定义、算法和测试用例；同一信息只在一个位置维护。
 
 ## 6 跨模块接口与关键决策摘要
 
@@ -243,6 +249,21 @@ flowchart TB
 | P6 | MVP1 新增公共 API：`Timestamp::from_unix_millis` 与 `Timestamp::unix_millis`，使用有符号 UTC 毫秒，wire 仍为 RFC 3339 UTC 毫秒格式 | `protocol.md` |
 | P7 | 可见路径集合变化时发布 `workspace.scan_updated`，数量不变的改名也触发；从首次变化起最多 250 ms 合并后发送最新摘要，投递异常由 resync 与重新查询快照兜底 | `interfaces.md` |
 | P8 | MVP1 调整公共类型 `DocModelKey`，仅包含内容指纹、parser 版本与解析选项版本；`DocLayoutKey` 追加宽度；render 设计论证模型可安全跨路径复用 | `render.md` |
+
+P2 与 P9 分别涉及 `request_wait` 的返回类型和自动任务的 Job 归属，由 server 与 clients 落实；protocol 只在[索引域](protocol.md#56-index)与[运行时错误](protocol.md#44-运行时错误与会话控制)中保留对应语义。
+
+### 6.1 待确认的接口补充
+
+以下内容补充了长期文档没有写明的类型或契约。它们不改变 wire 字段名、消息结构与已确认的 P1～P9，但涉及协议或公共 API，在对应任务开始编码前仍需跨模块确认，确认后再同步到长期文档。
+
+| 补充 | 影响 | 设计位置 | 需要确认的方向 |
+| --- | --- | --- | --- |
+| 四个路径与分页请求 DTO | protocol 新增公共类型 | [protocol 第 5.3 节](protocol.md#53-document) | server、clients |
+| 三个前缀字段使用 `Option<String>`，新增 `validate_path_prefix` | DTO 字段类型与一个公共函数 | [protocol 第 5.3 节](protocol.md#53-document) | server、clients |
+| `scan_updated_at` 在同一 server 生命周期内严格递增 | 字段语义，client 只做相等比较 | [protocol 第 5.3 节](protocol.md#53-document) | server、clients |
+| `SearchSnippet.text` 为源码原样切片 | 字段语义 | [protocol 第 5.5 节](protocol.md#55-search) | server、clients |
+| 布局片段的切分规则 | `Span` 的数量可能增加，字段不变 | [render 第 6.3 节](render.md#63-媒体降级样式与源码索引) | server、clients |
+| 只读启动时只提供部分服务原语 | `Catalog` 与 `Welcome.primitives` 的内容 | [protocol 第 6.2 节](protocol.md#62-原语-trait注册表与启动校验) | server、clients |
 
 foundation 侧跨模块接口以 `interfaces.md` 为汇总位置，阶段级跨方向接口由阶段 manager 汇总到 `docs/MVP1/interfaces.md`；接口验收对应由 `testing.md` 维护。每个接口说明提供方、使用方、输入、输出、错误与线程/生命周期约束；尚未关闭的协作事项保留在 Issue 中跟踪，不把未确认的接口写成既定事实。
 

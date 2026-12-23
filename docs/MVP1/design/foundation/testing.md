@@ -151,6 +151,20 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 | View 空媒体形状 | protocol `View` 类型的构造与序列化往返 | `View.media = []`；`ViewLine.media_id = None`；`LineKind` 可表示但不生成 `Media` 行；仅验证 foundation 类型形状，不测试 server 投影流程 | [media.md](media.md#4-view-与协议投影约定) |
 | 无副作用边界 | 含图片路径与公式的文档布局 | 不读取图片文件、不访问网络、不产生 `ResourceId`、媒体状态或 `media.*` 事件 | [media.md](media.md#2-mvp1-媒体链路与模块边界) |
 
+### 4.5 跨模块契约
+
+以下用例验证 foundation 输出中被 server 与 clients 直接依赖的部分。foundation 只断言自身输出，server 与 clients 使用同样的输入验证各自一侧。
+
+| 编号 | 目标 | 前置条件与输入 | 步骤 | 预期 | 失败判定 | 负责 |
+| --- | --- | --- | --- | --- | --- | --- |
+| K-01 | 检索片段可逐标量换算 | `SearchSnippet` 样例：单行 CJK、含实体与转义、跨 LF、含组合字符与 emoji，以及空 `highlights` | 从 `source_span.start` 起推进标量与行，换算每个高亮区间，再经 codec 往返 | 每个区间切出的文字与源码相同，往返后仍相同 | 任一区间切出的文字与源码不同，或区间超出 `source_span` | foundation 提供样例；server 验证生成，clients 验证换算 |
+| K-02 | YAML 与 TOML 元数据 | 同一组标题、标签、生命周期与 `owner = "张三"`，分别写成 YAML 与 TOML；另含 TOML 表、数组和多行字符串 | 解析并构建模型 | 两种格式得到相同的标题、标签与生命周期，`frontmatter_span` 覆盖整块且原文可由 `raw_text` 取得 | 只有一种格式得到元数据，或区间不含定界符内的全部内容 | foundation；server 验证检索定位 |
+| K-03 | 链接目标与标签冲突的输入 | 含转义、实体、空格、锚点的链接；同时带两个内置标签的 frontmatter | 用 `source_map` 物化目标；对原始标签调用 `TagSet::classify` | 目标文本完整，`ignored_builtin` 列出被忽略的标签 | 需要重新读取文件才能取得文本，或冲突标签丢失 | foundation；server 验证分类与诊断 |
+| K-04 | 片段切分规则 | 第 4.3 节“片段与源码的对应”的语料，宽度 40、60、80、100、120 | 对每个片段执行判定并与源码切片比较 | 判定成立的片段逐字相同或只有一个标量，其余整体对应 | 判定成立而文字不同 | foundation；clients 验证高亮 |
+| K-05 | 宽度一致 | ZWJ 家庭、肤色、旗帜、组合重音、全角标点、ambiguous-width 字符、Tab | 计算每个字素簇、片段与行的宽度 | 与[宽度表](render.md#61-宽度字素簇与断行)一致，行宽等于片段宽度之和 | 任一层的和不相等，或 ZWJ 序列按首个标量计算 | foundation；clients 用同一语料验证栅格化 |
+
+同内容不同路径的模型复用由第 4.3 节“缓存键与并发”覆盖；相对链接是否按各自目录解析属于 server 的契约测试。
+
 ## 5 验收对应
 
 本节只把 foundation 内部测试与 Issue #14 中 foundation 交付相关验收项对应；server/clients 内部测试由各自方向验收。
@@ -164,6 +178,7 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 | CJK、宽字符、全角标点、窄终端、样式 token | 3 夹具、4.3 |
 | media MVP1 职责与实现边界 | 4.4 media 占位矩阵 |
 | 关键模块类型、函数、流程与异常处理可验证 | 4.1–4.4 |
+| 与 server、clients 的契约一致 | 4.5 跨模块契约 |
 | 测试方案与验收标准完整 | 本文第 2–6 节 |
 
 ## 6 执行方式、证据与职责

@@ -188,4 +188,4 @@ core 与 render 在调用线程上同步执行，不持有锁、线程池、异�
 
 ## 7 验证与文档分工
 
-接口契约测试的用例、夹具、执行命令与验收对应统一由 `testing.md` 维护；本文不重复测试矩阵。各模块的字段、类型、状态转换、布局算法与边界规则分别由 [protocol.md](protocol.md)、[core.md](core.md)、[render.md](render.md)、[media.md](media.md) 及其长期技术文档定义；阶段级跨方向接口汇总由阶段 manager 在 `docs/MVP1/interfaces.md` 维护，本文只维护 foundation 侧接口目录、调用方向、线程/错误边界与跨模块约定。
+接口契约测试的用例、夹具、执行命令与验收对应统一由 [testing.md](testing.md#45-跨模块契约) 维护，与 server、clients 任务的衔接见 [tasks.md](tasks.md#5-与-serverclients-的衔接)；本文不重复测试矩阵。各模块的字段、类型、状态转换、布局算法与边界规则分别由 [protocol.md](protocol.md)、[core.md](core.md)、[render.md](render.md)、[media.md](media.md) 及其长期技术文档定义；阶段级跨方向接口汇总由阶段 manager 在 `docs/MVP1/interfaces.md` 维护，本文只维护 foundation 侧接口目录、调用方向、线程/错误边界与跨模块约定。
