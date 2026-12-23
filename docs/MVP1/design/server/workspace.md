@@ -385,8 +385,18 @@ pub(crate) enum ReadOutcome {
 
 ```rust
 pub(crate) struct Catalog {
+    /// Live state, updated on every publication.
     documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
     scan: ScanProgress,
+    /// What `document.list` serves. Replaced when a merge window ends.
+    listing: Arc<Listing>,
+}
+
+pub(crate) struct Listing {
+    pub documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
+    pub summary: ScanSummary,
+    /// Strictly increasing within one server lifetime.
+    pub updated_at: Timestamp,
 }
 
 pub(crate) struct PublishedDocument {
@@ -407,7 +417,9 @@ pub(crate) struct WorkspaceSnapshot {
 
 清单只由分派线程修改。修改前使用 `Arc::make_mut`，只有查询仍持有旧快照时才复制映射，文档本身始终共享。快照由分派线程创建，随任务传给其他线程，因此不需要全局锁，同一任务看到的内容也不会变化。
 
-`Deleted` 的条目保留在 `Catalog` 中供历史比较，但不进入列表。清单按路径字节序排列，分页直接按偏移切片。翻页期间 `scan_updated_at` 发生变化时，client 应从第一页重新读取。
+`Deleted` 的条目保留在 `Catalog` 中供历史比较，但不进入列表。清单按路径字节序排列，分页直接按偏移切片。
+
+`document.list` 读取 `Listing` 而不是实时状态。初扫期间文档不断加入，如果每加入一篇就改变 `scan_updated_at`，client 会一直从第一页重读。`Listing` 只在合并窗口结束时整体替换，两次替换之间的所有页都来自同一份成员集合，`scan_updated_at` 相同即可安全拼接。代价是列表最多滞后 250 ms，单篇文档的 `document.view` 与 `document.metadata` 仍读取实时状态，不受影响。只有标题或状态变化而成员不变时，也随下一次替换更新，不单独触发事件。
 
 `workspace.status` 在分派线程上立即回答：
 
@@ -421,7 +433,24 @@ pub(crate) struct WorkspaceSnapshot {
 
 按 [P7](interfaces.md#6-服务端决策与协作分工)，扫描完成、状态或失败区域变化、可见路径集合变化都会触发 `workspace.scan_updated`。新增、删除、改名和忽略规则引起的增减都按路径集合判断。即使 `documents` 数量相同，改名也要刷新文件树。
 
-分派线程从第一次变化起最多合并 250 ms，后续变化不延长窗口。到期后的首次变化开启下一窗口。每个窗口结束时发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`。成员变化时同步更新清单的 `scan_updated_at`。client 收到事件后通过 `document.list` 重读根页和可见前缀。分页期间 `scan_updated_at` 变化时从第一页重读。事件投递丢失时，client 按 `runtime.resync_required` 指定的范围重新获取快照。单纯的正文修改由 `document.changed` 通知。
+分派线程从第一次变化起最多合并 250 ms，后续变化不延长窗口。到期后的首次变化开启下一窗口，扫描完成时提前结束当前窗口。每个窗口结束时先替换 `Listing`，再发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`，事件中的 `updated_at` 与随后 `document.list` 返回的 `scan_updated_at` 相同。client 收到事件后通过 `document.list` 重新读取。分页期间 `scan_updated_at` 变化时从第一页重读。
+
+`updated_at` 在同一 server 生命周期内严格递增：
+
+```rust
+fn next_update(clock: &dyn Clock, last: Option<Timestamp>) -> Timestamp;
+```
+
+取 `max(当前 UTC 毫秒, 上一次的值 + 1)`。
+
+| 情形 | 结果 |
+| --- | --- |
+| 正常 | 等于当前时间 |
+| 同一毫秒内再次更新 | 上一次的值加 1 ms，两份清单仍可区分 |
+| 系统时钟回拨 | 从上一次的值继续每次加 1 ms，时钟追上后恢复为当前时间。更新受合并窗口限制，每秒最多约 4 次，因此只会领先于回拨后的时钟，不会越来越快 |
+| 到达 `Timestamp` 上限 | 停留在上限并记录错误日志，此时仍以事件通知变化。有效范围到 9999 年，只有时钟异常才会出现 |
+
+该值不写入数据库，重启后重新开始；client 的分页也不会跨越 server 生命周期。它只用于区分清单，历史记录中的观察时间仍取自真实时钟。事件投递丢失时，client 按 `runtime.resync_required` 指定的范围重新获取快照。单纯的正文修改由 `document.changed` 通知。
 
 ## 9 异常与降级
 

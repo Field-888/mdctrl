@@ -266,7 +266,7 @@ impl ModelCache {
 
 | 原语 | 数据来源 | 是否等待 |
 | --- | --- | --- |
-| `document.list` | 清单快照 | 不等待 |
+| `document.list` | [已发布列表](workspace.md#8-已发布清单与状态)，最多滞后 250 ms | 不等待 |
 | `document.metadata` | 已发布观察 | 已有观察时不等待 |
 | `document.outline` | 已发布版本的 DocModel | 等待路径稳定且模型可用 |
 | `document.view` | 已发布版本的 DocModel 与布局 | 同上 |
