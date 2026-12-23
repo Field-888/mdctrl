@@ -10,10 +10,6 @@ pub(crate) struct IdSource {
     next_job: AtomicU64,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called through ServerCore from clients task 3 on")
-)]
 impl IdSource {
     /// Returns an unused job identifier for a manual or automatic job.
     pub(crate) fn next_job_id(&self) -> JobId {

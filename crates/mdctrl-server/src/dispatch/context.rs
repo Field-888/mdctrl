@@ -37,7 +37,6 @@ pub(crate) trait ReplySink: Send {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CancelToken(Arc<AtomicBool>);
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by index jobs, SV-12"))]
 impl CancelToken {
     /// Requests cancellation. The job decides when it can stop.
     pub(crate) fn cancel(&self) {
@@ -45,6 +44,7 @@ impl CancelToken {
     }
 
     /// Returns whether cancellation was requested.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-12"))]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }

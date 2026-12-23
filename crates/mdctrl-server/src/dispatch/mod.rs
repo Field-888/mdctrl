@@ -11,20 +11,11 @@ mod event;
 pub(crate) mod testing;
 
 #[cfg(test)]
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "used by active sessions and SV-03")
-)]
+pub(crate) use self::context::RequestMessage;
 pub(crate) use self::context::{
-    CancelToken, DispatchContext, JobOutcome, JobSink, JobTicket, ReplySink, RequestMessage,
+    CancelToken, DispatchContext, JobOutcome, JobSink, JobTicket, ReplySink,
 };
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "used by the startup sequence and the loop, SV-03"
-    )
-)]
+#[cfg(test)]
 pub(crate) use self::core::{CoreMessage, CoreSetup};
 pub(crate) use self::core::{DispatchError, ServerCore};
 pub use self::error::report_to_error_info;

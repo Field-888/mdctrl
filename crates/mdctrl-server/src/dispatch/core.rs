@@ -58,15 +58,7 @@ pub(crate) struct ServerCore {
     inbox: SyncSender<CoreMessage>,
     catalog: Arc<PrimitiveRegistry>,
     workspace: WorkspaceInfo,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the handshake, clients task 2")
-    )]
     limits: RuntimeLimits,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by session jobs, clients task 3")
-    )]
     ids: Arc<IdSource>,
 }
 
@@ -117,10 +109,6 @@ impl ServerCore {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by active sessions, clients tasks 2 and 3")
-)]
 impl ServerCore {
     /// Limits for the handshake.
     pub(crate) fn limits(&self) -> RuntimeLimits {
