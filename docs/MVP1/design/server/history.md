@@ -129,9 +129,16 @@ CREATE TABLE applied_inputs (
 
 ```rust
 pub(crate) enum HistoryDatabase {
-    Ready { connection: Connection, launch_seq: u64, known: Vec<KnownPath> },
+    Ready { connection: Connection, launch: LaunchBinding, known: Vec<KnownPath> },
     /// No usable database. Observations stay in memory.
     Unavailable { reason: String },
+}
+
+/// Obtained once per process run and database, kept across reconnects.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LaunchBinding {
+    pub id_era: String,
+    pub launch_seq: u64,
 }
 
 pub(crate) struct KnownPath {
@@ -142,7 +149,7 @@ pub(crate) struct KnownPath {
 
 1. 按文件名处理上次中断的安装：删除 `history.db.prep-*`。存在唯一的 `history.db.ready-*` 时先检查它，再继续安装。
 2. 打开 `history.db`，执行 `PRAGMA quick_check`，核对 `user_version` 与 `workspace_id`。
-3. `launch_seq` 加一并提交，删除旧的 `applied_inputs`，读取 `known` 列表。
+3. 按[启动序号的绑定规则](#31-启动序号与重连)取得 `launch_seq`，读取 `known` 列表。
 
 | 情况 | 处理 |
 | --- | --- |
@@ -154,14 +161,34 @@ pub(crate) struct KnownPath {
 
 MVP1 没有旧 schema，所以没有备份可供恢复。文件名与长期恢复顺序一致，以后加入备份时可以直接沿用。旧历史始终保留在 `corrupt` 文件中，不自动删除。
 
+### 3.1 启动序号与重连
+
+`launch_seq` 表示进程的一次运行，不表示打开数据库的次数。历史线程在内存中保存 `Option<LaunchBinding>`，进程启动时为空。每次打开数据库后按下表处理：
+
+| 情形 | 判断 | 处理 |
+| --- | --- | --- |
+| 本次运行首次打开成功 | 内存中没有绑定 | 在一个事务内把 `launch_seq` 加一，并删除 `applied_inputs` 的全部旧行。提交成功后保存绑定 |
+| 本次运行内重新连接 | 已有绑定，且库中 `id_era` 相同 | 沿用原 `launch_seq`，不递增，不删除 `applied_inputs` |
+| 本次运行内换成了新库 | 已有绑定，但 `id_era` 不同（原库损坏后被隔离并新建） | 按首次打开重新取得绑定，并置 `reconcile_required`，由全量对账补上其他路径的当前状态 |
+
+工作区锁保证旧进程已经退出，它留在内存中的待补观察也已消失，不会再有人用旧键重试，所以进程启动时可以安全地清除旧键。重新连接时则相反，刚才那次结果不明的提交正要靠这些键来核验，不能清除。
+
+取得绑定的事务也可能提交结果不明。此时内存中还没有绑定，重新打开后再加一次即可，序号中间出现空缺不影响任何判断。
+
+启动时数据库不可用并不妨碍接收观察：观察先取得内存中的序号，见[第 4.1 节](#41-输入与结果)，数据库恢复并取得绑定后再映射为持久键。
+
 ## 4 观察事务
 
 ### 4.1 输入与结果
 
 ```rust
+/// Assigned once when the observation is accepted. Never reused or changed
+/// during the process run, whether or not a database is available.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct InputSeq(u64);
+
 pub(crate) struct HistoryInput {
-    /// "{launch_seq}-{n}", unique within the database.
-    pub key: InputKey,
+    pub seq: InputSeq,
     pub path: DocumentPath,
     pub state: DocumentState,
     pub version: Option<DocumentVersion>,
@@ -180,7 +207,7 @@ pub(crate) enum HistoryCommand {
 }
 
 pub(crate) struct HistoryAck {
-    pub key: InputKey,
+    pub seq: InputSeq,
     pub path: DocumentPath,
     pub result: HistoryResult,
 }
@@ -193,13 +220,19 @@ pub(crate) enum HistoryResult {
 
 `Observe` 来自已通过复核的 `DocumentObservation`，去掉元数据后入队。`Touch` 来自重复读取和成功查看。
 
+`InputSeq` 由分派线程在提交观察时从 1 递增分配，与数据库是否可用无关。写入时计算持久键 `input_key = "{launch_seq}-{n}"`，其中 `launch_seq` 来自当前绑定，`n` 是 `InputSeq`。同一次运行、同一个库中两者都不变，所以同一条观察无论重试多少次、重连多少次，得到的键都相同，不需要另外保存映射表。
+
 ### 4.2 写入流程
 
 写入线程收到第一条 `Observe` 后，最多再等 20 ms 或收集到 64 条，合并成一个事务。初扫期间可以显著减少刷盘次数，平时单次保存只增加很短的延迟。
 
 ```mermaid
 flowchart TB
-  R["取一批输入"] --> B["BEGIN IMMEDIATE"]
+  R["取一批输入"] --> V{"含待核验的输入？"}
+  V -->|"否"| B["BEGIN IMMEDIATE"]
+  V -->|"是"| Q["查询整批 input_key"]
+  Q -->|"已落盘"| O
+  Q -->|"未落盘"| B
   B --> K{"input_key 已存在？"}
   K -->|"是"| A["沿用已有结果"]
   K -->|"否"| S{"与 paths 行状态和指纹都相同？"}
@@ -210,12 +243,23 @@ flowchart TB
   W --> P
   P --> C["COMMIT"]
   C -->|"成功"| O["返回 Committed，发布 history.changed"]
-  C -->|"失败"| X["回滚，丢弃内存聚合，进入补记"]
+  C -->|"明确失败"| X["回滚，丢弃内存聚合，以待写进入补记"]
+  C -->|"结果不明"| Y["丢弃内存聚合，以待核验进入补记"]
 ```
 
 一次事务包含一条观察涉及的全部行，不会出现有节点而没有 change 的中间状态。`history.changed` 在提交后发布，`reason` 为 `node` 或 `change`，只更新观察时间时不发布。
 
-`applied_inputs` 用来处理“提交报错但实际已落盘”的情况：重试时先查 `input_key`，已存在就不再执行转换。后续事务会顺带清理已确认的旧键。
+`applied_inputs` 用来处理“提交报错但实际已落盘”的情况，每条观察处于以下状态之一：
+
+| 状态 | 含义 | 下一步 |
+| --- | --- | --- |
+| 待写 | 还没有参与过 `COMMIT` | 正常写入 |
+| 待核验 | `COMMIT` 返回错误或连接在提交时断开，结果不明 | 必须先查 `input_key`，不得直接重写 |
+| 已确认 | `COMMIT` 成功，或核验时查到了 `input_key` | 返回 `Committed`，从补记队列移除 |
+
+核验在新的读事务中进行，查询整批的键。一批在同一个事务里提交，所以要么全部存在，要么全部不存在：全部存在时按已提交处理，从库中读取结果并发布 `history.changed`；全部不存在时使用原来的键重写整批；只存在一部分说明库内数据不合规则，按损坏处理。连接本身已不可用时先重新打开，再核验。
+
+本次运行写入的键不在运行期间清理，只在下一次进程启动时随 `launch_seq` 递增一并删除。每条观察只占一行短文本，长时间运行也不会明显增大数据库。
 
 ### 4.3 恢复聚合
 
@@ -267,8 +311,8 @@ pub(crate) struct LagQueue {
 | --- | --- |
 | 进入 | 事务因磁盘满、I/O 错误、只读或数据库不可用而失败时，按原顺序逐条入队，返回 `Lagged`。后续观察按到达顺序处理，容量不足时应用下述溢出规则 |
 | 重试 | 由分派线程的定时器发送 `ReplayLagged`。数据库处于 `Unavailable` 时先重新打开或新建。间隔依次为 1、2、5、10、30 s，之后保持 30 s。收到新观察时也可以提前尝试，但两次尝试至少间隔 1 s |
-| 补记 | 从队首按批次提交，使用原来的 `key`、`observed_at`、版本和来源。失败则停止，剩余顺序不变 |
-| 溢出 | 4096 条为硬上限。加入下一条会超限时，按路径只保留最新输入，保留项之间的先后顺序不变。若仍超限，保留原队列，置 `reconcile_required = true`，本条及其后的观察交由全量对账恢复，累计并记录合并与未入队数量 |
+| 补记 | 队首有待核验的批次时先核验。随后按批次提交，使用原来的 `seq`、`observed_at`、版本和来源，持久键因此不变。失败则停止，剩余顺序不变，已核验的结论不回退 |
+| 溢出 | 4096 条为硬上限。加入下一条会超限时，按路径只保留最新输入，保留项之间的先后顺序不变。待核验的输入不参与合并，否则无法判断它是否已经落盘。若仍超限，保留原队列，置 `reconcile_required = true`，本条及其后的观察交由全量对账恢复，累计并记录合并与未入队数量 |
 | 对账 | 有对账标记时先按序补完队列，再请分派线程按已发布清单与历史库已知路径做全量对账。分批比较状态和指纹，复用缺失确认及覆盖规则。对账期间有新观察时再对账一轮，写入失败时保留标记并退避重试 |
 | 完成 | 队列清空且无需继续对账时恢复为 `synced`，逐路径更新清单中的 `HistoryState`，按提交结果发布 `history.changed` |
 
@@ -282,7 +326,7 @@ pub(crate) struct LagQueue {
 
 关闭时先尝试补记一次，再写出 `Touch` 并关闭连接。仍然失败时，日志记录未写入的数量。
 
-补记队列只在内存中，进程退出后丢失。下次启动时，初扫把每篇文档的当前内容与库中最后状态比较：
+补记队列与 `InputSeq` 只在内存中，进程退出后丢失，包括其中待核验的输入。新进程不需要知道它们是否落盘：库中的最后状态就是依据，与磁盘内容比较即可，不会重复记录。下次启动时，初扫把每篇文档的当前内容与库中最后状态比较：
 
 - 内容相同，只更新观察时间；
 - 内容不同，记录一次 change，`observed_at` 是本次观察的时间，来源为 `InitialScan`；
@@ -304,6 +348,8 @@ pub(crate) struct LagQueue {
 | 写入与溯源 | 新增 `write_ops`、`provenance`、`write_archives`，`changes` 增加可空列 `provenance` |
 | Git | 新增 `path_refs`、`git_refs`，`nodes` 增加可空的锚点列与 `absorbed_by` |
 | 身份关联 | 新增 `identity_links` |
+
+[长期设计](../../../crates/mdctrl-server/history.md)中的 `launch_seq` 含义、键格式和“启动时清理旧键”都保持不变。本文补充的只是它没有写明的部分：重新连接不算启动，数据库不可用时先用内存序号。
 
 这些改动都提升 `user_version` 和工作区 schema，在持锁后、开放服务前执行。迁移前用 SQLite 在线备份生成副本，失败时恢复。MVP1 只实现版本检查，不实现迁移框架。
 
