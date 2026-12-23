@@ -102,7 +102,7 @@ pub(crate) enum JobOutcome {
 | `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
 | `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
 | `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | [视图](view.md) |
-| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found` | [链接图](search-links.md#5-链接图) |
+| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found`、`path.rejected`、`protocol.limit_exceeded` | [链接图](search-links.md#5-链接图) |
 | `document.backlinks` | 路径与分页 → `DocumentBacklinks` | 索引快照 | 否 | 同上 | 同上 |
 | `search.query` | `SearchQueryRequest` → `SearchQueryReply` | 索引快照 | 否 | `index.unavailable`、`path.rejected`、`protocol.limit_exceeded` | [全文检索](search-links.md#3-全文检索) |
 | `search.find` | `SearchFindRequest` → `SearchFindReply` | 索引快照的路径集合 | 否 | 同上 | [文件名查找](search-links.md#4-文件名查找) |
@@ -112,7 +112,9 @@ pub(crate) enum JobOutcome {
 
 `index.update` 在没有索引库时执行全量构建，因此两个 Job 原语都不返回 `index.unavailable`。
 
-分页统一按以下规则处理：`limit` 大于 1000 返回 `protocol.limit_exceeded`，`limit` 为 0 返回空页并给出 `truncated`。`path` 与 `prefix` 按字节前缀匹配，空串视为省略。需要限定目录时，client 传入以 `/` 结尾的前缀，例如 `docs/`。前缀只允许末尾有一个 `/`，其余部分按 `DocumentPath` 规则校验。
+分页统一按以下规则处理：`limit` 大于 1000 返回 `protocol.limit_exceeded`，`limit` 为 0 返回空页并给出 `truncated`。`path` 与 `prefix` 按字节前缀匹配，空串视为省略。末尾的 `/` 有意义：`docs/` 只匹配该目录，`docs` 还会匹配 `docs-old/a.md` 和 `docs.md`。server 不替 client 补上或去掉它。前缀最多允许末尾有一个 `/`，其余部分按 `DocumentPath` 规则校验，不合法时返回 `path.rejected`。
+
+除表中列出的错误外，所有原语都可能返回 `permission.denied`、`runtime.timeout`、`runtime.cancelled` 与 `internal`，表中的 `runtime.timeout` 只标出会等待路径稳定的原语。
 
 ### 3.2 事件
 
@@ -151,7 +153,9 @@ pub(crate) enum JobOutcome {
 
 | 需要的内容 | 提供方 | server 的用法 | 缺少时的处理 | 状态 |
 | --- | --- | --- | --- | --- |
-| 基础值、域 DTO、描述符、`codec`、`Validate` | protocol | 全部原语 | 无法开始，对应 [#14](https://github.com/Field-888/mdctrl/issues/14) | 已确认的长期设计 |
+| 基础值、域 DTO、描述符、`codec`、`Validate` | protocol | 全部原语 | 先做不依赖协议类型的根发现、锁与状态机，对应 [#14](https://github.com/Field-888/mdctrl/issues/14) | 长期设计已确认，阶段设计在 [#24](https://github.com/Field-888/mdctrl/pull/24) 评审 |
+| `validate_path_prefix` 与 `Option<String>` 前缀字段 | protocol | `document.list`、`search.*` 的前缀校验 | 用同等规则的内部函数代替 | 待跨模块确认（[#24](https://github.com/Field-888/mdctrl/pull/24)） |
+| `link_target_text`、`SourceMap` | render | 物化链接目标与锚点 | 用固定模型验证目标解析 | 阶段设计在 #24 评审 |
 | `Timestamp::{from_unix_millis, unix_millis}` | protocol | 观察时间、事件、数据库列 | 用固定时间夹具开发，持久化接入前对齐转换接口 | 已确认（P6） |
 | `Workspace::classify`、`validate_document_path`、`assemble_config` | core | 启动、路径、配置 | 无法开始 | 已确认 |
 | `Document::{from_observation, observe, summary, check_exact_version}` | core | 已发布清单 | 无法开始 | 已确认 |
@@ -162,20 +166,44 @@ pub(crate) enum JobOutcome {
 | `DocModelKey`、`DocLayoutKey` | render | 模型按内容指纹、parser 版本、解析选项版本复用，布局键另含宽度 | 用固定模型验证状态机 | 已确认（P8） |
 | `DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` | render | 跨线程共享 `Arc` | 必须满足，用编译期断言检查 | 已确认（[#24](https://github.com/Field-888/mdctrl/pull/24)） |
 | 宽度与断行规则 | render | 按相同规则维护 server 的定位测试夹具 | 使用固定宽度与语料 | 已确认（[#24](https://github.com/Field-888/mdctrl/pull/24)） |
-| `media` 占位 | server 内 media | MVP1 不调用，见[媒体处理](view.md#6-媒体与诊断) | — | 已对齐长期降级规则 |
+| `media` 占位 | server 内 media | 只使用类型转发构造不可显示的 `MediaMetrics`，不调用运行时媒体服务，见[媒体处理](view.md#6-媒体与诊断) | — | 与 #24 的媒体边界一致 |
 
 ### 4.2 clients
 
 | 需要的内容 | 用法 | 约束 | 状态 |
 | --- | --- | --- | --- |
-| `transport::start(ServerCore) -> Result<(TransportHandle, EmbeddedClient), ErrorReport>` | `start_embedded` 最后一步 | 启动自己的线程，接上 `EventSink` | 内部，入口名待对齐 |
-| `TransportHandle::{begin_drain, stop}` | 关闭流程 | `begin_drain` 停止接入并发送 `runtime.session_closing`，`stop` 关闭通道并等待线程 | 内部 |
+| `transport::start` | `start_embedded` 最后一步 | 接上 `EventSink`，返回处于 Handshaking 的 client | 内部 |
+| `TransportHandle::{begin_drain, stop}` | 关闭流程 | 只由 `ServerHandle` 持有和调用，不提供释放锁的途径 | 内部 |
 | policy 授权 | 在 `dispatch` 之前完成 | server 核心不重复判断 principal | 已确认 |
-| 请求截止时间 | `DispatchContext.deadline` | 由 `timeout_ms` 与上限计算 | 内部 |
+| 请求截止时间 | `DispatchContext.deadline` | transport 只计算一次，不自行计时，见[装配设计](assembly.md#54-servercore) | 内部 |
 | `EmbeddedClient::request_wait<P>` | CLI 获取完整响应 | `Result<Reply<P::Reply>, ClientError>`，保留业务错误和警告 | 已确认（P2） |
 | 会话 Job 登记与取消 | 将 `index.status` 与本会话的 `Accepted` 记录比对 | 仅本会话已接受且仍可取消的 Job 显示取消入口 | 已确认（P9） |
 
-两种超时由 P2 的返回值区分。服务端返回 `runtime.timeout` 时保留完整的 `Ok(reply)`，调用方可读取 `error()` 和 `warnings()`。本地等待到期或通道断开且未收到合法回复时，返回 `Err(ClientError)`。CLI 保留服务端的错误与警告。本地等待超时时，CLI 将 `ClientError::Timeout` 映射为 `runtime.timeout`，设置 `retryable=true` 和 `details.origin="client_wait"`，退出码为 4。警告不改变退出码。
+transport 向 assembly 提供的内部签名为：
+
+```rust
+pub(crate) fn start(core: ServerCore) -> Result<(TransportHandle, EmbeddedClient), ErrorReport>;
+
+impl TransportHandle {
+    /// Stops accepting requests and queues `runtime.session_closing`. Idempotent.
+    pub(crate) fn begin_drain(&self);
+    /// Closes the channel and joins transport threads, if any, before `deadline`.
+    pub(crate) fn stop(self, deadline: Instant) -> Result<(), ErrorReport>;
+}
+```
+
+`start` 失败时由 transport 回收自己的资源，再由 `StartupGuard` 回收其余部分。`stop` 之后 client 端只会得到 `Disconnected`。
+
+涉及时间的四种上限互不替代：
+
+| 时限 | 计时方 | 数值 | 到期结果 |
+| --- | --- | --- | --- |
+| 服务端请求超时 | server 分派线程 | `timeout_ms`，默认 30 s，上限 300 s | `Ok(reply)`，错误码 `runtime.timeout` |
+| client 本地等待 | `EmbeddedClient::request_wait` | 由调用方给出，应大于服务端超时 | `Err(ClientError::Timeout)` |
+| CLI 命令总时限 | CLI | 由 clients 设计规定，每次请求按剩余时间换算前两项 | 退出码 4 |
+| 关闭上限 | `ServerHandle::shutdown` | 30 s，单独计算 | `internal`，锁保留到进程退出 |
+
+两种请求超时由 P2 的返回值区分。服务端返回 `runtime.timeout` 时保留完整的 `Ok(reply)`，调用方可读取 `error()` 和 `warnings()`。本地等待到期或通道断开且未收到合法回复时，返回 `Err(ClientError)`。CLI 保留服务端的错误与警告。本地等待超时时，CLI 将 `ClientError::Timeout` 映射为 `runtime.timeout`，设置 `retryable=true` 和 `details.origin="client_wait"`，退出码为 4。警告不改变退出码。
 
 ## 5 crate 内部接口
 

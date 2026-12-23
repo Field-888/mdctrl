@@ -235,9 +235,22 @@ struct StartupBundle {
 
 解析线程数为 `available_parallelism − 1`，限制在 1 到 4。其余数值是初始常量，集中定义在 `assembly/threads.rs`，联调后可按实测调整。
 
-死锁由一条规则排除：**分派线程从不阻塞在发送上，其他线程可以阻塞在向分派线程的发送上。** 分派线程使用 `try_send`，目标队列满时把任务留在本地待发队列，收到该线程的完成消息后再补发。工作线程之间不直接通信。
+死锁由一条规则排除：**分派线程从不阻塞在发送上，其他线程可以阻塞在向分派线程的发送上。** 分派线程使用 `try_send`，目标队列满时把任务留在本地待发区，收到该线程的完成消息后再补发。工作线程之间不直接通信。
 
 索引线程等待模型时阻塞的是自己，分派线程不等待索引线程，所以不会形成环。
+
+待发区不是无界队列。每一类任务都有自然的上限或合并键，达到上限时采用固定的处理：
+
+| 目标 | 待发内容 | 上限与合并 | 达到上限时 |
+| --- | --- | --- | --- |
+| `mdctrl-query` | 查询任务 | 每个任务对应一个在途请求，合计不超过 `max_inflight_requests`（64） | 不会超过，多出的请求在 transport 已被拒绝 |
+| `mdctrl-io`、`mdctrl-parse` | 路径 | 按路径合并，只保留最新目标，后台部分受上表的在途上限约束 | 路径留在路径状态表中等待，条目数不超过清单文档数 |
+| `mdctrl-history` | 观察 | 按[滞后队列](history.md#5-滞后与补记)的 4096 条上限 | 标记为需要全量对账，不丢弃“有变化”这一事实 |
+| `mdctrl-index` | 脏路径 | 按路径合并为集合 | 集合大小不超过清单文档数 |
+| `mdctrl-scan` | 对账请求 | 合并为一次待执行的完整对账 | 不会超过一条 |
+| 后续任务队列 | 内部命令 | 按命令种类与路径合并，最多 8192 条 | 清空路径类命令，改为登记一次完整对账 |
+
+transport 侧的事件积压由每会话事件队列的上限处理，与这里的任务队列分开计算。
 
 ## 5 分派
 
@@ -361,7 +374,21 @@ pub(crate) enum DispatchError {
 
 `dispatch` 在返回 `Ok(())` 后恰好调用一次 `complete`。请求被取消、超时或进入关闭时也会调用，内容为对应错误。`RequestMessage` 被丢弃时，其守卫以 `internal` 完成回复，避免 client 一直等待。
 
-分派线程按截止时间返回 `runtime.timeout`。transport 不需要另设服务端计时器，只处理通道断开。
+transport 与 server 核心的分工如下，每项工作只在一处完成：
+
+| 工作 | 负责方 |
+| --- | --- |
+| 信封字段、会话状态、在途请求、幂等键、在途数量 | transport |
+| 主体与能力授权 | policy，在 `dispatch` 之前 |
+| 服务原语载荷的解码与 `Validate`、路径前缀与边界校验 | `Route` 与各服务 |
+| 回复的编码、`max_message_bytes` 检查 | `Route` |
+| `ErrorReport` 到 `ErrorInfo` 的投影 | `dispatch/error.rs`，transport 直接使用已投影的 `Reply` |
+| 领域事件的载荷编码与 scope | 发布事件的服务 |
+| 按订阅过滤、排队、合并、溢出处理，`runtime.*` 原语与事件 | transport |
+
+**截止时间**。transport 收到请求时计算一次 `deadline = 收到时刻 + min(timeout_ms, 300 s)`，未指定 `timeout_ms` 时取 30 s，写入 `DispatchContext`。此后只有分派线程依据它计时，返回 `runtime.timeout`；transport 不设计时器，也不改写已收到的回复。client 的本地等待、CLI 命令总时限和 `shutdown` 上限是另外三个独立的时限，见[超时的分工](interfaces.md#42-clients)。
+
+Job 命令在执行前检查截止时间：已经到期就返回 `runtime.timeout` 且不登记任务，一旦登记就立即返回 `Accepted`。因此收到 `runtime.timeout` 可以确定任务没有启动。
 
 ### 5.5 异常
 
@@ -416,7 +443,7 @@ pub(crate) struct ServerEvent {
 }
 ```
 
-`ServerEvent` 的载荷已经是 protocol DTO 的编码结果。transport 负责按订阅过滤、合并和排队，也负责 `runtime.*` 事件。事件在状态提交后才发布，顺序与提交顺序一致。attach 之前产生的事件直接丢弃，client 在订阅后读取当前快照即可。
+`ServerEvent` 的载荷已经是 protocol DTO 的编码结果，topic 与 scope 也已确定。transport 只把它包装成 `WireEvent`，不解释载荷、不再转换。它还负责按订阅过滤、合并和排队，以及 `runtime.*` 事件。事件在状态提交后才发布，顺序与提交顺序一致。attach 之前产生的事件直接丢弃，client 在订阅后读取当前快照即可。
 
 ### 6.4 原语目录与路由
 
@@ -491,7 +518,7 @@ pub(crate) enum ServerError {
 | --- | --- |
 | `code` | 第一条错误的 `code()` |
 | `message` | 英文 `Display` 文本，先经脱敏替换绝对路径 |
-| `retryable` | `dispatch/error.rs` 中按 protocol 错误表编写的函数，未列出的错误码为 `false` |
+| `retryable` | `dispatch/error.rs` 中按 protocol 错误表编写的函数，未列出的错误码为 `false`。transport 为 `runtime.*` 和 `protocol.*` 错误构造 `ErrorInfo` 时使用同一函数 |
 | `details` | 第一条错误的 `details()`，其余错误按顺序进入 `related` |
 | `hint` | 少数可操作的错误提供，例如 `workspace.not_found` 提示运行 `mdctrl init` |
 
