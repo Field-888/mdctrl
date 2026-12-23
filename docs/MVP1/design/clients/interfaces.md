@@ -17,8 +17,8 @@
 | 接口 | 提供方 → 使用方 | 输入 | 输出与错误 |
 | --- | --- | --- | --- |
 | `EmbeddedClient::hello(Hello) -> Result<Welcome, ClientError>` | transport → CLI | Hello | Welcome 或协议/会话错误，不等待 |
-| `EmbeddedClient::request<P: Primitive>(P::Request, RequestMeta) -> Result<RequestId, ClientError>` | transport → CLI/TUI 适配器 | 服务或控制原语的 typed 请求与元数据 | 分配 RequestId；不阻塞 |
-| `EmbeddedClient::request_wait<P: Primitive>(P::Request, RequestMeta, Duration) -> Result<Reply<P::Reply>, ClientError>` | transport → CLI | typed 请求、本地等待超时 | 合法 `Reply<T>`（含 `ok=false` 与 warnings，服务端 `runtime.timeout` 也是 `Ok(reply)`）或本地等待/断开 `ClientError` |
+| `EmbeddedClient::request<P: Primitive>(P::Request, RequestMeta) -> Result<RequestId, ClientError>` | transport → CLI/TUI 适配器 | 服务或控制原语的 typed 请求与元数据 | 分配 RequestId 并占用请求槽，取走回复时释放；不阻塞。会话、信封或请求槽检查未通过时返回 `ClientError::Protocol` |
+| `EmbeddedClient::request_wait<P: Primitive>(P::Request, RequestMeta, Duration) -> Result<Reply<P::Reply>, ClientError>` | transport → CLI | typed 请求、本地等待超时 | 合法 `Reply<T>`（含 `ok=false` 与 warnings，服务端 `runtime.timeout` 也是 `Ok(reply)`）或本地等待到期、断开、提交被拒的 `ClientError` |
 | `EmbeddedClient::poll(Duration) -> Result<Option<ServerMessage>, ClientError>` | transport → CLI/TUI 适配器 | 超时 | Response/Event/Closed 或超时 |
 | `EmbeddedClient::{cancel,subscribe,unsubscribe,job_status,job_cancel}` | transport → CLI | 控制原语载荷 | 协议回复/错误，不等待；`job_status`/`job_cancel` 仅本会话手动 Job，自动任务返回 `runtime.job_not_found` |
 | `EmbeddedClient::close(self)` | transport → CLI | 无 | 结束会话，取消本会话的请求与手动 Job；不停止 server，不释放锁 |
@@ -56,9 +56,12 @@
 | `runtime.hello` | 握手、协商、获取会话/限制 | `Hello`, `Welcome`, `Hello`/`Welcome` 集合字段 | `protocol.version_mismatch`、`protocol.unsupported_primitive`、`protocol.unsupported_capability`、`runtime.handshake_required`、`runtime.handshake_timeout` |
 | `runtime.subscribe` | 订阅 session/workspace/document/job 事件 | `Subscribe`, `Subscribed` | `protocol.invalid_message`、`permission.denied` |
 | `runtime.unsubscribe` | 切换文档/释放 Job 订阅 | `Unsubscribe`, `Unsubscribed` | `runtime.subscription_not_found` |
-| `runtime.cancel` | 取消在途 Unary 查询 | `CancelRequest`, `CancelResult` | `runtime.request_not_found`、`runtime.cancelled` |
+| `runtime.cancel` | 取消尚未得到回复的请求 | `CancelRequest`, `CancelResult` | `runtime.request_not_found`，含回复已产生但未取走的情形。`runtime.cancelled` 是原请求的回复，不由本原语返回 |
 | `runtime.job.status` | 查询本会话手动索引 Job 当前状态 | `JobStatusRequest`, `JobInfo` | 未知 Job 或自动任务 Job 返回 `runtime.job_not_found` |
 | `runtime.job.cancel` | 取消本会话手动索引 Job | `JobCancelRequest`, `JobInfo` | 未知 Job 或自动任务 Job 返回 `runtime.job_not_found` |
+
+另有 `runtime.ping`、`runtime.status` 与 `runtime.catalog`，MVP1 的 client 不主动使用。九个控制
+原语在完整模式与只读检查模式下都可用，并出现在 `Welcome.primitives` 与 `runtime.catalog` 中。
 
 `runtime.hello` 的 `Hello` 字段与集合顺序、`Welcome.limits` 以 protocol 实现为准；
 MVP1 必需原语见 [interfaces 原语表](#22-服务原语)。

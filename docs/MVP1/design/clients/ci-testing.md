@@ -76,16 +76,18 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | 原语与能力协商 | required 原语缺失、optional 缺失、required capability 缺失 | required 失败并关闭；optional 降级；缺失项可诊断 |
 | 会话状态 | 握手前请求、重复 hello、关闭后请求 | `runtime.handshake_required`/`protocol.invalid_message`/`runtime.session_closed` |
 | TerminalProfile/limits | 不同 width/height/color_depth/image_protocol/theme_mode；limits 裁剪 | Welcome 返回一致 limits；client 按 limits 裁剪；超限返回 `protocol.limit_exceeded` |
-| 请求关联 | 并行请求、乱序响应、重复 RequestId、在途上限 | 按 RequestId 匹配；冲突/过载错误；响应 generation 回传 |
+| 原语目录 | 完整模式与只读检查模式各握手一次，再读取 `runtime.catalog` | 分别为 9+12 与 9+2 个原语，`Welcome.primitives` 与目录的 ID 相同 |
+| 请求关联 | 并行请求、乱序响应、重复 RequestId | 按 RequestId 匹配；冲突错误；响应 generation 回传 |
+| 请求槽与慢消费者 | 槽上限为 4，提交 4 个普通、Job 与控制请求，等全部回复到达但不读取，再提交；随后逐条取走 | 第 5 个请求立即返回 `runtime.overloaded`，待取回复不超过 4 条；每取走一条释放一个槽，与原语种类无关 |
 | 完整回复 | 带 warning 成功回复、`ok=false` 业务错误、服务端 `runtime.timeout` | 均保持 `Ok(reply)`，保留 server `ErrorInfo` 与 warnings，不转为 `Err` |
-| 超时与取消 | 本地等待超时、通道断开、cancel 在途、cancel 已完成/未知 | 本地等待/断开返回 `Err(ClientError)`；`runtime.timeout`/`runtime.cancelled`/`runtime.request_not_found`；迟到响应丢弃 |
+| 超时与取消 | 本地等待超时、到期瞬间回复到达、通道断开；cancel 在途、回复已到达未取走、已取走、未知 ID | 本地等待/断开返回 `Err(ClientError)`，迟到响应丢弃并释放槽。cancel 在途时返回 `CancelResult`，原请求得到 `runtime.cancelled` 或正常结果；其余三种返回 `runtime.request_not_found` |
 | 幂等键 | 重复请求执行中、成功后重试、可重试错误后重试 | `runtime.request_in_progress`/相同 `job_id`/重新执行；容量淘汰语义 |
 | Job 订阅竞态 | 任务在 `Accepted` 前、订阅前、订阅后完成；终态后到达旧进度 | client 都得到终态且不倒退，见 [Job 表](transport-policy.md#53-job-表) |
 | Job（手动/自动） | 手动 `index.update`/`rebuild` Accepted、进度、完成、失败、取消、未知 Job；自动任务仅经 `index.status.task` | 手动 Job 进会话表且事件/`runtime.job.status` 一致；自动任务无 Job 表、无 `runtime.job.*`，查询/取消返回 `runtime.job_not_found`；终态结果可解码 |
-| 订阅/事件 | `Session`/`Workspace`/`Document`/`Job` scope、topic 过滤、同 scope 顺序、事件合并、队列溢出 | 只投递匹配事件；`Session` scope 接收 `resync_required`/`session_closing`；无 `media.*` 事件；溢出保留订阅 |
-| policy | User 允许/未知原语/能力缺失/非 User/未授权 scope | 允许或 `protocol.unsupported_primitive`/`permission.denied` |
+| 订阅/事件 | `Session`/`Workspace`/`Document`/`Job` scope、topic 过滤、同 scope 顺序、事件合并、队列溢出 | 只投递匹配事件；`Session` scope 接收 `resync_required`/`session_closing`；无 `media.*` 事件；溢出保留订阅，步骤与断言见 [E-15](../server/testing.md#38-e-组跨方向契约与联调) |
+| policy | User 允许/未知原语/能力缺失/非 User/未授权 scope | 允许或 `protocol.unsupported_primitive`/`permission.denied`；非 User 对 12 个服务原语全部被拒绝 |
 | 错误投影与警告 | `ErrorReport` 多错误、`history.lagged`、`index.pinyin_unsupported` | primary `ErrorInfo` + `details.related`；warnings 独立，pinyin 警告不改变结果 |
-| 关闭/排空 | client close 后 server 仍运行；shutdown、分派线程退出、重复关闭 | close 不释放锁；shutdown 发送 `runtime.session_closing`，返回后锁已释放，等待中的调用得到 `Disconnected` |
+| 关闭/排空 | client close 后 server 仍运行；shutdown、分派线程退出、重复关闭、事件溢出后关闭 | close 不释放锁；shutdown 发送 `runtime.session_closing`，溢出时也不丢失；等待中的调用得到 `Disconnected`。锁的结果见 [A-10](../server/testing.md#31-a-组装配与生命周期) |
 | 并发 | 分派线程持续发布事件，同时 client 请求、轮询、关闭 | 无死锁；`publish` 不等待 client |
 
 ### 3.2 TUI

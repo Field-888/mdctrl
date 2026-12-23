@@ -71,7 +71,7 @@ assembly ──> transport ──> policy ──> protocol
 | `init_workspace(InitOptions)` | `mdctrl init` 的会话前入口，不属于服务原语，不创建会话，返回时已释放锁 |
 | `start_embedded(ServerOptions)` | 完成根发现、锁、状态补全、服务注册与监听就绪后返回 `ServerHandle` 与处于 `Handshaking` 的 `EmbeddedClient`，不等待初扫与索引构建 |
 | `ServerOptions.mode` | `StartupMode::Full` 用于 `open`、`search`、`find`；`StartupMode::Inspect` 用于 `status`，只提供 `workspace.status` 与 `index.status`，见[只读检查模式](../server/assembly.md#33-只读检查模式)。这是待跨模块确认的新增公共类型 |
-| `ServerHandle::shutdown(self)` | 唯一的整机关闭入口，返回后才能认为锁已释放。`Drop` 执行同一流程，但错误只能写日志，正常退出路径必须显式调用 |
+| `ServerHandle::shutdown(self)` | 唯一的整机关闭入口。返回 `Ok` 时锁已释放；返回错误时，只有线程超时才继续持有锁，见[超时与异常](../server/assembly.md#82-超时与异常)。`Drop` 执行同一流程，但错误只能写日志，正常退出路径必须显式调用 |
 | `report_to_error_info(ErrorReport)` | 启动与初始化错误的唯一投影函数。CLI 按 `ErrorInfo` 映射输出与退出码，不解析英文 message |
 
 transport 与 assembly 之间的内部签名是 `transport::start(core: ServerCore) -> Result<(TransportHandle, EmbeddedClient), ErrorReport>`，以及 `TransportHandle::{begin_drain, stop}`，见 [server 接口约定](../server/interfaces.md#42-clients)。
@@ -109,8 +109,8 @@ struct Shared {
 
 | 方向 | 过程 | 上限 |
 | --- | --- | --- |
-| client → server | 在调用线程上完成会话、在途、幂等与授权检查，再调用 `ServerCore::dispatch` 放入分派线程的有界队列。`runtime.*` 原语直接在此处理 | 在途请求不超过 `max_inflight_requests`，分派队列满返回 `runtime.overloaded` |
-| server → client | `ReplySink`、`EventSink` 与 `JobSink` 的实现把结果放入 `responses` 或 `events` 并唤醒 client，由 `poll` 取出 | 回复数受在途上限约束，事件数受 `max_event_queue` 约束 |
+| client → server | 在调用线程上完成会话、在途、幂等与授权检查，再调用 `ServerCore::dispatch` 放入分派线程的有界队列。`runtime.*` 原语直接在此处理 | 请求槽不超过 `max_inflight_requests`，分派队列满返回 `runtime.overloaded` |
+| server → client | `ReplySink`、`EventSink` 与 `JobSink` 的实现把结果放入 `responses` 或 `events` 并唤醒 client，由 `poll` 或 `request_wait` 取出 | 回复取走后才释放请求槽，所以 `responses` 不超过 `max_inflight_requests`；事件数受 `max_event_queue` 约束 |
 
 - 持锁期间只做内存操作，不调用 `ServerCore`，也不等待。因此分派线程发布事件或回复时不会阻塞，也不会形成锁环。
 - 没有为 transport 另设线程和请求队列，因为分派线程的输入队列已经是有界队列，再加一级只会多一处需要关闭和排空的状态。请求和回复仍以 `WireRequest`、`WireResponse` 表达，将来的 IPC 端点可以替换 `embedded.rs` 而不影响会话逻辑。
@@ -135,7 +135,8 @@ struct Session {
     created_at: Instant,
     /// Present after a successful `runtime.hello`.
     context: Option<SessionContext>,   // defined in policy, see section 7.1
-    primitives: BTreeSet<PrimitiveId>, // negotiated
+    /// Same IDs as the server catalog, control primitives included.
+    primitives: BTreeSet<PrimitiveId>,
     terminal: Option<TerminalProfile>,
     limits: RuntimeLimits,
 }
@@ -181,7 +182,9 @@ struct Session {
      `workspace.not_initialized` 由启动入口返回错误。
 5. server 生成 `SessionId`、保存会话，返回 `Welcome { protocol, wire_schema_version,
    session_id, server, workspace, principal, primitives, server_capabilities,
-   client_capabilities, limits }`。
+   client_capabilities, limits }`。`primitives` 是 server 目录的全部 ID，不按 `Hello` 中列出的
+   原语裁剪：完整模式为 9 个控制原语与 12 个服务原语，只读检查模式为 9 个控制原语与
+   `workspace.status`、`index.status`，与 `runtime.catalog` 的结果相同。
 6. client 校验 `Welcome` 的工作区、principal、原语与 limits，进入 `Active`，并按
    [第 6 节](#6-订阅与事件投递) 建立订阅。重复 `runtime.hello` 返回
    `protocol.invalid_message`。
@@ -198,7 +201,7 @@ struct Session {
 | --- | --- | --- |
 | client 调用 `close` 或被丢弃 | 会话进入 `Closed`，清空请求表、订阅与待取队列，调用 `ServerCore::close_session` | 取消该会话的在途请求与手动 Job。自动任务继续，锁保留 |
 | `ServerHandle::shutdown` | `begin_drain`：进入 `Draining`，新请求返回 `runtime.session_closed`，发送 `runtime.session_closing`，尽力投递已完成的回复；`stop`：进入 `Closed` | 按[关闭顺序](../server/assembly.md#8-关闭)取消任务、等待线程并释放锁 |
-| 分派线程异常退出 | `EventSink` 随该线程析构，端点由此得知。在途请求由 server 的守卫以 `internal` 完成，随后投递 `Closed { reason }` | `shutdown` 等待其余线程后释放锁 |
+| 分派线程异常退出 | `EventSink` 随该线程析构，端点由此得知。在途请求由 server 的守卫以 `internal` 完成，随后投递 `Closed { reason }` | `shutdown` 等待其余线程，锁按[超时与异常](../server/assembly.md#82-超时与异常)处理 |
 
 - `Closed` 只在 server 主动结束会话时投递一次，之后 `poll` 返回 `Err(ClientError::Disconnected)`。`stop` 执行后不再投递任何消息，直接返回 `Disconnected`。
 - 会话已由 server 关闭时，`close` 直接返回成功。
@@ -209,7 +212,7 @@ struct Session {
 ### 5.1 客户端会话 API
 
 ```rust
-pub struct EmbeddedClient { /* Arc<Endpoint>, next request id, buffered messages */ }
+pub struct EmbeddedClient { /* Arc<Endpoint>, next request id */ }
 
 impl EmbeddedClient {
     pub fn hello(&mut self, hello: Hello) -> Result<Welcome, ClientError>;
@@ -256,12 +259,12 @@ pub enum ClientError {
 | 方法 | 是否等待 | 行为 |
 | --- | --- | --- |
 | `hello`、`cancel`、`subscribe`、`unsubscribe`、`job_status`、`job_cancel` | 否 | 控制原语在调用线程上由端点直接处理并返回结果，因此不需要超时参数。`ok=false` 转换为 `ClientError::Protocol` |
-| `request` | 否 | 分配会话内 `RequestId`、编码并提交，回复由 `poll` 取得。`P` 可以是服务原语，也可以是控制原语，后者的回复同样进入待取队列。在途请求已满时立即返回 `Protocol(runtime.overloaded)`，不排队 |
-| `request_wait` | 是 | 等待匹配的回复，供 CLI 一次性命令使用。等待期间收到的其他消息保存在本地，由之后的 `poll` 按原顺序返回 |
+| `request` | 否 | 分配会话内 `RequestId`、编码并提交，回复由 `poll` 取得。`P` 可以是服务原语，也可以是控制原语，后者的回复同样进入待取队列并占用请求槽。会话状态、信封或请求槽检查未通过时立即返回 `Protocol`，不排队，也不产生回复 |
+| `request_wait` | 是 | 提交后等待匹配的回复，供 CLI 一次性命令使用。它只从 `responses` 中取走 ID 匹配的一条，其他回复与事件留在原队列，由之后的 `poll` 按原顺序返回 |
 | `poll` | 最多 `timeout` | 返回下一条消息。零超时即非阻塞，TUI 每帧以零超时或帧预算调用 |
 
 - 收到合法 `Response` 时 `request_wait` 一律返回 `Ok(Reply<T>)`，包括 `ok=false`、业务错误、`Reply.warnings` 与服务端 `runtime.timeout`；只有本地等待到期、会话断开或未取得合法回复时才返回 `Err(ClientError)`。
-- 本地等待到期时，`request_wait` 对该请求发送一次 `runtime.cancel`，之后到达的回复由端点直接丢弃并释放请求槽。`ClientError::Timeout` 仅表示本地等待到期，不能与服务端 `Reply.error.code = runtime.timeout` 混同。本地等待应长于 `RequestMeta.timeout_ms`，使正常情况下由服务端给出超时回复。
+- 本地等待到期时，`request_wait` 在同一次加锁中检查请求的状态：回复已经到达就正常返回它；否则把请求标记为 `Abandoned` 并取消一次，返回 `Timeout`。之后到达的回复由端点丢弃，同时释放请求槽。`ClientError::Timeout` 仅表示本地等待到期，不能与服务端 `Reply.error.code = runtime.timeout` 混同。本地等待应长于 `RequestMeta.timeout_ms`，使正常情况下由服务端给出超时回复。
 - 取消是尽力而为，最终以原请求响应或 Job 终态为准。
 - `Protocol` 保留 `code`、`retryable` 与 `details`，供 TUI/CLI 分层处理。
 - TUI 的 `Backend` 适配器对所有操作都使用 `request` 与 `poll`，使回复以统一方式到达事件循环。
@@ -272,6 +275,16 @@ pub enum ClientError {
 struct InFlightRequest {
     primitive: PrimitiveId,
     idempotency_key: Option<String>,
+    state: SlotState,
+}
+
+enum SlotState {
+    /// Accepted by the endpoint, no reply yet.
+    Dispatched,
+    /// The reply is in `responses`, not taken by the client yet.
+    Completed,
+    /// `request_wait` gave up. The reply will be dropped on arrival.
+    Abandoned,
 }
 
 struct RequestTable {
@@ -286,16 +299,29 @@ enum IdempotencyEntry {
 }
 ```
 
-每个会话持有自己的请求表，因此键中不含 `SessionId`。处理顺序：
+**请求槽**。`inflight` 的每一项是一个请求槽，占用与释放只有一套规则，对普通请求、Job 请求和经 `request` 发送的控制原语都相同：
+
+| 当前状态 | 触发 | 结果 |
+| --- | --- | --- |
+| — | 通过第 1～3 步 | 登记为 `Dispatched`，占用一个槽 |
+| `Dispatched` | 回复到达 | 放入 `responses`，变为 `Completed`，仍占用槽 |
+| `Dispatched` | `request_wait` 的本地等待到期 | 变为 `Abandoned`，仍占用槽 |
+| `Completed` | client 用 `poll` 或 `request_wait` 取走回复 | 释放 |
+| `Abandoned` | 回复到达 | 丢弃回复并释放 |
+| 任意 | 会话关闭 | 全部释放，之后到达的回复丢弃 |
+
+这样 `responses` 的长度等于 `Completed` 的数量，始终不超过 `max_inflight_requests`。client 停止读取时，新请求得到 `runtime.overloaded`，未取走的回复不会无限增长。server 对每个已分派的请求恰好回复一次，最迟在截止时间，所以 `Abandoned` 的槽一定会释放。`EmbeddedClient` 的 `cancel`、`subscribe`、`job_cancel` 等直接方法不占用槽，在槽已满时仍可调用。
+
+每个会话持有自己的请求表，因此键中不含 `SessionId`。处理顺序如下。第 1～3 步失败时没有登记请求，由 `request` 或 `request_wait` 直接返回 `Err(ClientError::Protocol)`；第 4～6 步失败时请求已经登记，错误作为该请求的回复放入 `responses`：
 
 1. 检查会话状态：`Handshaking` 返回 `runtime.handshake_required`，`Draining` 与 `Closed` 返回 `runtime.session_closed`。
 2. 校验信封与 `RequestMeta`，失败返回 `protocol.invalid_message`。载荷的解码与 `Validate` 由 server 的 `Route` 完成，这里不重复。
-3. 同会话在途的重复 `RequestId` 返回 `runtime.request_id_conflict`，原请求继续；达到 `max_inflight_requests` 返回 `runtime.overloaded`。
+3. 仍占用槽的重复 `RequestId` 返回 `runtime.request_id_conflict`，原请求继续；槽数达到 `max_inflight_requests` 返回 `runtime.overloaded`。通过后登记请求。
 4. 查找原语描述符并通过 `PolicyChecker::authorize`；未知原语返回 `protocol.unsupported_primitive`，无权限返回 `permission.denied`。
 5. 带 `idempotency_key` 时按[下面的规则](#幂等键)处理。
-6. 计算截止时间，登记在途请求。`runtime.*` 控制原语在本地处理，服务原语调用 `ServerCore::dispatch`。返回 `Overloaded` 或 `Closed` 时撤销登记，分别回复 `runtime.overloaded` 与 `runtime.session_closed`。
-7. `ReplySink::complete` 把已投影的 `Reply` 原样放入待取队列，client 取走后释放请求槽。Job 原语的回复是 `Accepted { job_id }`，之后由 Job 表继续跟踪。
-8. `runtime.cancel` 仅作用于本会话在途的 `RequestId`；受理返回 `CancelResult`，原请求以 `runtime.cancelled` 或正常结果结束；未知或已完成返回 `runtime.request_not_found`。
+6. 计算截止时间。`runtime.*` 控制原语在本地处理，服务原语在释放锁之后调用 `ServerCore::dispatch`。它返回 `Overloaded` 或 `Closed` 时，分别以 `runtime.overloaded` 与 `runtime.session_closed` 作为回复，并删除处理中的幂等键记录。
+7. `ReplySink::complete` 把已投影的 `Reply` 原样放入 `responses`，client 取走后释放请求槽。Job 原语的回复是 `Accepted { job_id }`，它与其他回复一样在取走时释放槽，任务本身由 Job 表继续跟踪。
+8. `runtime.cancel` 仅作用于本会话中 `Dispatched` 的请求，受理时返回 `CancelResult`。原请求随后以 `runtime.cancelled` 或正常结果结束，以原请求的回复为准；`runtime.cancelled` 只出现在原请求的回复中，不是 `runtime.cancel` 自己的错误。ID 未知，或回复已经产生（无论是否取走），返回 `runtime.request_not_found`。
 
 截止时间按 [server 的规则](../server/assembly.md#54-servercore)计算一次并写入 `DispatchContext`，只由分派线程计时。transport 不设请求定时器：每个已分派的请求恰好得到一次回复，超时也由这次回复表达，因此不会出现两个 `runtime.timeout`，也不需要丢弃迟到的结果。收到 `runtime.timeout` 的 Job 请求一定没有启动任务。
 
@@ -330,14 +356,15 @@ struct JobRecord {
     created_at: Instant,
 }
 
-pub struct JobTable {
+struct JobTable {
     jobs: HashMap<JobId, JobRecord>,
     max_terminal_records: usize,
 }
 ```
 
-- `index.update` / `index.rebuild` 是 MVP1 的会话 Job 原语；服务原语返回
-  `Accepted { job_id }` 后立即释放请求槽。按 #23 P9，只有本会话手动任务进入 Job 表；
+- `index.update` / `index.rebuild` 是 MVP1 的会话 Job 原语。请求槽在 client 取走
+  `Accepted { job_id }` 时释放，见[请求槽](#52-请求表与关联)；任务运行期间不占用请求槽，
+  由 Job 表独立管理。按 #23 P9，只有本会话手动任务进入 Job 表；
   自动建库与自动增量由 server 持有，共用同一 JobId 分配器，但不登记到会话 Job 表，
   也不发送 `runtime.job.*` 事件；其进度只通过 `index.status.task` 展示。
 - Job 状态迁移：`Queued → Running → Succeeded | Failed`；取消请求进入 `Cancelling`，
@@ -356,7 +383,9 @@ pub struct JobTable {
 
 1. 调用 `ServerCore::next_job_id`，建立暂存记录，连同 `JobSink` 放入 `JobTicket` 后分派。
 2. 任务可能在回复之前就开始甚至完成，`JobSink` 的调用只更新暂存记录，不产生事件。
-3. `Accepted` 放入待取队列时，暂存记录转为正式记录并开始发布事件。index 拒绝时删除暂存记录。
+3. `Accepted` 到达端点时，暂存记录转为正式记录并开始发布事件，即使原请求已是 `Abandoned`。index 拒绝时删除暂存记录。
+
+`Accepted` 因本地等待到期而被丢弃时任务仍在运行，client 用同一幂等键重试即可得到相同的 `job_id`。
 
 client 只有在收到 `Accepted` 后才知道 `job_id`，订阅 `Job(job_id)` 之前的事件不会投递给它。小工作区的更新可能在订阅建立前就完成，因此只靠事件会一直停在“运行中”。client 必须按以下顺序处理：
 
@@ -390,7 +419,7 @@ struct Subscription {
     topics: Option<Vec<EventTopic>>,
 }
 
-pub struct SubscriptionTable {
+struct SubscriptionTable {
     subscriptions: HashMap<SubscriptionId, Subscription>,
 }
 ```
@@ -415,13 +444,14 @@ server 核心通过 `EventSink::publish(ServerEvent)` 交出事件，其中 topi
 | --- | --- | --- |
 | 可合并的状态 | `document.changed`、`workspace.scan_updated`、`index.updated` | topic 与 scope 相同时删除旧的一条，新的排到队尾 |
 | 进度 | `runtime.job.progress` | 同一 Job 只保留最新一条 |
-| 逐条保留 | `workspace.config_changed`、`index.failed`、`history.changed`、其余 `runtime.job.*`、`runtime.session_closing` | 不合并 |
+| 逐条保留 | `workspace.config_changed`、`index.failed`、`history.changed`、其余 `runtime.job.*` | 不合并 |
 | 控制 | `runtime.resync_required` | 以标记形式保存，不占用队列容量，总是最先投递 |
+| 控制 | `runtime.session_closing` | 以标记形式保存，不占用队列容量，溢出时不丢弃，在其余事件之后投递 |
 
 处理流程：
 
 1. 按订阅表过滤 scope 与 topic，没有匹配的事件直接丢弃，不进入队列。同一事件匹配多个订阅时只投递一次。
-2. 队列上限为 `Welcome.limits.max_event_queue`。合并后仍然放不下时，清空队列，把被丢弃事件的 scope 并入 `resync_required` 标记；订阅保持有效，不重放旧事件。标记被取走之前再次溢出只扩大 scope 列表，不产生第二条。
+2. 队列上限为 `Welcome.limits.max_event_queue`。合并后仍然放不下时，清空队列，触发溢出的事件本身也不入队，它与队列中全部事件的 scope 去重后并入 `resync_required` 标记，之后的事件正常入队；订阅保持有效，不重放旧事件。标记被取走之前再次溢出只扩大 scope 列表，不产生第二条。
 3. 队列按提交顺序投递，因此同一 scope 内的次序不变。回复与事件分开排队，`poll` 先返回控制标记，再返回回复，最后返回事件。回复中的快照可能比随后到达的事件更新，client 按版本或状态次序合并，不假设二者的先后。
 4. client 收到 `runtime.resync_required` 后按 `scopes` 重新查询当前状态，保留原订阅关系，具体行为见 [tui.md](tui.md#6-订阅与事件分发)。终态事件也可能被丢弃，所以有手动 Job 在跟踪时必须查询 `runtime.job.status`。
 5. 未知事件 topic 在 client 解码层忽略并记录诊断，不进入领域状态；事件 topic 与错误码分属不同命名空间，不能当作错误码处理。
@@ -492,18 +522,18 @@ MVP1 两个集合均为空，字段仍按协议协商，后续媒体或插件能
 ### 7.2 授权接口与规则
 
 ```rust
-pub struct PolicyChecker {
+pub(crate) struct PolicyChecker {
     registry: Arc<PrimitiveRegistry>,
 }
 
 impl PolicyChecker {
-    pub fn new(registry: Arc<PrimitiveRegistry>) -> Self;
-    pub fn authorize(
+    pub(crate) fn new(registry: Arc<PrimitiveRegistry>) -> Self;
+    pub(crate) fn authorize(
         &self,
         session: &SessionContext,
         descriptor: &PrimitiveDescriptor,
     ) -> Result<(), PolicyError>;
-    pub fn visible_descriptors<'a>(
+    pub(crate) fn visible_descriptors<'a>(
         &'a self,
         session: &SessionContext,
     ) -> Vec<&'a PrimitiveDescriptor>;
@@ -523,7 +553,8 @@ impl PolicyChecker {
    由 transport 的 session 状态机控制。
 
 `visible_descriptors` 用于握手/诊断与目录过滤：只返回当前会话 principal 与能力可见
-的原语。MVP1 的路由仍按请求中的原语 ID 查目录，不依赖目录顺序。
+的原语。MVP1 的会话主体只有 User，所有描述符都允许 User，因此结果等于整个目录，包括控制
+原语。MVP1 的路由仍按请求中的原语 ID 查目录，不依赖目录顺序。
 
 ### 7.3 MVP1 授权结果
 
@@ -535,6 +566,7 @@ impl PolicyChecker {
 | `search.query` / `search.find` | User | Read | 允许 |
 | `index.status` | User | Read | 允许 |
 | `index.update` / `index.rebuild` | User | Write / Job | 允许；业务状态与 `index.busy` 由 index 服务判断 |
+| 以上 12 个服务原语 | User 以外 | — | 全部返回 `permission.denied`，不进入 `dispatch` |
 | 其他域原语 | 任意 | — | MVP1 目录不注册或 policy 拒绝 |
 
 事件订阅也经过 policy：订阅 scope/topic 必须合法且属于当前会话可读域；MVP1 的本地
@@ -574,7 +606,7 @@ pub(crate) fn policy_error<T>(error: PolicyError) -> Reply<T>;
 | 限制 | 传入方式 | transport/client 行为 |
 | --- | --- | --- |
 | `max_message_bytes` | `Welcome.limits` | 发送前裁剪/拒绝；超出映射 `protocol.limit_exceeded` |
-| `max_inflight_requests` | `Welcome.limits` | client 排队/退避；server 超出返回 `runtime.overloaded` |
+| `max_inflight_requests` | `Welcome.limits` | 按请求槽计数，含已回复但未取走的请求；超出时立即返回 `runtime.overloaded`，client 先取走回复再退避重试 |
 | `max_event_queue` | `Welcome.limits` | server 合并/溢出发 `runtime.resync_required`；client 重查 |
 | `max_results` | `Welcome.limits` | client 限制 `PageRequest.limit`；超限 `protocol.limit_exceeded` |
 | `max_view_lines` | `Welcome.limits` | TUI 限制 `viewport.height`；响应超限缩小高度重试 |
@@ -594,7 +626,7 @@ start_embedded
        begin_drain：拒绝新请求，runtime.session_closing
        取消任务，等待各线程停止
        stop：端点 Closed，client 得到 Disconnected
-       释放工作区锁
+       线程全部退出后释放工作区锁
 ```
 
 `stop` 没有需要等待的线程，只切换状态、清空队列并唤醒等待中的 `poll` 与 `request_wait`。
@@ -605,21 +637,27 @@ start_embedded
 
 - 握手：版本 major/minor、required/optional 原语与能力、TerminalProfile、重复
   hello、握手超时；
-- 会话：in-flight 限制、重复 RequestId、乱序响应、generation 回传、超时、取消竞
-  态；`request_wait` 对带 warning/业务错误/服务端超时的合法回复保持 `Ok(reply)`，
+- 请求槽：上限设为 4，client 连续提交且不读取，全部回复到达后第 5 个请求仍得到
+  `runtime.overloaded`，`responses` 长度不超过 4；每取走一条可以再提交一个。Job 的
+  `Accepted` 未取走时同样占用槽。`Abandoned` 的请求在回复到达后释放槽，不出现在 `poll` 中；
+  到期与回复同时发生时，要么返回回复，要么返回 `Timeout`，槽都只释放一次；
+- 会话：重复 RequestId、乱序响应、generation 回传、超时；取消在途请求、回复已到达未取走、
+  已取走、未知 ID 四种情形；`request_wait` 对带 warning/业务错误/服务端超时的合法回复保持 `Ok(reply)`，
   本地等待超时与断开返回 `Err(ClientError)`；等待期间到达的事件之后仍可由 `poll` 取得；
 - 幂等键：处理中、已成功、可重试错误三种情形，以及不同会话使用相同键；
 - Job：`JobSink` 在 `Accepted` 之前调用 `finish`、订阅前完成、订阅后完成；进度合并、
   取消、失败、会话关闭取消手动 Job、终态保留与淘汰；自动任务不进入 Job 表、无
   `runtime.job.*` 事件、`runtime.job.status` / `runtime.job.cancel` 返回
   `runtime.job_not_found`；
-- 订阅/事件：scope/topic 过滤、同 scope 顺序、合并规则、队列溢出后
-  `runtime.resync_required` 最先到达且只有一条；`workspace.scan_updated` 覆盖数量不变改名
+- 订阅/事件：scope/topic 过滤、同 scope 顺序、合并规则；用互不合并的事件触发溢出，核对溢出
+  前后的队列长度、`runtime.resync_required` 最先到达且只有一条、`scopes` 含触发溢出的事件，
+  随后关闭时 `runtime.session_closing` 仍能取得；`workspace.scan_updated` 覆盖数量不变改名
   与分页 `scan_updated_at` 变化；
 - 锁：发布事件与 client 调用并发执行时不出现死锁，分派线程的 `publish` 不等待 client；
 - 警告：`index.pinyin_unsupported` 在搜索、查找、状态的正常回复中独立保留；
 - policy：User 允许列表、未知原语、能力缺失、非 User 主体、事件订阅过滤；
 - 错误：`ErrorReport` 多错误投影、warnings 独立、协议错误码映射；
+- 目录：两种启动方式下 `Welcome.primitives` 与 `runtime.catalog` 的 ID 相同；
 - 关闭：client 关闭后 server 与自动任务继续、`shutdown` 唤醒等待中的 `request_wait`、
   重复关闭、先 `shutdown` 后 `close`、分派线程异常退出。
 
