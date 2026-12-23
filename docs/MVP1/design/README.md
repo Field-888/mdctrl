@@ -30,11 +30,11 @@
 
 | 目录 | 负责人 | 负责范围 | 设计入口 |
 | --- | --- | --- | --- |
-| `foundation/` | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`；server 内 `media` 占位 | 待提交 |
-| `server/` | ylgd0915 | server 组合根与 `workspace`、`document`、`model`、`view`、`history`、`index`、`logging` 等模块 | 待提交 |
+| `foundation/` | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`；server 内 `media` 占位 | 见[第 4.1 节](#41-foundation) |
+| `server/` | ylgd0915 | server 组合根与 `workspace`、`document`、`model`、`view`、`history`、`index`、`logging` 等模块 | 见[第 4.2 节](#42-server) |
 | `clients/` | silkage15 | `mdctrl-tui`、`mdctrl-cli`；server 内 `transport` 与 `policy`；CI | [clients/README.md](clients/README.md) |
 
-每个目录以 `README.md` 为入口，其他文件由负责人按需组织。提交设计时，把上表的“设计入口”改为对应链接。
+每个目录以 `README.md` 为入口，其他文件由负责人按需组织。提交设计时，把入口链接写在[第 4 节](#4-各方向的设计重点)的对应小节，或直接写在上表。
 
 ## 3 编写要求
 
@@ -62,6 +62,8 @@
 ## 4 各方向的设计重点
 
 ### 4.1 foundation
+
+设计入口：[foundation 阶段设计](foundation/README.md)
 
 - MVP1 使用的协议原语、消息类型、事件与错误模型；
 - core 的 Workspace、Document、History 领域模型与 Bus；
