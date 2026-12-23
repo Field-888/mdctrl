@@ -30,7 +30,7 @@
 
 | 目录 | 负责人 | 负责范围 | 设计入口 |
 | --- | --- | --- | --- |
-| `foundation/` | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`；server 内 `media` 占位 | 待提交 |
+| `foundation/` | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`；server 内 `media` 占位 | [foundation 阶段设计](foundation/README.md) |
 | `server/` | ylgd0915 | server 组合根与 `workspace`、`document`、`model`、`view`、`history`、`index`、`logging` 等模块 | 待提交 |
 | `clients/` | silkage15 | `mdctrl-tui`、`mdctrl-cli`；server 内 `transport` 与 `policy`；CI | [clients/README.md](clients/README.md) |
 
