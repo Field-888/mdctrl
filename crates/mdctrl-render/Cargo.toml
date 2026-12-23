@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 mdctrl-core = { workspace = true }
 mdctrl-protocol = { workspace = true }
+thiserror = { workspace = true }
