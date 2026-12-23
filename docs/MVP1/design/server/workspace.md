@@ -419,7 +419,16 @@ pub(crate) struct WorkspaceSnapshot {
 
 `Deleted` 的条目保留在 `Catalog` 中供历史比较，但不进入列表。清单按路径字节序排列，分页直接按偏移切片。
 
-`document.list` 读取 `Listing` 而不是实时状态。初扫期间文档不断加入，如果每加入一篇就改变 `scan_updated_at`，client 会一直从第一页重读。`Listing` 只在合并窗口结束时整体替换，两次替换之间的所有页都来自同一份成员集合，`scan_updated_at` 相同即可安全拼接。代价是列表最多滞后 250 ms，单篇文档的 `document.view` 与 `document.metadata` 仍读取实时状态，不受影响。只有标题或状态变化而成员不变时，也随下一次替换更新，不单独触发事件。
+`document.list` 读取 `Listing` 而不是实时状态。初扫期间文档不断加入，如果每加入一篇就改变 `scan_updated_at`，client 会一直从第一页重读。`Listing` 只在合并窗口结束时整体替换，两次替换之间的所有页都来自同一份成员集合，`scan_updated_at` 相同即可安全拼接。代价是列表最多滞后 250 ms，单篇文档的 `document.view` 与 `document.metadata` 仍读取实时状态，不受影响。
+
+成员不变而某篇文档的摘要变化时，例如标题、状态或版本，`Listing` 同样在合并窗口结束时替换并取得新的 `scan_updated_at`，但不发布事件。这样之后任何一次读取都能得到当前摘要，而单纯的内容修改不会让 client 重新读取整份清单。各种变化的通知方式如下：
+
+| 变化 | `document.changed` | `workspace.scan_updated` | 文件树 |
+| --- | --- | --- | --- |
+| 正文变化，标题不变 | 发布 | 不发布 | 不变，不请求清单 |
+| 当前打开文档的标题或状态变化 | 发布 | 不发布 | client 用随后取得的元数据就地更新该节点 |
+| 其他文档的标题变化 | 发布，但 client 未订阅该路径 | 不发布 | 下次因其他原因读取清单时更新，不保证时限 |
+| 新增、删除、改名、忽略规则变化 | 按[发布规则](document-model.md#43-是否发布-documentchanged) | 发布 | 重新读取清单 |
 
 `workspace.status` 在分派线程上立即回答：
 
@@ -433,7 +442,7 @@ pub(crate) struct WorkspaceSnapshot {
 
 按 [P7](interfaces.md#6-服务端决策与协作分工)，扫描完成、状态或失败区域变化、可见路径集合变化都会触发 `workspace.scan_updated`。新增、删除、改名和忽略规则引起的增减都按路径集合判断。即使 `documents` 数量相同，改名也要刷新文件树。
 
-分派线程从第一次变化起最多合并 250 ms，后续变化不延长窗口。到期后的首次变化开启下一窗口，扫描完成时提前结束当前窗口。每个窗口结束时先替换 `Listing`，再发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`，事件中的 `updated_at` 与随后 `document.list` 返回的 `scan_updated_at` 相同。client 收到事件后通过 `document.list` 重新读取。分页期间 `scan_updated_at` 变化时从第一页重读。
+分派线程从第一次变化起最多合并 250 ms，后续变化不延长窗口。到期后的首次变化开启下一窗口，扫描完成时提前结束当前窗口。每个窗口结束时先替换 `Listing`，再发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`，事件中的 `updated_at` 等于所替换清单的 `scan_updated_at`。client 收到事件后通过 `document.list` 重新读取，此时返回的值不小于事件中的值，更大说明清单又更新过。分页期间 `scan_updated_at` 变化时从第一页重读。
 
 `updated_at` 在同一 server 生命周期内严格递增：
 
@@ -448,9 +457,9 @@ fn next_update(clock: &dyn Clock, last: Option<Timestamp>) -> Timestamp;
 | 正常 | 等于当前时间 |
 | 同一毫秒内再次更新 | 上一次的值加 1 ms，两份清单仍可区分 |
 | 系统时钟回拨 | 从上一次的值继续每次加 1 ms，时钟追上后恢复为当前时间。更新受合并窗口限制，每秒最多约 4 次，因此只会领先于回拨后的时钟，不会越来越快 |
-| 到达 `Timestamp` 上限 | 停留在上限并记录错误日志，此时仍以事件通知变化。有效范围到 9999 年，只有时钟异常才会出现 |
+| 到达 `Timestamp` 上限 | 停留在上限并记录错误日志，此时仍以事件通知变化，client 把等于上限的事件一律视为有新变化。有效范围到 9999 年，只有时钟异常才会出现 |
 
-该值不写入数据库，重启后重新开始；client 的分页也不会跨越 server 生命周期。它只用于区分清单，历史记录中的观察时间仍取自真实时钟。事件投递丢失时，client 按 `runtime.resync_required` 指定的范围重新获取快照。单纯的正文修改由 `document.changed` 通知。
+该值不写入数据库，重启后重新开始；client 的分页也不会跨越 server 生命周期。它只用于区分清单和比较同一次运行内的先后，历史记录中的观察时间仍取自真实时钟。事件投递丢失时，client 按 `runtime.resync_required` 指定的范围重新获取快照。单纯的正文修改由 `document.changed` 通知。
 
 ## 9 异常与降级
 
