@@ -85,6 +85,7 @@ protocol 测试验证 wire 契约、值类型不变量、序列化行为、描�
 | --- | --- | --- | --- |
 | 基础值构造 | 合法与非法 ID、`DocumentPath`、`Timestamp`、`SourcePosition`/`SourceSpan`、`Value` | 合法值保留；非法输入返回校验错误；路径拒绝内部目录与越界段 | [protocol.md](protocol.md#3-基础值模型) |
 | `Timestamp` 毫秒转换 | `-1`、`0`、`1`、闰日、范围边界、越界 | 合法毫秒往返一致；越界返回校验错误；wire 仍为 RFC 3339 UTC 毫秒字符串 | [protocol.md](protocol.md#33-时间范围与通用值) |
+| 路径前缀校验 | 空串、`docs`、`docs/`、`docs/dev`、`/docs`、`docs//`、`../docs`、`.git/`、超过 4096 字节的前缀 | 前四项通过且不改写输入，其余返回校验错误；三个请求 DTO 的 `Validate` 不因前缀非法而失败，错误码由 server 决定 | [protocol.md](protocol.md#53-document) |
 | 枚举与开放字符串 | 固定枚举 `snake_case`、未知值、开放字符串构造 | 兼容枚举映射 `Unknown`；开放字符串接受合法扩展值 | [protocol.md](protocol.md#71-序列化与-wire-约定) |
 | `Reply` 与错误结构 | 成功、失败、warnings、非法 `Reply` 组合 | 不变量成立；warnings 与 ok/error 正交；`ErrorInfo` 字段稳定 | [protocol.md](protocol.md#41-消息信封与事件范围) |
 | 消息信封与元数据 | `Request`/`Response`/`Event`、`RequestMeta`/`ResponseMeta`、`EventScope` | 可选字段省略与读取规则；scope 形状正确；元数据范围合法 | [protocol.md](protocol.md#41-消息信封与事件范围) |

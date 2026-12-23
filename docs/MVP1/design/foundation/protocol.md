@@ -113,7 +113,7 @@ crates/mdctrl-protocol/src/
 | `domain` | MVP1 服务域 | `common` 共享枚举、workspace/document/view/search/index 载荷及最小 history 事件与警告 |
 | `registry` | 原语声明与目录 | 描述符、策略、`Primitive`/`JobPrimitive`、`PrimitiveRegistry`、静态描述符集合 |
 | `codec` | 类型化与 wire 编解码 | JSON/Value 编解码、请求/回复/Job 结果编解码 |
-| `validate` | 上下文限制校验 | `ValueLimits`、消息大小、结果数量与值深度/长度检查 |
+| `validate` | 上下文限制校验 | `ValueLimits`、消息大小、结果数量与值深度/长度检查，以及路径前缀校验 |
 
 `lib.rs` 负责模块声明与再导出。crate root 公开基础值、信封、`Reply`、错误与校验类型、原语 trait 和注册表；域载荷通过 `domain::workspace`、`domain::document`、`domain::view` 等模块访问，不提供全 crate 的 glob 前导。内部辅助类型、serde 访问器和校验实现细节保持私有或 `pub(crate)`。
 
@@ -327,7 +327,7 @@ sequenceDiagram
 
 ### 4.4 运行时错误与会话控制
 
-MVP1 的运行时错误由 `runtime.*` 与通用 `protocol.*` 共同覆盖。握手前除 `runtime.hello` 外的请求返回 `runtime.handshake_required`；重复 `runtime.hello` 返回 `protocol.invalid_message`；握手超时返回 `runtime.handshake_timeout`；`runtime.hello` 的版本、原语与能力不匹配分别返回 `protocol.version_mismatch`、`protocol.unsupported_primitive`、`protocol.unsupported_capability`。`runtime.hello` 只接受可服务的工作区：`Ready` 与 `LocalOnly` 建立会话；`SharedOnly` 与 `Migrating` 由 server 在开始握手前完成补全或迁移，迁移失败返回 `workspace.schema_migration_failed`；`Error` 按原因返回 `workspace.schema_unsupported` 或 `workspace.state_invalid`；未找到根标记返回 `workspace.not_found`，根标记存在但初始化未完成返回 `workspace.not_initialized`；以上失败均关闭会话。embedded 形态下 `start_embedded` 在返回 client 前执行同一工作区预检，上述 `workspace.*` 错误也可能由启动入口直接返回；协议层 `runtime.hello` 保留相同错误集合与关闭会话语义，供未预检会话或其他 transport 使用。握手阶段主体策略拒绝返回 `permission.denied` 并关闭会话。`mdctrl init` 是会话建立前的显式初始化入口，不属于服务原语。
+MVP1 的运行时错误由 `runtime.*` 与通用 `protocol.*` 共同覆盖。握手前除 `runtime.hello` 外的请求返回 `runtime.handshake_required`；重复 `runtime.hello` 返回 `protocol.invalid_message`；握手超时返回 `runtime.handshake_timeout`；`runtime.hello` 的版本、原语与能力不匹配分别返回 `protocol.version_mismatch`、`protocol.unsupported_primitive`、`protocol.unsupported_capability`。`runtime.hello` 只接受可服务的工作区：`Ready` 与 `LocalOnly` 建立会话；`SharedOnly` 与 `Migrating` 由 server 在开始握手前完成补全或迁移，迁移失败返回 `workspace.schema_migration_failed`，server 以只读方式启动时不执行补全与迁移，改为返回 `workspace.not_initialized`；`Error` 按原因返回 `workspace.schema_unsupported` 或 `workspace.state_invalid`；未找到根标记返回 `workspace.not_found`，根标记存在但初始化未完成返回 `workspace.not_initialized`；以上失败均关闭会话。embedded 形态下 `start_embedded` 在返回 client 前执行同一工作区预检，上述 `workspace.*` 错误也可能由启动入口直接返回；协议层 `runtime.hello` 保留相同错误集合与关闭会话语义，供未预检会话或其他 transport 使用。握手阶段主体策略拒绝返回 `permission.denied` 并关闭会话。`mdctrl init` 是会话建立前的显式初始化入口，不属于服务原语。
 
 | 运行时错误 | 典型场景 | retryable |
 | --- | --- | --- |
@@ -335,9 +335,9 @@ MVP1 的运行时错误由 `runtime.*` 与通用 `protocol.*` 共同覆盖。握
 | `runtime.handshake_timeout` | 握手超时 | true |
 | `runtime.session_closed` | 会话已关闭 | true |
 | `runtime.cancelled` | 在途请求被取消后其原请求的最终结果；取消 Job 以 Job 终态 `Cancelled` 表达 | false |
-| `runtime.timeout` | 请求等待超过 `timeout_ms` 或默认超时 | true |
+| `runtime.timeout` | server 处理请求超过 `timeout_ms` 或 server 默认超时。client 本地等待到期不是 server 回复，由 client 自行表达 | true |
 | `runtime.request_id_conflict` | 同会话 in-flight 请求复用 `RequestId` | false |
-| `runtime.request_in_progress` | 幂等键对应请求仍在执行 | true |
+| `runtime.request_in_progress` | 同一会话内，幂等键对应的请求尚未产生回复；client 应稍后以同一幂等键重试，不得换用新键 | true |
 | `runtime.request_not_found` | 取消未知或已结束的请求 | false |
 | `runtime.job_not_found` | 查询或取消未知/自动任务 Job | false |
 | `runtime.subscription_not_found` | 结束未知订阅 | false |
@@ -378,7 +378,7 @@ MVP1 领域事件的 `EventScope` 映射为：`document.changed` 使用 `Documen
 
 workspace 域只提供 `workspace.status` 一个读原语，返回工作区身份、状态、配置摘要、扫描摘要与可选锁信息。`WorkspaceStatus` 包含 `workspace_id`、`schema_version`、`state`、`display_name`、`config_summary`、`scan_summary` 与可选 `lock`；`display_name` 由 server 从工作区根目录名派生，与 `Welcome.workspace` 使用同一值。`WorkspaceState` 使用 `Ready`、`SharedOnly`、`LocalOnly`、`Migrating`、`Error`，与 core 的状态分类一致；`ScanState` 使用 `Scanning`、`Ready`、`Incomplete`、`Error`；`ScanFailedRegion` 由路径与 `CoverageReason` 组成；`LockMode` 使用 `Embedded`、`Daemon`；`LockInfo` 包含进程、模式、启动时间与协议版本。`workspace.status` 的 `Reply.warnings` 承载 `history.lagged` 等不阻断查询的警告；显式启用 `index.pinyin` 时也承载 `index.pinyin_unsupported`。
 
-`WorkspaceStatus.config_summary` 使用 `ConfigSummary { sections: Vec<String>, warnings: Vec<ConfigWarning> }`；`sections` 取 core 配置模型的分区名，`warnings` 保留结构化信息：`ConfigWarning { layer: ConfigLayerKind, key_path: String, kind: ConfigWarningKind, message: Option<String> }`，其中 `ConfigLayerKind` 取 `Shared` 或 `Local`。`ConfigWarningKind` 取 `UnknownKey`、`SuspectedCredential` 或 `ReloadFailed`：前两项与 core 的 `ConfigWarning` 一一对应，`message` 为空；`ReloadFailed` 用于 server 在配置热加载失败并继续使用旧配置时，把失败原因放入 `message`，此时 `key_path` 为空串。配置内容的完整结构由 core 配置模型维护，wire 只投影摘要与警告。`workspace.scan_updated` 事件 payload 为 `ScanSummary` 的摘要部分：`complete`、`documents`、`failed_regions` 与 `updated_at`，在扫描完成、覆盖变化与可见路径集合变化时发布；数量不变的改名同样触发该事件。250 ms 合并窗口与投递异常后的重新同步由 server 运行时处理，跨模块约定见 `interfaces.md`。
+`WorkspaceStatus.config_summary` 使用 `ConfigSummary { sections: Vec<String>, warnings: Vec<ConfigWarning> }`；`sections` 取 core 配置模型的分区名，`warnings` 保留结构化信息：`ConfigWarning { layer: ConfigLayerKind, key_path: String, kind: ConfigWarningKind, message: Option<String> }`，其中 `ConfigLayerKind` 取 `Shared` 或 `Local`。`ConfigWarningKind` 取 `UnknownKey`、`SuspectedCredential` 或 `ReloadFailed`：前两项与 core 的 `ConfigWarning` 一一对应，`message` 为空；`ReloadFailed` 用于 server 在配置热加载失败并继续使用旧配置时，把失败原因放入 `message`，此时 `key_path` 为空串。配置内容的完整结构由 core 配置模型维护，wire 只投影摘要与警告。`workspace.scan_updated` 事件 payload 为 `ScanSummary` 的摘要部分：`complete`、`documents`、`failed_regions` 与 `updated_at`，在扫描完成、覆盖变化与可见路径集合变化时发布；数量不变的改名同样触发该事件。`updated_at` 与随后 `document.list` 返回的 `scan_updated_at` 取自同一次更新，递增规则见第 5.3 节。250 ms 合并窗口与投递异常后的重新同步由 server 运行时处理，跨模块约定见 `interfaces.md`。
 
 `workspace.config_changed` 在配置热加载生效后发布，字段为 `{ layer, sections, changed_paths, effective_at }`。一次事件对应一个发生变化的配置层；共享层与本地层同时变化时按层分别发布。`sections` 只列出该层实际变化的分区，`changed_paths` 为该层变化键的点分隔路径列表，无法逐键识别时保持空数组，`effective_at` 为该层生效时间。workspace 域的错误常量覆盖 `workspace.not_found`、`workspace.not_initialized`、`workspace.locked`、`workspace.config_invalid`、`workspace.config_conflict`、`workspace.config_forbidden`、`workspace.schema_unsupported`、`workspace.schema_migration_failed`、`workspace.state_invalid`、`workspace.not_writable`、`path.rejected`、`permission.denied` 与 `internal`；其中本阶段不触发的错误码保留常量定义，便于 server 共用错误投影。
 
@@ -395,7 +395,23 @@ document 域提供六个只读原语，覆盖文件树、元数据、大纲、�
 | `document.links` | `DocumentLinksRequest` | `DocumentLinks` | 按源码顺序分页返回出链 |
 | `document.backlinks` | `DocumentBacklinksRequest` | `DocumentBacklinks` | 按来源路径与源码顺序分页返回反链 |
 
-`DocumentListRequest { prefix?, page: PageRequest }` 的 `prefix` 表示工作区相对目录或路径前缀，不是 glob；省略或空串表示从工作区根开始；非空前缀按 `DocumentPath` 词法校验，目录前缀允许末尾携带唯一 `/`（去掉该 `/` 后其余部分按 `DocumentPath` 校验），路径前缀不带末尾 `/`，越界或非法前缀返回 `path.rejected`。`DocumentListReply` 包含 `documents`、`page`、`scan_complete` 与 `scan_updated_at`。
+`DocumentListRequest { prefix: Option<String>, page: PageRequest }` 的 `prefix` 表示工作区相对目录或路径前缀，不是 glob；省略或空串表示从工作区根开始。前缀字段使用 `String` 而不是 `DocumentPath`，因为 `docs/` 带有末尾分隔符，不是合法的文档路径。匹配按 UTF-8 字节前缀进行，末尾是否带 `/` 决定范围，协议各层都不得替请求方补上或去掉它：
+
+| 前缀 | 含义 | 命中示例 |
+| --- | --- | --- |
+| `docs/` | 目录前缀，只匹配该目录下的文档 | `docs/README.md`、`docs/MVP1/README.md` |
+| `docs` | 路径字符串前缀 | 上述两项，以及 `docs-old/a.md`、`docs.md` |
+| `docs/dev` | 目录内的名称前缀 | `docs/devMode.md`、`docs/devPlan.md` |
+
+前缀校验集中在 `validate` 模块的 `validate_path_prefix`，`document.list`、`search.query` 与 `search.find` 共用：
+
+```rust
+pub fn validate_path_prefix(prefix: &str) -> Result<(), ValidationError>;
+```
+
+空串直接通过；非空前缀去掉至多一个末尾 `/` 后，其余部分必须满足 `DocumentPath` 的词法规则，因此 `/docs`、`docs//`、`../docs`、`.git/` 都不合法。DTO 的 `Validate` 不检查前缀，否则失败会被归为 `protocol.invalid_message`；server 在处理请求时调用该函数，并把失败投影为 `path.rejected`。CLI 使用同一函数在发送前快速失败。
+
+`DocumentListReply` 包含 `documents`、`page`、`scan_complete` 与 `scan_updated_at`。`scan_updated_at` 标识本页取自哪一份清单：同一 server 生命周期内，清单成员或扫描摘要每次对外更新都取严格更大的时间值，两页的值相同即表示来自同一份清单。它通常等于更新时刻的 UTC 毫秒；同一毫秒内再次更新或系统时钟回拨时，取上一次的值加 1 ms，因此可能短暂领先于系统时钟，不能当作精确的发生时间。client 只对它做相等比较，发现变化时从第一页重读。
 
 `DocumentMetadataRequest { path }` 返回的 protocol `DocumentMetadata { summary, frontmatter }` 是“摘要 + frontmatter”载荷，不是 core 的 `DocumentMetadata` 领域模型（title、tags、lifecycle、frontmatter）。MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadataRequest { path: DocumentPath }`、`DocumentOutlineRequest { path: DocumentPath }`、`DocumentLinksRequest { path: DocumentPath, page: PageRequest }` 与 `DocumentBacklinksRequest { path: DocumentPath, page: PageRequest }`。它们作为 MVP1 新增的公共 DTO，把长期文档中对 `document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 的路径/分页描述落成具体类型，供 server 投影与 clients 调用共用；设计评审确认后同步补充到 protocol 长期实现文档的域类型清单。
 
@@ -413,7 +429,7 @@ view 域定义 `document.view` 的 `View` 载荷及被其他载荷引用的样�
 
 ### 5.5 search
 
-search 域定义 `search.query` 与 `search.find` 两个只读原语。`SearchQueryRequest { query, path?, page }` 包含查询串、可选路径前缀与分页；`SearchQueryReply` 包含 `hits`、`page` 与 `index_version`；`SearchHit` 包含路径、可选标题、得分与 `SearchSnippet`；`SearchSnippet` 包含片段文本、源码区间与高亮区间列表。`SearchFindRequest { pattern, path?, page }` 包含匹配模式、可选路径前缀与分页；`SearchFindReply` 包含 `hits`、`page` 与 `index_version`；`FindHit` 返回路径、可选标题与可选得分。`path` 与 `document.list` 的 `prefix` 使用同一工作区相对目录或路径前缀规则：不是 glob，省略或空串表示整个工作区，目录前缀仅允许末尾唯一 `/`，去掉末尾 `/` 后其余部分按 `DocumentPath` 校验，非法返回 `path.rejected`。查询串与结果数量上限由 base 限制类别和 server 生效值校验，越界返回 `protocol.limit_exceeded`。
+search 域定义 `search.query` 与 `search.find` 两个只读原语。`SearchQueryRequest { query: String, path: Option<String>, page: PageRequest }` 包含查询串、可选路径前缀与分页；`SearchQueryReply` 包含 `hits`、`page` 与 `index_version`；`SearchHit` 包含路径、可选标题、得分与 `SearchSnippet`；`SearchSnippet` 包含片段文本、源码区间与高亮区间列表。`SearchFindRequest { pattern: String, path: Option<String>, page: PageRequest }` 包含匹配模式、可选路径前缀与分页；`SearchFindReply` 包含 `hits`、`page` 与 `index_version`；`FindHit` 返回路径、可选标题与可选得分。`path` 与 `document.list` 的 `prefix` 使用同一前缀规则和 `validate_path_prefix`（见[第 5.3 节](#53-document)）：省略或空串表示整个工作区，`docs` 与 `docs/` 含义不同，非法前缀返回 `path.rejected`。查询串与结果数量上限由 base 限制类别和 server 生效值校验，越界返回 `protocol.limit_exceeded`。
 
 `domain::index::warnings` 导出 `index.pinyin_unsupported` 警告码常量。显式启用 `index.pinyin` 时，`search.query`、`search.find` 与 `workspace.status` 在正常回复的 `warnings` 中携带该警告，仍按原文匹配，结果、`ok` 与退出码保持不变。search 域错误包括 `index.unavailable`、`path.rejected`、`permission.denied`、`protocol.limit_exceeded` 与 `internal`。
 
@@ -464,7 +480,7 @@ MVP1 的 12 个服务原语描述符统一声明 `principals: [User]`、`capabil
 
 每个内置原语由一个单元标记类型实现 `Primitive`，关联 `Request`、`Reply` 与 `descriptor()`；Job 原语同时实现 `JobPrimitive`，其 `Reply` 为 `Accepted`，`Result` 为 `IndexJobResult`。`Primitive` 与 `JobPrimitive` 定义在 `registry` 模块，描述符返回 `'static` 引用，不持有运行时状态。插件动态命令不在 MVP1 目录中，后续阶段复用 `PrimitiveDescriptor` 与 `PluginCommandRequest`/`PluginCommandResult` 时再注册。
 
-`PrimitiveRegistry` 由 server 启动时构造：收集 `runtime` 与 workspace、document、search、index 四个域中 MVP1 原语的静态描述符集合，逐个 `register`；注册表包含 9 个控制描述符与 12 个服务描述符，`Catalog` 按 ID 排序输出这些描述符。长期文档中的 `workspace.config.get`/`workspace.config.set`、write、history 查询、health、media、agent、plugin 描述符由各自阶段启用，当前保留在长期文档中；server 收到这些原语 ID 时按未知原语返回 `protocol.unsupported_primitive`。server 启动时还需要把注册表、路由表与 Bus 注册集合核对一致，具体校验流程由 server 的 assembly 设计承担。
+`PrimitiveRegistry` 由 server 启动时构造：收集 `runtime` 与 workspace、document、search、index 四个域中 MVP1 原语的静态描述符集合，逐个 `register`；注册表包含 9 个控制描述符与 12 个服务描述符，`Catalog` 按 ID 排序输出这些描述符。长期文档中的 `workspace.config.get`/`workspace.config.set`、write、history 查询、health、media、agent、plugin 描述符由各自阶段启用，当前保留在长期文档中；server 收到这些原语 ID 时按未知原语返回 `protocol.unsupported_primitive`。server 以只读方式启动时可以只提供其中一部分服务原语，`Catalog` 与 `Welcome.primitives` 只列出实际可用的原语，其余同样返回 `protocol.unsupported_primitive`。server 启动时还需要把注册表、路由表与 Bus 注册集合核对一致，具体校验流程由 server 的 assembly 设计承担。
 
 ### 6.3 类型化编解码
 
