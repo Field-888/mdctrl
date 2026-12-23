@@ -1,6 +1,6 @@
 # clients 跨模块接口
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > 本文件列出 clients 方向提供给其他模块的接口，以及从 protocol、core、render 与 server 需要的接口。
 
@@ -99,11 +99,14 @@ MVP1 必需原语见 [interfaces 原语表](#22-服务原语)。
 | `workspace.scan_updated` | `Workspace` | 可见路径集合变化（含数量不变的改名，250 ms 合并）后刷新文件树、分页与扫描覆盖提示 |
 | `workspace.config_changed` | `Workspace` | MVP1 刷新状态/提示（不修改本地主题/键位） |
 | `index.updated` / `index.failed` | `Workspace` | 刷新搜索/反链/索引状态/View 诊断；自动任务完成也更新 `index.status` |
+| `history.changed` | `Workspace` | MVP1 clients 不使用，忽略且不触发 UI 刷新 |
 | `runtime.job.*` | `Job(job_id)` | 仅本会话手动索引任务进度与终态；自动任务只通过 `index.status.task` 展示 |
-| `runtime.resync_required` | 运行时控制事件（载荷列出受影响 scopes） | 按 scope 重新查询当前状态 |
+| `runtime.resync_required` | `Session` | 按载荷列出的 scopes 重新查询当前状态 |
 | `runtime.session_closing` | `Session` | 退出/提示服务关闭 |
-| `media.ready` / `media.failed` | `Document(path)` | MVP1 只保留占位/降级记录，不调用 `media.read` |
 | `IndexJobResult` | Job 终态结果 | TUI 索引面板显示更新/跳过/错误/覆盖；CLI 不在 MVP1 直接暴露 `index` 命令 |
+
+MVP1 无 `media.*` 事件；`View.media` 固定为空数组，媒体内容由 server 降级为普通
+`LineKind::Text` 行与 `Span`，clients 按普通 View 行显示，不依赖媒体描述符或事件。
 
 `RuntimeLimits` 从 `Welcome.limits` 读取：`max_message_bytes`、`max_inflight_requests`、
 `max_event_queue`、`max_results`、`max_view_lines`。客户端不硬编码上限，只使用协议公布
@@ -156,8 +159,13 @@ P1、P2、P5、P7、P9，结论已写回设计文档：
 
 | 编号 | clients 确认结论 | 设计落点 |
 | --- | --- | --- |
-| P1 | 同意按依赖表分批引入基础依赖；clients 直接依赖维持 #17 结论，不直接依赖 `libsimple`。`libsimple` 仅在 SV-09 独立验证通过并获人工确认后加入 workspace；若回退 FTS5 `trigram`/短查询扫描，clients 协议不变。任务 1 继续记录包含嵌入 server 的 CLI release/`cargo bloat` 基线。 | [README](README.md#41-依赖与体积影响) · [tasks](tasks.md#1-实现前提) |
+| P1 | 同意按依赖表分批引入基础依赖；clients 直接依赖维持 #17 结论，不直接依赖 `libsimple`。`libsimple` 仅在 SV-09 独立验证通过并获人工确认后加入 workspace；MVP1 平台基线为 Ubuntu-24.04 LTS，SV-09 验证以该平台为准，三平台构建不作为 MVP1 门禁；若回退 FTS5 `trigram`/短查询扫描，clients 协议不变。任务 1 继续记录包含嵌入 server 的 CLI release/`cargo bloat` 基线。 | [README](README.md#41-依赖与体积影响) · [tasks](tasks.md#1-实现前提) |
 | P2 | 同意 `EmbeddedClient::request_wait` 返回 `Result<Reply<P::Reply>, ClientError>`；合法回复（含 `ok=false`、warnings、服务端 `runtime.timeout`）返回 `Ok(reply)`，本地等待超时或断开返回 `Err(ClientError)`。CLI 保留服务端错误/警告，本地等待超时合成客户端 `ErrorInfo` 并映射退出码 4。 | [transport-policy](transport-policy.md#51-客户端会话-api) · [cli](cli.md#44-错误与资源处理) |
 | P5 | 同意显式启用 `index.pinyin` 时由 server 在 `search.query`、`search.find`、`workspace.status` 返回 `index.pinyin_unsupported` 警告（code 由 protocol 导出），仍按原文匹配；CLI/TUI 按通用 warning 展示，不视为错误，不改变退出码。 | [cli](cli.md#32-cli-信封) · [tui](tui.md#8-错误处理与降级) · [transport-policy](transport-policy.md#81-错误边界) |
 | P7 | 同意可见路径集合变化即发布 `workspace.scan_updated`（数量不变的改名也触发），250 ms 内合并；TUI 重新拉取当前可见前缀与根页，保留仍存在路径的展开/选中状态，分页期间 `scan_updated_at` 变化从第一页重读。 | [tui-interaction](tui-interaction.md#32-加载与刷新) · [tui](tui.md#62-事件处理表) |
 | P9 | 同意所有任务共用 JobId 分配器，但只有本会话手动 `index.update`/`index.rebuild` 的 `Accepted` 进入会话 Job 表；自动任务只通过 `index.status` 展示进度，不发送 `runtime.job.*`，查询/取消返回 `runtime.job_not_found`；仅本会话已接受且仍可取消的手动 Job 显示取消入口。 | [transport-policy](transport-policy.md#53-job-表) · [tui-interaction](tui-interaction.md#7-索引更新重建与-job-状态) |
+
+另按 foundation 阶段设计（PR #24）对齐：MVP1 平台基线为 Ubuntu-24.04 LTS；媒体内容
+在 server 侧降级为普通 `ViewLine`/`Span`，`View.media = []` 且无媒体事件；MVP1 实际
+订阅 scope 为 `Session`、`Workspace`、`Document(path)`、`Job(job_id)`，索引领域事件
+使用 `Workspace` scope，`Index`/`Health`/`Agent`/`Plugin` scope 保留但不订阅。

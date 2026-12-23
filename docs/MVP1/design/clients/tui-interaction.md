@@ -1,6 +1,6 @@
 # TUI 交互方案
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > MVP1 的交互围绕“找—读—跳转”：文件树与搜索找文档，文档面板读内容，大纲、反链、链接与导航栈负责跳转。
 
@@ -153,14 +153,16 @@ pub struct TreeNode {
 - 文档面板消费 `View`；不解析 Markdown，不计算行宽、断行或表格布局；
 - 首次打开请求 `DocumentViewRequest { path, viewport, version: None, theme_mode }`；
   返回 `View { document, version, viewport, total_lines, lines, media, diagnostics }`；
+  MVP1 `View.media` 固定为空数组。
 - 滚动只改变 `viewport.start_line`；当前视口缓存命中时立即重绘，未命中时按缓存视口
   请求 `exact`（同版本）或 `latest`（失效后）；`max_view_lines` 限制单次高度；
 - 状态栏显示路径、当前布局行/`total_lines`、模式、文档版本（可简写）、索引状态与
   连接状态；不显示 server 绝对路径；
 - 行内诊断 `ViewDiagnostic` 在对应 `source_span` 显示标记/下划线，详情浮层显示
   `severity`、`code`、`message`；workspace 级健康结果不在 MVP1 TUI 展示；
-- `media` 描述符在 MVP1 显示占位或 `fallback` 文本/源码；不调用 `media.read`，不进入
-  图片协议渲染。
+- 媒体在 MVP1 已由 server 降级为普通 `LineKind::Text` 行与 `Span`（公式/Mermaid 源码、
+  图片替代文本与目标）；client 按普通文本行栅格化，不消费 `View.media`，不调用
+  `media.read`，不依赖媒体事件或图片协议渲染。
 
 ### 4.2 大纲
 
@@ -393,7 +395,7 @@ pub struct IndexTaskView {
 
 - 文件树：分页、扫描覆盖不完整、展开/折叠、刷新后保持选择、删除当前文档、数量不变
   的改名触发刷新、`scan_updated_at` 变化重置分页；
-- 阅读：滚动/翻页、缓存、`max_view_lines`、诊断标记、媒体占位；
+- 阅读：滚动/翻页、缓存、`max_view_lines`、诊断标记、媒体降级文本；
 - 大纲/反链：定位跳转、索引缺失降级、`IndexVersion` 过期；
 - 搜索：去抖、过期响应丢弃、空结果/截断/错误、`highlights` 首个区间跳转、空
   `highlights` 从起点打开、`find` 无坐标行为、`index.pinyin_unsupported` 警告不影响结果；

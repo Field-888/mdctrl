@@ -1,6 +1,6 @@
 # MVP1 clients 阶段设计
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > 在 MVP1 中交付 embedded 形态的 TUI、CLI、server 内 transport/policy 与 CI，完成“找—读—跳转”的只读客户端路径。
 
@@ -44,7 +44,7 @@ mdctrl init → mdctrl open <path>
 
 - daemon、本地 IPC、`mdctrl serve` 与多客户端连接；
 - CLI `index`、`check`、`health`、`mcp`、`plugin` 等命令；
-- 公式、Mermaid 与图片的实际渲染（MVP1 显示源码或占位）；
+- 公式、Mermaid 与图片的实际渲染（MVP1 将源码/替代文本作为普通 View 行显示）；
 - 健康检查面板与健康规则（TUI 只保留入口占位）；
 - 编辑、写入审批、撤销、历史树展示与版本恢复；
 - 插件宿主、Agent 与 MCP；
@@ -108,10 +108,10 @@ mdctrl-cli ──┘
 
 server 侧依赖选型与引入顺序按 [#23](https://github.com/Field-888/mdctrl/issues/23) P1
 确认：clients 直接依赖维持 #17 结论，不直接依赖 `libsimple`、`rusqlite` 等 server
-依赖；`libsimple` 仅在 SV-09 独立验证 Windows、Linux、WSL 的构建、离线运行、召回与体积，
-验证通过并获人工确认后才加入 workspace；若回退 FTS5 `trigram`/短查询扫描，clients
-协议不变。`mdctrl-cli` 嵌入 server，其 release 体积基线包含 server 依赖，仍在任务 1
-记录。
+依赖；`libsimple` 仅在 SV-09 独立验证离线运行、召回与体积，MVP1 平台基线为
+Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门禁；验证通过并获人工
+确认后才加入 workspace；若回退 FTS5 `trigram`/短查询扫描，clients 协议不变。
+`mdctrl-cli` 嵌入 server，其 release 体积基线包含 server 依赖，仍在任务 1 记录。
 
 | 依赖 | 用途 | 许可 | 使用位置 | 体积影响 | 状态 |
 | --- | --- | --- | --- | --- | --- |
@@ -162,6 +162,7 @@ server 侧依赖选型与引入顺序按 [#23](https://github.com/Field-888/mdct
 | 跨模块接口与技术决策（P1～P9） | CLI/TUI 契约、文件树刷新、拼音警告与自动任务展示 | [#23](https://github.com/Field-888/mdctrl/issues/23) 已确认 clients 项 P1/P2/P5/P7/P9；结论见 [interfaces.md](interfaces.md#5-跨方向确认结果) |
 | protocol implementation 的枚举 wire 值（`snake_case`）与既有 clients 文档示例不一致 | CLI JSON、快照与文档一致性 | [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认方案一：wire 值保持 `snake_case`，既有 CLI/TUI 文档另开修正 PR |
 | `EventScope::Document` 仅覆盖单个文档路径；TUI 切换文档时需更新订阅 | 当前文档刷新与事件覆盖 | TUI 切换文档时更新订阅；按 [#23](https://github.com/Field-888/mdctrl/issues/23) P7，`workspace.scan_updated` 覆盖数量不变改名，见 [tui-interaction.md](tui-interaction.md#32-加载与刷新) |
+| foundation 的媒体降级与事件 scope 约定（PR #24） | 媒体展示与订阅范围 | 已按 foundation 设计对齐：`View.media=[]`，媒体按普通 `LineKind::Text` 显示，无 `media.*` 事件；MVP1 订阅 `Session`/`Workspace`/`Document`/`Job` scope |
 | 终端 ambiguous-width 字符与中文宽度 | 本地标签与预览对齐 | 与 foundation 宽度夹具共同确认，见 [tui-rendering.md](tui-rendering.md) |
 
 ## 6 验收对应
@@ -194,4 +195,5 @@ server 侧依赖选型与引入顺序按 [#23](https://github.com/Field-888/mdct
 - [x] 测试方案、验收标准与任务拆分覆盖 MVP1 验收标准；
 - [x] 与现有 crate 技术文档一致；发现的枚举 wire 值冲突已登记 [#19](https://github.com/Field-888/mdctrl/issues/19)；
 - [x] 新增依赖已确认并补充体积影响说明 [#17](https://github.com/Field-888/mdctrl/issues/17)；server 嵌入式入口与跨模块接口已确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；枚举 wire 值已确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；跨方向决策 P1/P2/P5/P7/P9 已确认并落写设计 [#23](https://github.com/Field-888/mdctrl/issues/23)；
+- [x] 已按 foundation 阶段设计（PR #24）对齐媒体降级、订阅 scope 与 Ubuntu-24.04 LTS 平台基线；
 - [x] 文档链接、格式与 `docs/MVP1/design/README.md` 的 clients 设计入口已更新；文档状态为 `评审中`。

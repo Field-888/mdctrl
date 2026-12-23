@@ -1,6 +1,6 @@
 # TUI 布局、栅格化与终端适配
 
-> 文档状态：评审中 · 最后复核：2026-12-18
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > 窗格布局与栅格化由 client 负责；文档布局、断行、显示宽度与语义样式由 server 的 DocLayout/View 提供。
 
@@ -20,8 +20,8 @@ client: View → 行/片段模型 → 样式解析 → Cell Grid → dirty diff 
   `Span.display_width` 是布局依据。
 - client 负责窗格布局、状态栏、面板/覆盖层、Cell Grid、主题映射、终端能力与局部截断。
 - 首版每次请求返回完整 `View`；`view.incremental` 不参与 MVP1 协商；没有水平偏移。
-- 媒体在 MVP1 只显示服务端给出的源码/占位/`fallback`；MVP1 不调用 `media.read`，也不
-  进行图片协议编码。
+- 媒体在 MVP1 由 server 降级为普通 `LineKind::Text` 行与 `Span`（公式/Mermaid 源码、
+  图片替代文本与目标）；client 按普通 View 行栅格化，不调用 `media.read`，不进行图片协议编码。
 
 ## 2 窗格布局
 
@@ -130,12 +130,13 @@ pub fn compute_layout(
 | `viewport` | 实际视口；`start_line` 以 server 返回为准，`width` 匹配文档窗格 |
 | `total_lines` | 滚动范围与行号显示 |
 | `lines: [ViewLine]` | 当前视口中的布局行 |
-| `media: [MediaDescriptor]` | 占位与 fallback（MVP1 不加载图片） |
+| `media: [MediaDescriptor]` | MVP1 固定为空数组；媒体内容在普通行中降级显示 |
 | `diagnostics: [ViewDiagnostic]` | 行内诊断标记与详情 |
 
 `ViewLine` 使用 `block_id`、`kind`、`display_width`、`source_span?`、`media_id?` 与
-`spans`；`Span` 使用 `text`、`style_token`、`emphasis?`、`strong?`、
-`strikethrough?`、`code?`、`display_width`、`source_span?`、`anchor?`、`link?`。
+`spans`；MVP1 所有 `media_id` 为空，`LineKind::Media` 保留但不生成；`Span` 使用
+`text`、`style_token`、`emphasis?`、`strong?`、`strikethrough?`、`code?`、
+`display_width`、`source_span?`、`anchor?`、`link?`。
 空白行 `spans` 为空、`display_width = 0`；`ViewLink` 的 `kind` 为
 `Document`/`Resource`/`External`/`Unresolved`。
 
@@ -150,8 +151,8 @@ pub fn compute_layout(
   `display_width` 铺格；
 - `ViewDiagnostic` 用 `source_span` 定位到行内片段；无法定位到当前行时只在状态栏/详情
   中显示；
-- 媒体 `MediaDescriptor`：`pending` 显示 `reserved` 占位，`ready` 在 MVP1 仍显示
-  fallback/占位（不读取大资源），`failed` 显示 `fallback`；不改变布局行。
+- 媒体在 MVP1 由 server 降级为普通 `LineKind::Text` 行与 `Span`；client 按普通
+  `ViewLine` 栅格化，不消费 `View.media` 描述符或 `media.*` 事件，也不读取外部资源。
 
 ## 4 Cell Grid 与栅格化
 
@@ -258,13 +259,14 @@ pub struct TerminalCapabilities {
 - 同步输出可用时整帧包裹同步区间；不可用时逐帧输出；
 - `cell_width_px`/`cell_height_px` 仅在终端提供时上报；未知时省略，由 server 使用默认
   尺寸；client 不假设像素尺寸；
-- `image_protocol` 在 MVP1 上报但不消费图片资源，避免误显示占位以外的内容。
+- `image_protocol` 仍在 MVP1 的 `TerminalProfile` 中上报，但媒体已降级为普通文本行，不参与
+  图片协议编码或资源读取。
 
 ### 5.3 主题切换
 
 - 启动时选择预设/自动明暗；背景色变化或用户切换主题更新 `theme_mode`，触发新的
   `document.view` 请求（`RequestMeta.generation` 递增）；server 可复用普通文本布局，
-  媒体 `ResourceId` 可能变化；
+  MVP1 不涉及媒体 `ResourceId` 或媒体事件；
 - client 只重绘，不修改 server 返回的 token；
 - 主题切换在失败/超时时保留旧主题并提示，不阻塞阅读。
 
@@ -298,7 +300,7 @@ pub struct TerminalCapabilities {
 
 - 终端字体、行高与像素尺寸不作为布局输入；`cell_*_px` 仅作为可选能力上报；
 - 终端不支持某类字符宽度时使用保守占位/诊断，保持 Cell Grid 不越界；
-- 测试覆盖 Linux 终端、WSL、tmux（手工）与无 TTY 的测试后端（CI）。
+- 测试覆盖 Ubuntu-24.04 LTS 终端、tmux（手工）与无 TTY 的测试后端（CI）。
 
 ## 7 性能预算
 
@@ -321,8 +323,8 @@ pub struct TerminalCapabilities {
 | 颜色 | `TrueColor`、`Ansi256`、`Ansi16`、`Mono`；`NO_COLOR` |
 | 背景/主题 | 深色、浅色、未知、切换 |
 | 文本 | ASCII、中文、全角标点、emoji、组合字符、ZWJ、制表符 |
-| 内容 | 段落、标题、列表、引用、代码块、表格、媒体占位、诊断 |
-| 终端 | 测试后端/无 TTY（CI）、Linux 终端/WSL/tmux（手工） |
+| 内容 | 段落、标题、列表、引用、代码块、表格、媒体降级文本、诊断 |
+| 终端 | 测试后端/无 TTY（CI）、Ubuntu-24.04 LTS 终端/tmux（手工） |
 
 快照覆盖：三栏/两栏/单栏/Tiny 布局、状态栏、长路径截断、CJK 对齐、表格堆叠、代码块、
 选中/跳转高亮、诊断标记、主题/颜色降级、索引进度提示。快照只比较 Cell Grid 稳定

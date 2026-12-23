@@ -1,6 +1,6 @@
 # 传输、会话与策略设计
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > MVP1 的 embedded server 与 client 通过进程内 typed channel 通信；transport 负责握手、会话、请求与事件，policy 负责原语与能力边界。
 
@@ -153,8 +153,8 @@ enum ServerMessage {
   `runtime.overloaded` 或本地 `BackendError::Busy`，不无限堆积。
 - 通道关闭、线程退出与 `Closed` 消息共同表达断线；server 侧与 client 侧都必须在
   状态转换中处理，不能把 `RecvError` 当作正常响应。
-- 大对象（大 View、媒体、结果）受 `RuntimeLimits.max_message_bytes` 限制；超出时
-  返回 `protocol.limit_exceeded`，由 client 缩小视口或结果数量重试。
+- 大对象（大 View、Job 结果或查询结果）受 `RuntimeLimits.max_message_bytes` 限制；
+  超出时返回 `protocol.limit_exceeded`，由 client 缩小视口或结果数量重试。
 - daemon IPC 的 framing 留给后续阶段；MVP1 只保留 `embedded.rs` 的 typed 实现，不
   引入 framing 依赖。
 
@@ -395,8 +395,9 @@ pub struct SubscriptionTable {
   `Subscribed { subscription_id, scopes, topics }`。未知订阅的
   `runtime.unsubscribe` 返回 `runtime.subscription_not_found`。
 - 一个会话可持有多个订阅；每个订阅独立保存 scope 与 topic 过滤。
-- MVP1 订阅范围：`Workspace`、`Index`、`Document(path)`、`Job(job_id)`；`Session` 用
-  于会话生命周期事件；`Agent`/`Plugin` 在 MVP1 不订阅。
+- MVP1 实际订阅范围：`Session`、`Workspace`、`Document(path)`、`Job(job_id)`；`Session`
+  接收 `runtime.session_closing` 与 `runtime.resync_required`，索引领域事件使用
+  `Workspace` scope；`Index`/`Health`/`Agent`/`Plugin` 保留在 wire 枚举中，MVP1 不订阅。
 - TUI 在打开/切换文档时更新 `Document(path)` 订阅；文件树变化由
   `workspace.scan_updated` 覆盖，见 [tui.md](tui.md#6-订阅与事件分发)。
 
@@ -437,10 +438,13 @@ MVP1 相关事件与 scope：
 | `workspace.scan_updated` | `Workspace` | 可见路径集合变化（含数量不变的改名，250 ms 合并）后刷新文件树、分页、扫描覆盖提示与状态栏 |
 | `workspace.config_changed` | `Workspace` | MVP1 仅刷新状态/提示；config 查询不在必需集 |
 | `index.updated` / `index.failed` | `Workspace` | 刷新搜索/反链/索引状态与 View 诊断；自动任务完成也更新 `index.status` |
+| `history.changed` | `Workspace` | MVP1 clients 不使用，忽略且不触发 UI 刷新 |
 | `runtime.job.*` | `Job(job_id)` | 仅本会话手动索引任务进度、终态与失败提示；自动任务见 `index.status.task` |
-| `runtime.resync_required` | 运行时控制事件（会话级；载荷列出受影响 scopes） | 按 scope 重新同步客户端状态 |
+| `runtime.resync_required` | `Session` | 按载荷列出的 scopes 重新同步客户端状态 |
 | `runtime.session_closing` | `Session` | 退出或显示服务关闭提示 |
-| `media.ready` / `media.failed` | `Document(path)` | MVP1 只保留占位/降级语义，不调用 `media.read` |
+
+MVP1 无 `media.*` 事件；`View.media` 固定为空数组，公式/Mermaid/图片由 server 降级为
+普通 `LineKind::Text` 行与 `Span`，client 按普通 View 行显示。
 
 scope 匹配使用协议 `EventScope` 的精确语义：`Document(path)` 只匹配该路径，
 `Workspace`/`Index`/`Session` 无 id，`Job(job_id)` 只匹配该 Job。订阅不自动扩展到

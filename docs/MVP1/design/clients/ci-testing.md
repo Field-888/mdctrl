@@ -1,6 +1,6 @@
 # clients 测试方案与 CI
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > MVP1 的客户端测试在无 TTY、无外部渲染器、无网络的 CI 环境中覆盖 transport/policy、TUI 与 CLI 的主要路径、边界与异常场景。
 
@@ -16,7 +16,7 @@
 
 | 项目 | 约定 |
 | --- | --- |
-| Runner | `ubuntu-latest`，stable Rust（MSRV 1.92）；不要求 Windows/macOS 专用行为 |
+| Runner | `ubuntu-24.04`（Ubuntu-24.04 LTS），stable Rust（MSRV 1.92）；不要求 Windows/macOS 专用行为 |
 | 终端 | 无真实 TTY；TUI 使用 `TestBackend`/内存 `TerminalIo`，不依赖 terminfo 实机 |
 | 外部工具 | 不需要 Node、MathJax、Mermaid CLI、Git 服务、网络或外部编辑器 |
 | 语料 | 临时工作区 + 固定测试夹具；不读取用户主目录；fixture 不含个人路径 |
@@ -81,7 +81,7 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | 超时与取消 | 本地等待超时、通道断开、cancel 在途、cancel 已完成/未知 | 本地等待/断开返回 `Err(ClientError)`；`runtime.timeout`/`runtime.cancelled`/`runtime.request_not_found`；迟到响应丢弃 |
 | 幂等键 | 重复请求执行中、完成后重试 | `runtime.request_in_progress`/缓存结果；容量淘汰语义 |
 | Job（手动/自动） | 手动 `index.update`/`rebuild` Accepted、进度、完成、失败、取消、未知 Job；自动任务仅经 `index.status.task` | 手动 Job 进会话表且事件/`runtime.job.status` 一致；自动任务无 Job 表、无 `runtime.job.*`，查询/取消返回 `runtime.job_not_found`；终态结果可解码 |
-| 订阅/事件 | scope/topic 过滤、同 scope 顺序、事件合并、队列溢出 | 只投递匹配事件；溢出发送 `runtime.resync_required`；订阅保留 |
+| 订阅/事件 | `Session`/`Workspace`/`Document`/`Job` scope、topic 过滤、同 scope 顺序、事件合并、队列溢出 | 只投递匹配事件；`Session` scope 接收 `resync_required`/`session_closing`；无 `media.*` 事件；溢出保留订阅 |
 | policy | User 允许/未知原语/能力缺失/非 User/未授权 scope | 允许或 `protocol.unsupported_primitive`/`permission.denied` |
 | 错误投影与警告 | `ErrorReport` 多错误、`history.lagged`、`index.pinyin_unsupported` | primary `ErrorInfo` + `details.related`；warnings 独立，pinyin 警告不改变结果 |
 | 关闭/排空 | shutdown、client close、通道断开、重复关闭 | `runtime.session_closing`、线程 join、锁释放、无泄漏 |
@@ -102,7 +102,7 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | View 消费/栅格 | ViewLine/Span、空白行、未知 token、`display_width`、诊断 | 按 server 宽度铺格；不重排；fallback 正确 |
 | CJK/Unicode | 中文、全角标点、emoji、组合字符、ZWJ、tab、截断 | 对齐/截断不拆字素；无越界 Cell |
 | 主题/终端能力 | TrueColor/256/16/Mono、NO_COLOR、OSC11 失败、主题切换 | 颜色降级；修饰保留；切换请求 View；不依赖颜色表达状态 |
-| 媒体占位 | Pending/Ready/Failed/fallback、media 事件 | MVP1 不调用 `media.read`；占位/fallback 不改变布局 |
+| 媒体降级 | 公式/Mermaid/图片作为普通 `LineKind::Text` 行与 `Span` 显示 | `View.media=[]`、无 `media_id`、无媒体事件；不触发额外请求或改变布局 |
 | 错误/恢复 | 后端断开、session closing、终端错误、panic hook | 终端恢复；错误提示；退出码由 CLI 映射 |
 | 快照 | 固定尺寸/主题/内容组合 | Cell Grid/布局快照匹配；变更说明原因 |
 
@@ -127,17 +127,18 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 - **embedded 集成**：CLI 测试启动真实 embedded server，使用临时工作区与少量 Markdown 夹具；断言协议响应、输出与退出码。
 - **协议夹具复用**：与 protocol/foundation 共享枚举/View/search 夹具；不复制不同版本的 DTO 定义。
 - **接口确认**：server 入口/事件句柄的契约测试在 [#18](https://github.com/Field-888/mdctrl/issues/18) 确认后补齐；枚举 wire 值按 [#19](https://github.com/Field-888/mdctrl/issues/19) 结论固化；[#23](https://github.com/Field-888/mdctrl/issues/23) 的 clients 项 P1/P2/P5/P7/P9 纳入契约与集成测试。
+- **foundation 对齐**：MVP1 媒体按普通 `ViewLine` 降级文本处理（`View.media = []`、无 `media.*` 事件）；订阅 scope 使用 `Session`/`Workspace`/`Document`/`Job`，不订阅 `Index`/媒体 scope；平台基线为 Ubuntu-24.04 LTS。
 
 ## 4 手工验证矩阵
 
 | 维度 | 取值 |
 | --- | --- |
-| 终端 | Linux 终端、WSL、tmux |
+| 终端 | Ubuntu-24.04 LTS 终端、tmux |
 | 宽度 | 120、100、80、60、40 列 |
 | 颜色 | TrueColor、256、16、无色；`NO_COLOR` |
 | 背景 | 深色、浅色、未知（OSC11 超时） |
 | 输入 | 中文输入法、粘贴、组合键、resize、Ctrl+C |
-| 内容 | GFM 段落/标题/列表/引用/表格/代码、frontmatter、公式/Mermaid 源码或占位、断链/诊断 |
+| 内容 | GFM 段落/标题/列表/引用/表格/代码、frontmatter、公式/Mermaid/图片降级文本、断链/诊断 |
 | 搜索 | 中文两字/多字、长查询、无结果、截断、索引缺失/重建中 |
 | 索引 | 首次构建、更新、重建、取消、失败后旧索引回退 |
 

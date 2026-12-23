@@ -1,6 +1,6 @@
 # clients 开发任务拆分与风险
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > 将 clients 阶段设计拆成可独立实现、测试和验收的任务；依赖与待确认事项通过 Issue 跟踪。
 
@@ -16,7 +16,7 @@
 2. server 嵌入式入口与接口 [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认：`mdctrl-server` 根导出 `EmbeddedClient` 等入口，具体接口/生命周期以 #15 最终设计为准；
 3. 枚举 wire 值 [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认：固定枚举 wire 使用 `snake_case`，既有 CLI/TUI 文档另开修正 PR；
 4. server/foundation 阶段设计接口按 #22/#23 确认；clients 已确认 P1/P2/P5/P7/P9，结论见 [interfaces.md](interfaces.md#5-跨方向确认结果)；
-5. 不新增 crate；不改协议语义；初始扫描与索引在后台运行，握手不等待它们完成；`libsimple` 仅在 SV-09 独立验证通过并获人工确认后加入 workspace。
+5. 不新增 crate；不改协议语义；初始扫描与索引在后台运行，握手不等待它们完成；MVP1 平台基线为 Ubuntu-24.04 LTS；`libsimple` 仅在 SV-09 独立验证通过并获人工确认后加入 workspace。
 
 ## 2 开发任务拆分
 
@@ -30,7 +30,7 @@
 | 6 | **TUI 文件树与文档阅读**：`document.list`、`document.view`、`document.outline`、`document.backlinks`、View 缓存、generation/失效刷新 | `state/{tree,view,context,navigation}.rs`、`pane/{file_tree,document,context,status}.rs` | 5、server read 原语、#23 P7 | 打开/滚动/缓存/宽度变化/大纲/反链/导航栈契约与集成测试；`scan_updated` 改名刷新与分页重读 |
 | 7 | **TUI 搜索、查找与索引面板**：`search.query`/`search.find`、命中跳转、去抖/过期、`index.status/update/rebuild`、自动/手动任务展示与降级 | `state/{search,index}.rs`、`pane/overlay.rs`、事件分发 | 6、server index/search 原语、#23 P5/P9 | 两字/多字搜索、截断、空结果、拼音警告、索引不可用/busy/重建失败、自动任务无取消入口、手动 Job 取消与 resync 测试 |
 | 8 | **CLI open/search/find 与 TUI 适配**：`CliBackend` 实现 `Backend`，`open` 生命周期、`search`/`find` 查询与人类/JSON 输出 | `mdctrl-cli/src/tui_backend.rs`、`commands/{open,search,find}.rs`、`output/human.rs` | 4–7、#23 P2/P5 | `assert_cmd` 进程测试；`open` 退出码/锁释放；搜索/查找 JSON 与分析输出快照；警告与超时区分 |
-| 9 | **错误、降级与性能收敛**：统一错误映射、`protocol.limit_exceeded`/`runtime.overloaded` 退避、媒体占位、健康入口占位、窄终端/大文档性能 | 各模块错误路径、缓存/去抖/每帧上限、`testkit` | 2–8 | 错误/恢复测试；40/60/80/120 列与颜色矩阵；无泄漏/无 panic；性能基线记录 |
+| 9 | **错误、降级与性能收敛**：统一错误映射、`protocol.limit_exceeded`/`runtime.overloaded` 退避、媒体降级文本、健康入口占位、窄终端/大文档性能 | 各模块错误路径、缓存/去抖/每帧上限、`testkit` | 2–8 | 错误/恢复测试；40/60/80/120 列与颜色矩阵；无泄漏/无 panic；性能基线记录 |
 | 10 | **CI、文档与验收**：新增 `check_docs.py`、CI 步骤/快照策略、测试矩阵落地、阶段 `testing.md` 证据与演示 | `.github/workflows/ci.yml`、`scripts/check_docs.py`、tests、`docs/MVP1/testing.md`（阶段 manager 汇总） | 1–9 | fmt/clippy/test/doc、CLI/文档检查、MSRV CI 通过；按 [ci-testing.md](ci-testing.md#5-验收标准与证据) 完成验收 |
 
 任务边界说明：
@@ -69,6 +69,7 @@ feature 规则引入，不临时扩大依赖范围。
 | 拼音配置警告被误当错误 | 搜索/查找/status 失败或退出码变化 | [#23](https://github.com/Field-888/mdctrl/issues/23) P5 已确认：`index.pinyin_unsupported` 为通用 warning，仍按原文匹配，不改变 `ok`/退出码 |
 | `EventScope::Document` 单路径订阅与文件树刷新 | 当前文档/树刷新遗漏 | TUI 在切换文档时更新订阅；[#23](https://github.com/Field-888/mdctrl/issues/23) P7 已确认：`workspace.scan_updated` 覆盖数量不变改名、250 ms 合并，TUI 重读可见前缀/根页 |
 | 自动任务误入会话 Job 表或误显示取消入口 | 自动建库取消失败/误报错 | [#23](https://github.com/Field-888/mdctrl/issues/23) P9 已确认：自动任务只通过 `index.status` 展示进度，`runtime.job.status`/`cancel` 返回 `runtime.job_not_found`；仅本会话已接受且可取消的手动 Job 显示取消入口 |
+| foundation PR #24 的媒体/订阅边界 | 媒体展示与订阅范围 | 已对齐：`View.media=[]`，媒体按普通 `LineKind::Text` 显示，无 `media.*` 事件；MVP1 订阅 `Session`/`Workspace`/`Document`/`Job` scope |
 | 终端 ambiguous-width/emoji 宽度差异 | 本地 UI 对齐、CJK 测试不一致 | 与 foundation 共用宽度夹具；文档宽度始终用 server `display_width`；高风险字符提供测试与回退 |
 | `max_view_lines=500` 与超大视口 | 大终端/小窗格请求被拒 | 按 `Welcome.limits` 裁剪视口高度；`protocol.limit_exceeded` 缩小高度重试 |
 | 首次索引构建与打开文档时序 | 打开慢/搜索暂不可用 | 按路径打开不等索引；文件树可用；`index.unavailable`/`index.busy` 区分展示；测试覆盖 |

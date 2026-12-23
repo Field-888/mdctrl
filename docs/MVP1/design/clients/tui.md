@@ -1,6 +1,6 @@
 # TUI 事件循环与状态设计
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > TUI 只持有视图与交互状态：同步事件循环驱动输入、后端消息与重绘，文档内容与布局始终来自 server。
 
@@ -152,13 +152,12 @@ pub struct BackendReply<T> {
 pub enum BackendEvent {
     DocumentChanged(DocumentChangedEvent),
     WorkspaceScanUpdated(WorkspaceScanUpdatedEvent),
+    WorkspaceConfigChanged(WorkspaceConfigChangedEvent),
     IndexUpdated(IndexUpdatedEvent),
     IndexFailed(IndexFailedEvent),
     Job(JobEvent),                       // runtime.job.* 类型化载荷
     ResyncRequired { scopes: Vec<EventScope> },
     SessionClosing,
-    MediaReady(MediaReadyEvent),          // MVP1 只记录，不调用 media.read
-    MediaFailed(MediaFailedEvent),        // MVP1 使用 fallback/占位
 }
 
 pub enum BackendError {
@@ -309,18 +308,24 @@ enum Action {
 
 TUI 在握手完成后建立第一组订阅：
 
+- `Session` scope：接收 `runtime.session_closing` 与 `runtime.resync_required` 等
+  会话生命周期/控制事件；
 - `Workspace` scope：接收 `workspace.scan_updated`、`workspace.config_changed`、
-  `index.updated`、`index.failed`、`health.updated` 等 workspace 级通知；
-- `Index` scope（如 server 按 scope 投递）：与 workspace 级索引事件兼容；
-- `Document(path)` scope：只针对当前打开的文档订阅 `document.changed` 及媒体事件；
+  `index.updated`、`index.failed`、`history.changed` 等 workspace 级通知；
+  `history.changed` 在 MVP1 不使用，忽略且不触发 UI 刷新；
+- `Document(path)` scope：只针对当前打开的文档订阅 `document.changed`；
 - `Job(job_id)` scope：仅在收到本会话手动 `index.update`/`index.rebuild` 的 `Accepted`
   后订阅；自动任务不在会话 Job 表，只通过 `index.status.task` 展示进度，不订阅 Job
   scope，也不收到 `runtime.job.*` 事件。
+
+MVP1 实际订阅 scope 为 `Session`/`Workspace`/`Document`/`Job`；`Index`/`Health`/`Agent`/
+`Plugin` 保留在 wire 枚举中，不订阅；无 `media.*` 事件。
 
 会话保存订阅 ID：
 
 ```rust
 struct Subscriptions {
+    session: Option<SubscriptionId>,
     workspace: Option<SubscriptionId>,
     document: Option<(DocumentPath, SubscriptionId)>,
     jobs: HashMap<JobId, SubscriptionId>,
@@ -336,12 +341,13 @@ struct Subscriptions {
 | --- | --- |
 | `document.changed` | 若是当前文档：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/链接；`history_state=lagged` 显示警告但不阻塞阅读。若是其他路径：刷新文件树/当前搜索结果的过期标记 |
 | `workspace.scan_updated` | 可见路径集合变化（含数量不变的改名，250 ms 合并）后刷新文件树（`document.list`）、分页与扫描覆盖提示；不按文档数判断是否刷新 |
+| `workspace.config_changed` | 刷新 `workspace.status` 缓存与状态栏提示；不修改本地主题/键位 |
 | `index.updated` | 更新 `IndexStatus` 缓存；标记搜索结果/反链过期，按需重新查询；自动任务完成也通过此处收敛；更新 View 的行内诊断/链接可重新请求当前 View |
 | `index.failed` | 更新索引状态与 `last_error`；保留旧索引/旧结果，显示失败提示 |
+| `history.changed` | MVP1 不使用，忽略且不触发 UI 刷新 |
 | `runtime.job.*` | 仅更新本会话手动 Job 的进度、终态；`completed/failed/cancelled` 后查询 `index.status`，按结果刷新搜索/反链 |
 | `runtime.resync_required` | 按 scopes 重新查询：`workspace.status`、`index.status`、当前 View、文件树与当前手动 Job（自动任务由 `index.status` 收敛）；保留订阅关系，不重放旧事件 |
 | `runtime.session_closing` | 停止新请求，提示服务关闭，走终端恢复并返回 `ServerClosed` |
-| `media.ready` / `media.failed` | MVP1 仅记录占位状态；不调用 `media.read`；若当前 View 有该资源且需要更新占位，可用当前 `document_version` 请求一次 View |
 | 未知 topic | 忽略并记录诊断，不影响已有状态 |
 
 事件不保证跨 scope 全序；同一 scope 内顺序由 server 保证。TUI 不根据事件时间戳推断
@@ -368,7 +374,7 @@ pub struct ViewSession {
     pub session: SessionSnapshot,             // workspace_id, principal, limits, capabilities
     pub terminal: TerminalProfile,
     pub theme: ThemeName,
-    pub subscriptions: Subscriptions,         // workspace / document / job 订阅 ID
+    pub subscriptions: Subscriptions,         // session / workspace / document / job 订阅 ID
     pub panes: PaneState,                     // 布局、焦点、可见性
     pub document: Option<DocumentViewState>,
     pub tree: FileTreeState,
@@ -487,8 +493,9 @@ DocumentViewRequest {
 - 输入：各模式键位、粘贴、组合键、resize、未知序列；
 - 状态：模式切换、覆盖层回退、导航栈边界、缓存失效；
 - 请求代次：latest/exact、generation、宽度不匹配、版本变化、错误重试；
-- 订阅/事件：文档切换订阅、乱序、`runtime.resync_required`、索引/文档事件独立过期；
-  `workspace.scan_updated` 数量不变改名刷新；自动任务无 `runtime.job.*`；
+- 订阅/事件：`Session` scope 接收 `resync_required`/`session_closing`，文档切换订阅、
+  乱序、索引/文档事件独立过期；`workspace.scan_updated` 数量不变改名刷新；自动任务
+  无 `runtime.job.*`；不订阅 `Index`/媒体 scope；
 - 警告/Job：`index.pinyin_unsupported` 提示不阻塞；自动任务仅 `index.status` 进度，手动
   Job 取消入口条件；
 - 错误：每类错误码的降级与终端恢复；panic hook；无 TTY 测试后端。
