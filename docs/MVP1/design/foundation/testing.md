@@ -129,7 +129,7 @@ render 测试验证纯函数解析、语义模型、布局、视口投影与缓�
 | 块树与行内模型 | 嵌套列表/引用/callout、表格、代码、脚注、HTML、图片段落折叠、ID 分配 | `DocBlock`/`InlineItem`、`BlockId`/`MediaId`/`LinkId` 顺序与内容符合规则 | [render.md](render.md#5-docmodel-语义模型) |
 | 锚点与脚注 | 重复/中文/空标题、强调/代码标题、缺失/未引用脚注、内部脚注编号不变量破坏 | 锚点去重与诊断正确；缺失定义降级并产生诊断；脚注按首次引用编号；未引用定义保留；内部不变量破坏返回 `DocModelError::InvalidFootnoteReference` | [render.md](render.md#51-元数据锚点与脚注) |
 | 链接与媒体节点 | 链接语法与原始目标、引用缺失、公式/Mermaid/图片节点 | `DocLink` 与 `MediaNode` 区间正确；不解析工作区路径；不读取文件 | [render.md](render.md#52-链接与媒体节点) |
-| 宽度与断行 | CJK、全角标点、组合字符、emoji、ZWJ、ambiguous-width 字符、Tab、长 URL、宽代码、40/60/80/100/120 列 | 字素簇不拆分；ambiguous-width 按非 CJK/宽度 1；避头尾正确；硬断有诊断；显示宽度不超过布局宽度 | [render.md](render.md#61-宽度字素簇与断行) |
+| 宽度与断行 | CJK、全角标点、组合字符、emoji、ZWJ、ambiguous-width 字符、Tab、长 URL、宽代码、40/60/80/100/120 列 | 字素簇不拆分；ZWJ 家庭、肤色与旗帜序列各占 2 列；片段宽度之和等于行宽；ambiguous-width 按非 CJK/宽度 1；避头尾正确；硬断有诊断；显示宽度不超过布局宽度 | [render.md](render.md#61-宽度字素簇与断行) |
 | 块布局 | 各块类型、表格列宽压缩/堆叠、代码换行、控制字符、脚注区、极窄物理限制 | 结构、样式、诊断正确；内容不静默截断；控制字符替换为 `U+FFFD` 并产生 `layout.control_character`，表格压缩/堆叠产生对应诊断，极窄产生 `layout.physical_limit` | [render.md](render.md#62-块布局规则) |
 | 媒体降级 | 公式/Mermaid/图片，`displayable = false`，缺 fallback | 生成普通文本降级行，保留 `SourceSpan`/`block_id`，产生 `layout.media_fallback` | [render.md](render.md#63-媒体降级样式与源码索引) |
 | 片段与源码的对应 | 逐字文本、实体、反斜杠转义、展开为 1 列和多列的 Tab、行内代码中的换行、控制字符、基字符后接实体形式的组合符、列表标记；CRLF 与 BOM 源码；全部宽度 | 每个片段只属于一类；逐字片段与源码切片逐标量相同；判定条件成立时按列偏移切出的源码与片段文本相同，或片段只有一个标量；切分前后断行与宽度一致 | [render.md](render.md#63-媒体降级样式与源码索引) |

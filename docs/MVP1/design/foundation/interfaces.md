@@ -134,7 +134,7 @@ clients 的 MVP1 接口由 protocol 类型与 server 投影后的 `View` 构成�
 | 样式 token 与 ViewLink | protocol → clients | `style_token`、修饰字段、`ViewLink` | 语义样式与链接目标分类 | 未知 token 回退 `text`；client 先应用 token 再叠加修饰 | [protocol.md](protocol.md#54-view) · [render.md](render.md#7-view-视口投影) |
 | 媒体 View 形状 | protocol → clients | `View.media`、`ViewLine.media_id` | MVP1 固定为空数组与空值 | clients 按普通布局行显示媒体降级文本，不依赖媒体描述符或媒体事件 | [protocol.md](protocol.md#54-view) · [media.md](media.md#5-clients-展示边界) |
 | 错误与警告形状 | protocol → clients | `ErrorInfo`、`Warning`、`Reply` | 稳定错误码、retryable、可读 message、warnings | CLI 退出码与文案由 clients 映射；warnings 不改变成功状态 | [protocol.md](protocol.md#41-消息信封与事件范围) |
-| 宽度与 CJK 语料约定 | foundation / clients 共享测试约定 | 源码、宽度、字素簇与特殊字符 | 同一语料类别与宽度预期 | 双方按同一宽度规则与语料类别各自维护测试夹具；ambiguous-width 默认按非 CJK（宽度 1）处理；文档行宽以 server `display_width` 为准，client 不重排文档 | [render.md](render.md#9-协作约定与验证) · [testing.md](testing.md#3-测试环境工具与夹具) |
+| 宽度与 CJK 语料约定 | foundation / clients 共享测试约定 | 源码、宽度、字素簇与特殊字符 | 同一语料类别与宽度预期 | 双方对整个扩展字素簇求宽，行宽为各字素簇宽度之和，使用同一主版本的宽度依赖，并按同一语料类别各自维护测试夹具；ambiguous-width 默认按非 CJK（宽度 1）处理；文档行宽以 server `display_width` 为准，client 不重排文档 | [render.md](render.md#9-协作约定与验证) · [testing.md](testing.md#3-测试环境工具与夹具) |
 
 ## 5 foundation 需要 server 与 clients 提供的约定
 
@@ -167,7 +167,7 @@ foundation 的 core 与 render 保持纯函数与不可变领域值；运行所�
 | View 消费与栅格化 | clients → protocol/render 约定 | `View`、`ViewLine`、`Span` | 按 `display_width` 铺入 Cell；不重新断行或修改文档布局 | [render.md](render.md#7-view-视口投影) |
 | 请求代次与失效处理 | clients → protocol | `RequestMeta.generation`、`ResponseMeta.generation`、事件 | 按请求 ID、版本与 generation 丢弃过期响应；事件触发重取 View | clients 阶段设计 |
 | 事件订阅范围 | clients → protocol/server | `runtime.subscribe`、`EventScope`、主题过滤 | MVP1 实际使用 session/workspace/document/job（index 保留，索引领域事件使用 workspace）；客户端订阅 Session scope 接收生命周期与控制事件；不依赖媒体事件 | [protocol.md](protocol.md#44-运行时错误与会话控制) · [protocol.md](protocol.md#41-消息信封与事件范围) |
-| 宽度与 CJK 语料 | clients ↔ foundation | 显示宽度规则与语料类别 | 使用同一 CJK、全角标点、组合字符、emoji 与窄终端语料类别；ambiguous-width 默认按非 CJK（宽度 1）处理，本地 UI 可在不改变文档布局的前提下覆盖本地策略；测试夹具由各方向按规则自行维护 | [render.md](render.md#9-协作约定与验证) · [testing.md](testing.md#3-测试环境工具与夹具) |
+| 宽度与 CJK 语料 | clients ↔ foundation | 显示宽度规则与语料类别 | 对整个扩展字素簇求宽，ZWJ 序列不按首个标量计算；使用同一 CJK、全角标点、组合字符、emoji 与窄终端语料类别；ambiguous-width 默认按非 CJK（宽度 1）处理，本地 UI 可在不改变文档布局的前提下覆盖本地策略；测试夹具由各方向按规则自行维护 | [render.md](render.md#9-协作约定与验证) · [testing.md](testing.md#3-测试环境工具与夹具) |
 | 主题与终端降级 | clients → protocol View | `style_token`、修饰字段、终端能力 | 颜色/背景/宽度降级仅影响样式与 Cell，不改变 server 布局 | [media.md](media.md#5-clients-展示边界) |
 | 普通媒体行消费 | clients → protocol View | 文本降级行 | MVP1 媒体按普通布局行显示，不消费媒体描述符或媒体事件 | [media.md](media.md#5-clients-展示边界) |
 

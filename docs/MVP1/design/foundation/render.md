@@ -357,7 +357,18 @@ flowchart TB
 
 ### 6.1 宽度、字素簇与断行
 
-layout 以字素簇为单位计算宽度，使用 `unicode-width` 默认宽度表；CJK、全角标点通常占 2 个 Cell，ASCII 可见字符占 1 个 Cell，组合附加符并入前一字素簇，零宽字符不单独占位，emoji 与 ZWJ 序列按整体字素簇计算。ambiguous-width 字符默认按非 CJK（宽度 1）处理；MVP1 render 不读取终端能力或配置覆盖显示宽度，文档布局的 `display_width` 只由该规则计算，clients 可在不改变文档行布局的前提下覆盖本地 UI 显示策略。Tab 按固定 tab stop 展开，源码中的 Tab 仍计 1 个源码列；不可打印控制字符替换为 `U+FFFD` 并记录 `layout.control_character` 诊断。
+layout 以扩展字素簇为单位计算宽度：用 `unicode-segmentation` 切分，再对整个字素簇字符串调用 `UnicodeWidthStr::width`（非 CJK 版本），不对其中的标量逐个求和，也不只取首个标量的宽度。行宽是各字素簇宽度之和，不对整行字符串一次求宽，避免跨字素簇的连写规则使行宽与片段宽度之和不一致。client 栅格化本地文本时使用同一算法和同一主版本的依赖。
+
+| 内容 | 宽度 |
+| --- | --- |
+| ASCII 可见字符 | 1 |
+| CJK 字符、全角标点 | 2 |
+| 组合附加符 | 并入所在字素簇，不单独占位；`e` 加组合重音为 1 |
+| emoji、肤色、旗帜、ZWJ 家庭序列 | 整个字素簇为 2 |
+| 单独出现的零宽字符 | 0，并入相邻片段 |
+| ambiguous-width 字符 | 1 |
+
+ambiguous-width 字符默认按非 CJK（宽度 1）处理；MVP1 render 不读取终端能力或配置覆盖显示宽度，文档布局的 `display_width` 只由该规则计算，clients 可在不改变文档行布局的前提下覆盖本地 UI 显示策略。Tab 按固定 tab stop 展开，源码中的 Tab 仍计 1 个源码列；不可打印控制字符替换为 `U+FFFD` 并记录 `layout.control_character` 诊断。
 
 断行机会包括空白、CJK 字符之间、合法的标点边界以及列表、引用、表格单元格的边界。全角收尾标点不能出现在行首，起始标点不能出现在行尾，连续标点整体移动，不拆分字素簇。长 URL、长单词、长标识符在字素簇边界硬断并产生 `layout.hard_break` 诊断。可渲染宽度小于单个字素簇宽度时，layout 先压缩装饰、缩进与前缀，仍无法容纳时以 `U+FFFD` 占位且占位宽度不超过可用列，产生 `layout.physical_limit` 诊断；正文不静默截断。
 
@@ -521,6 +532,6 @@ render 与 core、protocol、server、clients 的职责边界如下：
 | server | `parse`、`build_doc_model`、`layout`、`render_view`、缓存键、诊断与阶段错误 | server 决定何时解析、持有缓存与 `MediaMetrics`、分配版本、提供链接解析证据并完成 protocol View 投影（`LinkKind` 由 core 分类）；MVP1 `MediaMetrics` 的媒体项 `displayable = false` |
 | clients | 最终 protocol `View` 与宽度语料约定 | client 只按 `display_width` 栅格化、映射语义 token 与终端能力；遵循同一 CJK/歧义宽度规则（ambiguous-width 默认非 CJK/宽度 1）与语料类别，测试夹具由各方向自行维护，不接触 render 内部类型 |
 
-MVP1 的互操作约束集中在三处：`DocModelKey` 使用 `DocumentFingerprint + ParserVersion + ParseOptionsVersion`，server 用同一键缓存并在路径/修订号变化时复用模型；`DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` 并通过编译期断言；layout 产出的 `display_width`、`SourceIndex`、`LineKind` 与诊断位置，以及 `doc_model` 产出的锚点，与 server 的 View 投影和 clients 栅格化使用同一组规则。宽度与断行规则使用同一组语料类别：40、60、80、100、120 列、CJK、全角标点、组合字符、emoji、Tab、CRLF、BOM 与 ambiguous-width 字符；foundation 内部测试夹具由 testing.md 定义并只服务 foundation 测试，clients 与 server 按同一规则各自维护测试夹具。
+MVP1 的互操作约束集中在三处：`DocModelKey` 使用 `DocumentFingerprint + ParserVersion + ParseOptionsVersion`，server 用同一键缓存并在路径/修订号变化时复用模型；`DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` 并通过编译期断言；layout 产出的 `display_width`、`SourceIndex`、`LineKind` 与诊断位置，以及 `doc_model` 产出的锚点，与 server 的 View 投影和 clients 栅格化使用同一组规则。宽度与断行规则使用同一组语料类别：40、60、80、100、120 列（端到端验收取其中的 40、60、80、120 四种，100 列由各方向的宽度测试覆盖）、CJK、全角标点、组合字符、emoji、Tab、CRLF、BOM 与 ambiguous-width 字符；foundation 内部测试夹具由 testing.md 定义并只服务 foundation 测试，clients 与 server 按同一规则各自维护测试夹具。
 
 长期字段语义、完整类型与实现约束见 [render 技术文档](../../../crates/mdctrl-render/README.md) 和 [render 实现](../../../crates/mdctrl-render/implementation.md)；协议字段与 View 投影输入见 [protocol 阶段设计](protocol.md)；元数据与链接分类规则见 [core 阶段设计](core.md)。测试范围、夹具、命令与验收对应由 `testing.md` 统一维护，跨模块接口清单由 `interfaces.md` 汇总，本文只保留 MVP1 的模块边界、阶段模型、布局规则与协作约定。
