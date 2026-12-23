@@ -122,13 +122,13 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | `open` | 正常 TUI launch、缺少路径、非法路径、`--pane` 非法、锁冲突、会话断开、终端错误 | 参数错误 2；路径/工作区错误 3；会话断开 4；终端错误 1；锁释放 |
 | `search` | 中文两字/多字、空结果、`--path` 前缀、limit 边界、索引缺失、`index.pinyin_unsupported` 警告 | 结果/字段与协议一致；空结果 0；`index.unavailable` 4；顺序保持；警告不改变 `ok` 与退出码 |
 | `find` | 模糊路径、分页截断、`--path`、索引缺失、`index.pinyin_unsupported` 警告 | 结果顺序；空结果 0；索引不可用 4；警告不改变 `ok` 与退出码 |
-| 索引等待 | 全新工作区、构建失败、超出 30 s、索引落后；回复与状态之间提交新版本；版本持续领先；重新查询或状态查询失败 | 与 [cli.md](cli.md#24-mdctrl-search-query) 的结果表一致；总时限不因重试延长；版本不同时一定重新查询，最多 5 次；失败时输出最后一次成功的结果并提示 |
+| 索引等待 | 全新工作区、构建失败、超出 30 s、索引落后；回复与状态之间提交新版本；版本持续领先；重新查询或状态查询失败 | 与 [cli.md](cli.md#24-mdctrl-search-query) 的结果表一致；总时限不因重试延长；核对阶段所有请求与退避合计最多 2 s，受 30 s 总时限约束，版本不同时在预算内重查，最多 5 次；失败时输出最后一次成功的结果并提示 |
 | 显示安全 | 同 TUI 的输入，人类可读输出、stderr 与 `--json` | stdout 与 stderr 的文本不含控制字符，每个结果占一行；JSON 解码后为原文 |
 | 信号 | 等待期间、TUI 运行中置位中断标志；依赖获批后发送真实信号 | 终端恢复、锁释放、退出码 130；第二次信号立即退出 |
 | `status` | 未初始化、正常、索引状态 `missing`/`error`、workspace 错误、`index.pinyin_unsupported` 警告 | 工作区/索引字段完整；错误码/退出码正确；执行前后工作区文件不变，不建立索引库与历史库；警告保留且不改变退出码 |
 | JSON 信封 | 成功、协议错误、warnings（含 `index.pinyin_unsupported`）、TTY/非 TTY、`--quiet`/`--verbose` | 单对象、字段稳定；stdout/stderr 分离；warnings 不改变退出码 |
 | 退出码映射 | 工作区/数据/协议/内部/中断/用法 | 与 [cli.md](cli.md#33-退出码) 映射一致 |
-| 生命周期与超时 | 服务端 `runtime.timeout`、本地等待超时、断线、SIGPIPE、锁释放、无临时文件残留；`client.close` 失败、清理步骤失败、线程超时 | 服务端超时保留 `Ok(reply)` 的 error/warnings 与退出码 4；本地等待超时 `Err(ClientError::Timeout)` 合成带 `details.origin="client_wait"` 的 `ErrorInfo`/退出码 4；不泄漏临时目录；锁与退出码符合 [`finish` 的情形表](cli.md#43-执行流程)，只有线程超时时锁保留到进程退出 |
+| 生命周期与超时 | 服务端 `runtime.timeout`、本地等待超时、断线、SIGPIPE、锁释放、无临时文件残留；`client.close` 失败、清理步骤失败、线程超时 | 首次成功前，服务端超时保留 `Ok(reply)` 的 error/warnings 与退出码 4；本地等待超时 `Err(ClientError::Timeout)` 合成带 `details.origin="client_wait"` 的 `ErrorInfo`/退出码 4；不泄漏临时目录；锁与退出码符合 [`finish` 的情形表](cli.md#43-执行流程)，只有线程超时时锁保留到进程退出 |
 | 进程集成 | `assert_cmd` + 临时工作区：`init → search/find/status`；`open` TUI 通过 fake terminal/脚本 | 真实二进制行为与单元契约一致 |
 
 ### 3.4 跨模块契约

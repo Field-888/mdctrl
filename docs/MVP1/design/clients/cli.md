@@ -165,35 +165,38 @@ CLI 不自动补上末尾的 `/`，否则用户无法按文件名前缀过滤；
 ```text
 deadline = 命令开始 + 30 s
 start_embedded(Full) → hello
-reply = 查询                                     // 总是先查询，有索引时立即得到结果
+reply = 查询(deadline)
 while reply.error == index.unavailable and remaining(deadline) > 500 ms:
-    status = index.status
+    status = index.status(deadline)
+    if status 失败: return 按第 4.4 节处理并关闭会话
     if status.state in {ready, stale} or status.task is None:
-        reply = 查询                             // 建成后得到结果，失败时得到最新的错误
-        if status.task is None: break            // 没有任务，继续等待没有意义
-    sleep(退避 100 → 200 → 400 → 500 ms，检查中断标志)
+        if remaining(deadline) <= 500 ms: break
+        reply = 查询(deadline)
+        if reply.ok or reply.error != index.unavailable or status.task is None: break
+    sleep(退避时间，不超过 remaining(deadline) - 500 ms，检查中断标志)
 if reply.ok: (reply, latest) = settle(reply)
-shutdown → 输出 reply，latest 为 false 时提示
+shutdown → 输出 reply，只有成功且 latest 为 false 时提示
 
 settle(best):                                    // best 为最后一次成功的回复
-    until = min(now + 2 s, deadline - 500 ms)    // 只在进入时确定一次，不重置
+    until = min(now + 2 s, deadline)              // 单调时钟，只确定一次
     requeries = 0
-    loop:
-        status = index.status
-        if status 失败: return (best, false)
+    while now < until:
+        status = index.status(until)
+        if status 失败 or now >= until: break
         if status.index_version == best.index_version:
             if status.state == ready: return (best, true)
-            if status.state == error or now >= until: return (best, false)
-            sleep(退避 100 → 200 → 400 → 500 ms，不超过 until，检查中断标志)
-        else:                                    // 查询之后提交了新版本
-            if requeries == 5 or now >= until: return (best, false)
-            requeries += 1
-            next = 查询
-            if next 失败: return (best, false)
-            best = next
+            if status.state == error: break
+            sleep(退避时间，不超过 remaining(until)，检查中断标志)
+            continue
+        if requeries == 5 or now >= until: break
+        requeries += 1
+        next = 查询(until)
+        if next 失败: break
+        best = next
+    return (best, false)
 ```
 
-判断依据是**回复的版本与随后读到的状态属于同一版本，且该状态为 `ready`**。查询与读取状态是两次请求，中间可能提交新的批次。只看 `state == ready` 会把版本 10 的结果当作最新，而索引已经是版本 11，所以版本不同时无论状态如何都要重新查询。`index.status` 的状态与版本由 server [整体发布](../server/index.md#51-状态)，不会出现版本已更新而状态仍是旧值的组合。
+判断依据是**回复的版本与随后读到的状态属于同一版本，且该状态为 `ready`**。查询与读取状态是两次请求，中间可能提交新的批次。只看 `state == ready` 会把版本 10 的结果当作最新，而索引已经是版本 11，所以版本不同时只在预算内重新查询。`index.status` 的状态与版本由 server [整体发布](../server/index.md#51-状态)，不会出现版本已更新而状态仍是旧值的组合。
 
 | 情形 | 输出 | 退出码 |
 | --- | --- | --- |
@@ -205,9 +208,11 @@ settle(best):                                    // best 为最后一次成功�
 | 没有索引，时限内建成 | 查询结果。等待超过 1 s 时在 stderr 显示一次“正在建立索引” | 0 |
 | 没有索引，构建失败 | 立即返回最后一次 `index.unavailable`，`details` 附带 `last_error` | 4 |
 | 没有索引，时限耗尽 | 最后一次 `index.unavailable`，`hint` 提示运行 `mdctrl open <path>` 并保持打开，直到索引面板显示就绪 | 4 |
-| 某次请求自身超时 | 按 [P2](#44-错误与资源处理) 处理 | 4 |
+| 首次成功前请求自身超时 | 按 [P2](#44-错误与资源处理) 处理 | 4 |
 
-- 每次请求的 `timeout_ms` 取剩余时间减 500 ms，本地等待取全部剩余时间，因此正常情况下先由服务端给出 `runtime.timeout`。剩余时间不超过 500 ms 时不再发送请求。
+- 两个阶段分别按 100、200、400、500 ms 退避，之后保持 500 ms。等待可被信号中断，时长下限为 0。首次成功前沿用命令截止时刻，剩余不超过 500 ms 时不再发请求。尚未发出首个查询时预算不足，按本地超时处理。
+- 核对阶段所有状态查询、重新检索和退避共用同一个 `until`。适配器每次提交前计算距离传入截止时刻的剩余整毫秒数 `r`。不足 2 ms 时不再发送，按本地等待到期处理。否则本地等待最多 `r` ms，服务端 `timeout_ms = r - min(500, r / 2)`（整除）。编码和提交耗时计入本地等待。
+- 核对超时、请求失败或次数耗尽都保留最后一次成功结果与警告，退出码为 0。外部中断和关闭失败仍按第 4 节处理，不能被成功结果掩盖。
 - 提示只写入 stderr，`--quiet` 时不显示。JSON 模式同样写入 stderr，信封不增加字段或警告码。`index_version` 只标明结果来自哪个版本，单凭它不能判断是否最新。
 - “最新”以 server 已完成的扫描为准。命令读取状态之后才发生的文件修改不在保证之内。
 - 只使用 CLI 时索引也可能更新：退出前已提交的批次会保留，下次从其余部分继续。如果进程在第一批提交之前就已退出，这次运行不会推进索引，下次重新开始，因此不保证每次运行都有进展，见[增量更新](../server/index.md#41-输入)。需要得到最新索引时，用 `mdctrl open` 打开工作区，在索引面板看到 `ready` 后退出。首次建库不能分次完成，超出时限的大工作区必须用这种方式建立。
@@ -534,6 +539,7 @@ impl ServerSession {
 - 启动失败：`workspace.not_found`/`workspace.not_initialized`/`workspace.locked`/
   `workspace.not_writable` 等由 server 入口返回，经 `report_to_error_info` 投影后映射
   退出码 3；
+- 以下请求错误映射适用于尚未取得成功结果的命令。已有成功结果时，核对请求的失败按[索引等待规则](#24-mdctrl-search-query)处理。
 - 请求失败：`request_wait` 返回 `Ok(reply)` 时保留 `Reply.error` 原 code 与
   `Reply.warnings`，逐条放入信封/stderr；不把部分 `data` 当成成功；
 - 服务端超时与本地等待超时：服务端 `runtime.timeout` 是合法 `Reply`（`ok=false`），
@@ -542,8 +548,8 @@ impl ServerSession {
   （`retryable=true`、`details` 标记 `origin: "client_wait"`、message/hint 标明本地等待
   超时），退出码 4；`ClientError::Disconnected` 退出码 4，`Protocol` 按其中的错误码映射，
   `InvalidState` 退出码 1；
-- 四种时限互不替代：服务端请求超时由分派线程计时，本地等待由 `request_wait` 计时，30 s
-  命令总时限由 CLI 掌握并据此换算前两者，`shutdown` 的 30 s 另行计算，见
+- 时限分工：服务端请求超时由分派线程计时，本地等待由 `request_wait` 计时，30 s
+  命令总时限由 CLI 掌握，核对阶段另取 2 s 与命令剩余时间的较小值，再换算前两者，`shutdown` 的 30 s 另行计算，见
   [server 接口约定](../server/interfaces.md#42-clients)；
 - 输出错误（stdout 断开/SIGPIPE）停止写入，不把断管当业务失败；
 - 任何 panic 在 `main` 层捕获/记录诊断并返回 1，不泄露敏感数据。
@@ -568,7 +574,7 @@ fn install_signals() -> io::Result<Arc<AtomicBool>> {
 | 阶段 | 第一次信号 |
 | --- | --- |
 | `search`、`find`、`status` 等待索引或扫描 | 等待按不超过 50 ms 的间隔检查标志，立即停止等待，执行 `finish`，退出码 130 |
-| 正在 `request_wait` | 该次请求返回后处理。查询不排在建库之后，单次请求的上限是命令剩余时间 |
+| 正在 `request_wait` | 该次请求返回后处理。查询不排在建库之后，单次请求的上限是当前阶段的剩余时间 |
 | `open` 的 TUI 运行中 | 标志经 `TuiOptions.interrupt` 传入，事件循环下一帧停止、恢复终端并返回 `TuiOutcome::Interrupted`，CLI 执行 `finish`，退出码 130 |
 | `shutdown` 期间 | 继续关闭 |
 
@@ -619,7 +625,7 @@ impl EmbeddedClientAdapter {
 }
 ```
 
-`EmbeddedClientAdapter::wait` 按[总截止时刻](#24-mdctrl-search-query)换算 `timeout_ms` 与
+`EmbeddedClientAdapter::wait` 按[调用方传入的阶段截止时刻](#24-mdctrl-search-query)换算 `timeout_ms` 与
 本地等待，再委托 `EmbeddedClient::request_wait`，保留完整 `Reply`（含 error/warnings）；
 只有 `ClientError` 才转为 `CliFailure`。
 
@@ -652,7 +658,7 @@ impl EmbeddedClientAdapter {
   除锁、`server.json`、日志与 SQLite 伴随文件外没有变化；
 - `--path`：第 2.4 节表中的每一行，`docs` 与 `docs/` 在含 `docs-old/` 的夹具中结果不同；
 - 索引等待：用可控时钟与假后端覆盖第 2.4 节结果表的每一行；多次重试后总时长仍不超过
-  30 s；构建失败后立即返回；追平等待不超过 2 s；
+  30 s；构建失败后立即返回；追平等待不超过 2 s；在核对开始后 1.9 s 分别阻塞状态查询和重新检索，验证最迟在 2 s 结束；命令剩余不足 2 s 时以命令截止时刻为准；
 - 结果核对：用脚本化后端在检索回复与状态查询之间提交新版本，状态为 `ready` 与 `stale` 时
   都重新查询；版本每次都领先时在 5 次后结束；重新查询失败、状态查询失败时保留上一次成功
   结果并提示，退出码 0；`--quiet` 不显示提示；JSON 信封的字段不变；

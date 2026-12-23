@@ -201,10 +201,10 @@ impl TransportHandle {
 | --- | --- | --- | --- |
 | 服务端请求超时 | server 分派线程 | `timeout_ms`，默认 30 s，上限 300 s | `Ok(reply)`，错误码 `runtime.timeout` |
 | client 本地等待 | `EmbeddedClient::request_wait` | 由调用方给出，应大于服务端超时 | `Err(ClientError::Timeout)` |
-| CLI 命令总时限 | CLI | 由 clients 设计规定，每次请求按剩余时间换算前两项 | 退出码 4 |
+| CLI 检索与查找总时限 | CLI | 30 s。首次成功后核对最多 2 s，受总时限约束。请求按当前阶段剩余时间换算前两项 | 首次成功前退出码 4，核对超时保留已有结果并提示，退出码 0 |
 | 关闭上限 | `ServerHandle::shutdown` | 30 s，单独计算 | `internal`，有线程未退出，锁保留到进程退出 |
 
-两种请求超时由 P2 的返回值区分。服务端返回 `runtime.timeout` 时保留完整的 `Ok(reply)`，调用方可读取 `error()` 和 `warnings()`。本地等待到期或通道断开且未收到合法回复时，返回 `Err(ClientError)`。CLI 保留服务端的错误与警告。本地等待超时时，CLI 将 `ClientError::Timeout` 映射为 `runtime.timeout`，设置 `retryable=true` 和 `details.origin="client_wait"`，退出码为 4。警告不改变退出码。
+两种请求超时由 P2 的返回值区分。服务端返回 `runtime.timeout` 时保留完整的 `Ok(reply)`，调用方可读取 `error()` 和 `warnings()`。本地等待到期或通道断开且未收到合法回复时，返回 `Err(ClientError)`。CLI 保留服务端的错误与警告。尚未取得成功结果且本地等待超时时，CLI 将 `ClientError::Timeout` 映射为 `runtime.timeout`，设置 `retryable=true` 和 `details.origin="client_wait"`，退出码为 4。警告不改变退出码。
 
 ## 5 crate 内部接口
 

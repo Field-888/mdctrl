@@ -260,7 +260,7 @@ pub enum ClientError {
 | --- | --- | --- |
 | `hello`、`cancel`、`subscribe`、`unsubscribe`、`job_status`、`job_cancel` | 否 | 控制原语在调用线程上由端点直接处理并返回结果，因此不需要超时参数。`ok=false` 转换为 `ClientError::Protocol` |
 | `request` | 否 | 分配会话内 `RequestId`、编码并提交，回复由 `poll` 取得。`P` 可以是服务原语，也可以是控制原语，后者的回复同样进入待取队列并占用请求槽。会话状态、信封或请求槽检查未通过时立即返回 `Protocol`，不排队，也不产生回复 |
-| `request_wait` | 是 | 提交后等待匹配的回复，供 CLI 一次性命令使用。它只从 `responses` 中取走 ID 匹配的一条，其他回复与事件留在原队列，由之后的 `poll` 按原顺序返回 |
+| `request_wait` | 是 | 从调用开始按单调时钟计时，提交后只用剩余预算等待匹配的回复，供 CLI 一次性命令使用。编码、提交和重复唤醒都不重置时限。它只从 `responses` 中取走 ID 匹配的一条，其他回复与事件留在原队列，由之后的 `poll` 按原顺序返回 |
 | `poll` | 最多 `timeout` | 返回下一条消息。零超时即非阻塞，TUI 每帧以零超时或帧预算调用 |
 
 - 收到合法 `Response` 时 `request_wait` 一律返回 `Ok(Reply<T>)`，包括 `ok=false`、业务错误、`Reply.warnings` 与服务端 `runtime.timeout`；只有本地等待到期、会话断开或未取得合法回复时才返回 `Err(ClientError)`。
