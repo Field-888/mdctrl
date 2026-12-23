@@ -1,6 +1,6 @@
 # 工作区、扫描与监听
 
-> 文档状态：已确定 · 最后复核：2026-12-20
+> 文档状态：已确认 · 最后复核：2026-12-23
 
 > 说明根发现、初始化、独占锁、配置、扫描、监听与受控读取，以及对外可见的文档清单。
 
@@ -419,7 +419,7 @@ pub(crate) struct WorkspaceSnapshot {
 
 按 [P7](interfaces.md#6-服务端决策与协作分工)，扫描完成、状态或失败区域变化、可见路径集合变化都会触发 `workspace.scan_updated`。新增、删除、改名和忽略规则引起的增减都按路径集合判断。即使 `documents` 数量相同，改名也要刷新文件树。
 
-分派线程从第一次变化起合并 250 ms，到期发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`。成员变化时同步更新清单的 `scan_updated_at`。client 收到事件后重新读取 `document.list`，无需依赖逐路径订阅。单纯的正文修改由 `document.changed` 通知。
+分派线程从第一次变化起最多合并 250 ms，后续变化不延长窗口。到期后的首次变化开启下一窗口。每个窗口结束时发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`。成员变化时同步更新清单的 `scan_updated_at`。client 收到事件后通过 `document.list` 重读根页和可见前缀。分页期间 `scan_updated_at` 变化时从第一页重读。事件投递丢失时，client 按 `runtime.resync_required` 指定的范围重新获取快照。单纯的正文修改由 `document.changed` 通知。
 
 ## 9 异常与降级
 

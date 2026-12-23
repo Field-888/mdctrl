@@ -1,6 +1,6 @@
 # MVP1 server 阶段设计
 
-> 文档状态：已确定 · 最后复核：2026-12-21
+> 文档状态：已确认 · 最后复核：2026-12-23
 
 > 在 MVP1 中实现 embedded server 的工作区、文档、视图、历史与索引，为“找—读—跳转”提供数据和状态。
 
@@ -137,7 +137,7 @@ crates/mdctrl-server/src/
 | 决策 | 理由 | 详见 |
 | --- | --- | --- |
 | core Bus 只在一个分派线程上使用，处理器不等待其他线程 | Bus 是同步单线程模型。等待解析的请求挂起后由结果消息唤醒，避免结果回不来 | [`assembly.md`](assembly.md) |
-| 命令与查询按命名空间注册，事件允许跨服务订阅 | 各服务独立接收通知。core 仍校验事件前缀时由 `Relay` 转交 | [事件订阅与转交](assembly.md#62-事件订阅与转交) |
+| 命令与查询按命名空间注册，事件允许跨服务订阅 | 各服务直接订阅所需事件，同一服务对同一 topic 只能订阅一次 | [事件订阅与转交](assembly.md#62-事件订阅与转交) |
 | 解析完成到发布之间等待历史提交，最长 1 s | 正常情况下事件能如实携带 `synced`，历史库变慢时按 `lagged` 发布，阅读不受阻 | [`document-model.md`](document-model.md)、[`history.md`](history.md) |
 | View 的链接目标由工作区清单判断，索引只补充跨文档锚点 | 没有索引也能阅读和跳转 | [`view.md`](view.md) |
 | 首次建库和自动增量由 server 持有，不进入会话的 Job 表 | 会话关闭或尚未握手时任务仍有明确归属 | [`index.md`](index.md) |
@@ -146,14 +146,16 @@ crates/mdctrl-server/src/
 
 ## 6 依赖选型与引入顺序
 
-[P1](interfaces.md#6-服务端决策与协作分工) 将依赖分为两批。基础依赖按模块需要从 workspace 引入，已有版本统一复用。`libsimple` 先在 SV-09 的独立工程中验证，记录三平台构建、离线运行、召回、构建耗时与二进制增量。验证失败时按[回退方案](search-links.md#64-回退)评估 `trigram` 与短查询扫描。
+按 [#23](https://github.com/Field-888/mdctrl/issues/23) 的 [P1 决策](interfaces.md#6-服务端决策与协作分工)，MVP1 只在 **Ubuntu 24.04 LTS** 上构建和验收。Windows 与 WSL 的兼容性说明和初测记录供参考，不作为通过条件。
+
+基础依赖按模块分批引入，复用 workspace 统一管理的版本和 feature。`libsimple` 先在 SV-09 的独立工程中验证，记录干净环境构建、离线运行、召回、构建耗时与二进制增量。验证失败时按[回退方案](search-links.md#64-回退)评估 `trigram` 与短查询扫描。
 
 下表记录 server 的选型。新增依赖及公共配置变更仍按 [AGENTS.md](../../../../AGENTS.md) 取得人工确认。版本与许可证于 2026-12-20 查自 crates.io。[SV-09 本地初测](search-links.md#6-中文检索验证方案)在独立工程中完成，接入 workspace 时仍需在相同工具链和 release 配置下复测构建时间和二进制体积。
 
 | 依赖 | 用途与模块 | 建议版本与 features | 许可证 | 构建与平台 | 替代方案 | 引入顺序 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `rusqlite` | history 与 index 的 SQLite | `0.44`，`bundled` | MIT | 需要 C 编译器。静态编译 SQLite，避免系统库版本差异 | 系统 SQLite，无法保证 FTS5 | 基础依赖 |
-| `libsimple` | 中文分词，index | `0.10.3`，`default-features = false` | MIT | 构建脚本调用 `patch`、`cmake`、`make` 和 C++14 编译器，Windows 需要另备工具。要求 `rusqlite <=0.44` | FTS5 `trigram`，见第 7 节 | SV-09 通过后引入 |
+| `libsimple` | 中文分词，index | `0.10.3`，`default-features = false` | MIT | 构建脚本调用 `patch`、`cmake`、`make` 和 C++14 编译器，Windows 需要另备工具。要求 `rusqlite <=0.44` | FTS5 `trigram`，见第 7 节 | SV-09 通过且获人工批准后引入 |
 | `notify` | 文件监听，workspace | `8.2` | CC0-1.0 | 纯 Rust 绑定系统接口。`9.0` 于 2026-12-19 发布，本阶段不采用 | 仅轮询 | 基础依赖 |
 | `ignore` | 扫描与忽略规则，workspace | `0.4` | Unlicense OR MIT | 纯 Rust | 自行实现 gitignore，成本高 | 基础依赖 |
 | `toml` | 读取配置，workspace | `1.2` | MIT OR Apache-2.0 | 纯 Rust | 无 | 基础依赖 |
@@ -175,7 +177,7 @@ crates/mdctrl-server/src/
 
 | 风险 | 影响 | 处理 |
 | --- | --- | --- |
-| `libsimple` 在 Windows 或 CI 上无法稳定构建 | 中文检索没有默认方案 | 在 SV-09 中比较回退方案，确认默认分词器后再集成，运行时不自动切换 |
+| `libsimple` 在 Ubuntu 24.04 LTS 上无法稳定构建 | 中文检索没有默认方案 | 在 SV-09 中比较回退方案，确认默认分词器后再集成，运行时不自动切换 |
 | 监听在网络盘和 WSL 挂载盘上不可靠 | 文件变化漏报 | 定期对账，监听失败时改用轮询 |
 | 大文档的解析与高亮耗时 | 阅读或检索变慢 | 交互任务优先，限制文档大小，每个请求有超时 |
 | 历史库损坏 | 历史丢失 | 隔离原库，新建空库并在日志中记录，阅读不受影响 |
@@ -184,6 +186,6 @@ crates/mdctrl-server/src/
 
 协作边界：
 
-- 协议 DTO 只在 `mdctrl-protocol` 定义，领域规则只在 `mdctrl-core` 定义，解析、布局与宽度规则只在 `mdctrl-render` 定义。各接口的提供方、协作提议与验证见[服务端决策与协作分工](interfaces.md#6-服务端决策与协作分工)。
+- 协议 DTO 只在 `mdctrl-protocol` 定义，领域规则只在 `mdctrl-core` 定义，解析、布局与宽度规则只在 `mdctrl-render` 定义。各接口的提供方、协作决策与验证见[服务端决策与协作分工](interfaces.md#6-服务端决策与协作分工)。
 - transport 负责会话、请求表、Job 表与事件投递，policy 负责授权。server 核心不感知订阅关系。
 - 错误由 `dispatch` 统一投影为 `ErrorInfo`，CLI 只决定文本与退出码。

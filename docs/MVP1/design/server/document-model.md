@@ -1,6 +1,6 @@
 # 文档观察、解析与查询
 
-> 文档状态：已确定 · 最后复核：2026-12-20
+> 文档状态：已确认 · 最后复核：2026-12-23
 
 > 说明一次读取如何变成可见的文档版本，以及解析调度、缓存和 `document.*` 查询的读取规则。
 
@@ -230,23 +230,10 @@ impl ParsePool {
 ### 6.1 缓存
 
 ```rust
-#[derive(Clone, Eq, Hash, PartialEq)]
-pub(crate) struct ModelKey {
-    pub fingerprint: DocumentFingerprint,
-    pub parser: ParserVersion,
-    pub options: ParseOptionsVersion,
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-pub(crate) struct LayoutKey {
-    pub model: ModelKey,
-    pub width: u32,
-}
-
 impl ModelCache {
-    pub(crate) fn get(&self, key: &ModelKey) -> Option<Arc<DocModel>>;
-    pub(crate) fn insert(&self, key: ModelKey, model: Arc<DocModel>);
-    pub(crate) fn layout(&self, key: &LayoutKey, model: &DocModel)
+    pub(crate) fn get(&self, key: &DocModelKey) -> Option<Arc<DocModel>>;
+    pub(crate) fn insert(&self, key: DocModelKey, model: Arc<DocModel>);
+    pub(crate) fn layout(&self, key: &DocLayoutKey, model: &DocModel)
         -> Result<Arc<DocLayout>, ErrorReport>;
 }
 ```
@@ -256,7 +243,7 @@ impl ModelCache {
 | DocModel | 128 MiB | 源码字节数乘以固定系数，初值为 6，由实测校准 | LRU。仍被查询或索引引用的条目跳过 |
 | DocLayout | 64 MiB | 行数与文本字节的加权和 | LRU，每个模型最多保留 4 种宽度。模型淘汰时一并移除 |
 
-- [P8](interfaces.md#6-服务端决策与协作分工) 将模型键限定为指纹、parser 版本和解析选项版本。render 当前的 `DocModelKey` 含完整 `DocumentVersion`，server 先用上述内部 `ModelKey`。公共键对齐后再复用 render 类型。
+- [P8](interfaces.md#6-服务端决策与协作分工) 将模型键限定为指纹、parser 版本和解析选项版本。server 直接使用 render 提供的 `DocModelKey` 和 `DocLayoutKey`。布局键在模型键上增加 `width`。缓存实例、并发调度和淘汰由 server 管理。
 - 缓存仅保存与路径和修订号无关的模型及布局。同一内容改回旧版或出现在其他路径时可以复用。若解析选项、parser 版本或内容指纹变化则重新解析，只有宽度变化时重新布局。
 - 缓存由一个 `Mutex` 保护，持锁时只做查找和登记，布局在锁外计算。两个请求同时计算同一布局时，后完成的采用已有条目。
 - 大于容量的单个条目可以使用，但不保留。

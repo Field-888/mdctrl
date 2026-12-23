@@ -1,6 +1,6 @@
 # 跨模块接口
 
-> 文档状态：已确定 · 最后复核：2026-12-20
+> 文档状态：已确认 · 最后复核：2026-12-23
 
 > 列出 server 方向提供的接口、需要其他方向提供的接口，以及 crate 内部的关键接口。
 
@@ -26,7 +26,6 @@
 | 已确认 | Issue 中已有结论，或长期文档已确认 |
 | 协议 | 由 `mdctrl-protocol` 定义，本文只说明 server 的行为 |
 | 内部 | `pub(crate)` 接口，由使用双方在设计评审中对齐 |
-| 协作提议 | server 方案已选定，涉及其他方向的改动按[第 6 节](#6-服务端决策与协作分工)确认 |
 
 固定枚举的 wire 值使用 `snake_case`，Rust 变体使用 PascalCase，依据 [#19](https://github.com/Field-888/mdctrl/issues/19)。文中的 DTO 名称都指 protocol 类型，server 不另外定义。
 
@@ -118,7 +117,7 @@ pub(crate) enum JobOutcome {
 | topic | scope | 发布时机 | MVP1 的补充说明 |
 | --- | --- | --- | --- |
 | `document.changed` | `document(path)` | 新观察发布后 | 本次启动中首次出现、且内容与历史记录一致的文档不发布，见[发布规则](document-model.md#43-是否发布-documentchanged) |
-| `workspace.scan_updated` | `workspace` | 扫描完成、状态或覆盖变化、清单成员变化 | 250 ms 内合并，文档数不变的改名也触发，协作提议 P7 |
+| `workspace.scan_updated` | `workspace` | 扫描完成、状态或覆盖变化、清单成员变化 | 从首次变化起最多合并 250 ms，文档数不变的改名也触发（P7） |
 | `workspace.config_changed` | `workspace` | 配置热加载生效后 | `sections` 只列出有变化的分区 |
 | `index.updated` | `workspace` | 索引批次提交、重建切换完成、权重变化 | — |
 | `index.failed` | `workspace` | 构建、更新或重建失败 | 自动任务没有会话 Job，`job_id` 填 server 分配的标识 |
@@ -131,7 +130,7 @@ pub(crate) enum JobOutcome {
 | `Warning.code` | 出现在 | 含义 |
 | --- | --- | --- |
 | `history.lagged` | `workspace.status` | 有观察尚未写入历史库 |
-| `index.pinyin_unsupported` | `search.query`、`search.find`、`workspace.status` | 显式开启 `index.pinyin` 时仍按原文匹配，警告不改变成功状态和退出码，协作提议 P5 |
+| `index.pinyin_unsupported` | `search.query`、`search.find`、`workspace.status` | 显式开启 `index.pinyin` 时仍按原文匹配，警告不改变成功状态和退出码（P5） |
 
 配置中的未知键和疑似凭据通过 `WorkspaceStatus.config_summary.warnings` 返回。
 
@@ -151,16 +150,16 @@ pub(crate) enum JobOutcome {
 | 需要的内容 | 提供方 | server 的用法 | 缺少时的处理 | 状态 |
 | --- | --- | --- | --- | --- |
 | 基础值、域 DTO、描述符、`codec`、`Validate` | protocol | 全部原语 | 无法开始，对应 [#14](https://github.com/Field-888/mdctrl/issues/14) | 已确认的长期设计 |
-| `Timestamp::{from_unix_millis, unix_millis}` | protocol | 观察时间、事件、数据库列 | 用固定时间夹具开发，持久化接入前对齐转换接口 | 协作提议 P6 |
+| `Timestamp::{from_unix_millis, unix_millis}` | protocol | 观察时间、事件、数据库列 | 用固定时间夹具开发，持久化接入前对齐转换接口 | 已确认（P6） |
 | `Workspace::classify`、`validate_document_path`、`assemble_config` | core | 启动、路径、配置 | 无法开始 | 已确认 |
 | `Document::{from_observation, observe, summary, check_exact_version}` | core | 已发布清单 | 无法开始 | 已确认 |
 | `TagSet::classify`、`DocumentLifecycle::normalize`、`DocumentLink::classify` | core | 元数据与链接 | 无法开始 | 已确认 |
-| `History::new()` 与 `Default` | core | 构造空聚合后重放已存的 change | 可先建表，重放依赖构造入口 | 协作提议 P3 |
-| `Bus` 与注册契约 | core | 只对命令与查询检查服务前缀，允许跨服务订阅 | 严格前缀规则下用 `Relay` 兼容 | 跨服务订阅为协作提议 P4 |
+| `History::new()` 与 `Default` | core | 构造空聚合后重放已存的 change | 可先建表，重放依赖构造入口 | 已确认（P3） |
+| `Bus` 与注册契约 | core | 只对命令与查询检查服务前缀，允许跨服务订阅 | 用测试服务验证注册和分派 | 已确认（P4） |
 | `parse`、`build_doc_model`、`layout`、`render_view` | render | 模型、布局、View | 无法开始 | 已确认 |
-| `DocModelKey` | render | 按内容指纹、parser 版本、解析选项版本复用 | server 先用内部 `ModelKey`，不改 render 公共类型 | 协作提议 P8 |
-| `DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` | render | 跨线程共享 `Arc` | 必须满足，用编译期断言检查 | 长期设计未写明，请在 #14 中注明 |
-| 宽度与断行夹具 | render | 定位一致性测试 | 使用自建夹具 | 待 #14 提供 |
+| `DocModelKey`、`DocLayoutKey` | render | 模型按内容指纹、parser 版本、解析选项版本复用，布局键另含宽度 | 用固定模型验证状态机 | 已确认（P8） |
+| `DocModel`、`DocLayout`、`SourceMap` 满足 `Send + Sync` | render | 跨线程共享 `Arc` | 必须满足，用编译期断言检查 | 已确认（[#24](https://github.com/Field-888/mdctrl/pull/24)） |
+| 宽度与断行规则 | render | 按相同规则维护 server 的定位测试夹具 | 使用固定宽度与语料 | 已确认（[#24](https://github.com/Field-888/mdctrl/pull/24)） |
 | `media` 占位 | server 内 media | MVP1 不调用，见[媒体处理](view.md#6-媒体与诊断) | — | 已对齐长期降级规则 |
 
 ### 4.2 clients
@@ -171,10 +170,10 @@ pub(crate) enum JobOutcome {
 | `TransportHandle::{begin_drain, stop}` | 关闭流程 | `begin_drain` 停止接入并发送 `runtime.session_closing`，`stop` 关闭通道并等待线程 | 内部 |
 | policy 授权 | 在 `dispatch` 之前完成 | server 核心不重复判断 principal | 已确认 |
 | 请求截止时间 | `DispatchContext.deadline` | 由 `timeout_ms` 与上限计算 | 内部 |
-| `EmbeddedClient::request_wait<P>` | CLI 获取完整响应 | `Result<Reply<P::Reply>, ClientError>`，保留业务错误和警告 | 协作提议 P2 |
-| 会话 Job 登记与取消 | 将 `index.status` 与本会话的 `Accepted` 记录比对 | 仅本会话已接受且仍可取消的 Job 显示取消入口 | 协作提议 P9 |
+| `EmbeddedClient::request_wait<P>` | CLI 获取完整响应 | `Result<Reply<P::Reply>, ClientError>`，保留业务错误和警告 | 已确认（P2） |
+| 会话 Job 登记与取消 | 将 `index.status` 与本会话的 `Accepted` 记录比对 | 仅本会话已接受且仍可取消的 Job 显示取消入口 | 已确认（P9） |
 
-两种超时由 P2 的返回值区分。服务端返回 `runtime.timeout` 时保留完整的 `Ok(reply)`，调用方可读取 `error()` 和 `warnings()`。本地等待到期或通道断开且未收到合法回复时，返回 `Err(ClientError)`。CLI 将警告映射到自己的输出信封，退出码由操作结果决定。
+两种超时由 P2 的返回值区分。服务端返回 `runtime.timeout` 时保留完整的 `Ok(reply)`，调用方可读取 `error()` 和 `warnings()`。本地等待到期或通道断开且未收到合法回复时，返回 `Err(ClientError)`。CLI 保留服务端的错误与警告。本地等待超时时，CLI 将 `ClientError::Timeout` 映射为 `runtime.timeout`，设置 `retryable=true` 和 `details.origin="client_wait"`，退出码为 4。警告不改变退出码。
 
 ## 5 crate 内部接口
 
@@ -191,24 +190,24 @@ pub(crate) enum JobOutcome {
 | `IndexHandle::{read, try_read, status, submit}` | index → document、view、search 服务 | 读快照、状态、任务提交 | 任意 | [索引](index.md#3-连接与读快照) |
 | `Clock`、`IdSource` | util → 全部 | 可替换的时间与标识 | 任意 | 测试注入固定值 |
 
-P6 使用有符号 `i64` 表示自 Unix 纪元起的毫秒数。`Timestamp::from_unix_millis` 校验时间范围，`unix_millis` 返回精确毫秒值。超出可表示范围或格式非法时返回明确错误。协议仍传输带 `Z` 后缀、精确到毫秒的 RFC 3339 字符串。`Clock` 只提供当前时间，server 不再另写一套解析和格式化规则。
+P6 使用有符号 `i64` 表示自 Unix 纪元起的毫秒数。`Timestamp::from_unix_millis` 校验时间范围，`unix_millis` 返回精确毫秒值。有效范围为 `0001-01-01T00:00:00.000Z` 至 `9999-12-31T23:59:59.999Z`。越界返回 `ValidationError::Invalid`，非法文本也必须拒绝。协议仍传输带 `Z` 后缀、精确到毫秒的 RFC 3339 字符串。`Clock` 只提供当前时间，server 不再另写一套解析和格式化规则。
 
 长期设计中 `ViewAssembler` 接收 `&IndexReader` 与 `&HealthFindings`。MVP1 改为可选的读取上下文，没有索引或健康检查时也能生成 View，见[链接与锚点](view.md#5-链接与锚点)。
 
 ## 6 服务端决策与协作分工
 
-P1～P9 是 server 方向采用的设计。下表列出接口提供方、需要共同确认的部分及验收依据。涉及新增依赖、协议或公共 API 的变更，按 [AGENTS.md](../../../../AGENTS.md) 在实现前取得人工确认。跨方向结论记录在对应 Issue 或 PR 中。
+三方已在 [#23](https://github.com/Field-888/mdctrl/issues/23) 确认 P1～P9 的设计，分别见 [foundation #24](https://github.com/Field-888/mdctrl/pull/24)、[server #22](https://github.com/Field-888/mdctrl/pull/22) 和 [clients #20](https://github.com/Field-888/mdctrl/pull/20)。实施时，新增依赖、协议或公共 API 变更仍按 [AGENTS.md](../../../../AGENTS.md) 取得人工确认。
 
 | 编号 | server 采用的方案 | 协作与实施边界 | 验证 |
 | --- | --- | --- | --- |
-| P1 | 按[依赖选型](README.md#6-依赖选型与引入顺序)分批引入。先在独立工程验证 `libsimple` | 团队按用途确认依赖。仅在 SV-09 验证通过且依赖获批后将 `libsimple` 加入 workspace | SV-09 验证报告 |
+| P1 | 按[依赖选型](README.md#6-依赖选型与引入顺序)分批引入。MVP1 以 Ubuntu 24.04 LTS 为唯一验收平台，在独立工程验证 `libsimple` | 团队按用途确认依赖。仅在 SV-09 验证通过且依赖获批后将 `libsimple` 加入 workspace | SV-09 验证报告 |
 | P2 | `request_wait` 返回 `Result<Reply<P::Reply>, ClientError>` | clients 负责 transport 与 CLI。收到合法回复一律返回 `Ok(reply)`，包括 `ok=false`。未取得合法回复时才返回 `Err` | E-12 |
 | P3 | 空聚合由 `History::default()` 构造，`History::new()` 调用它 | foundation 提供两个等价入口。server 通过 [observe 重放](history.md#43-恢复聚合)恢复历史 | H-03、H-15 |
-| P4 | 前缀约束命令与查询，事件允许不同服务订阅同一 topic | foundation 确认 core 注册规则。此前 server 使用 [Relay 兼容路径](assembly.md#62-事件订阅与转交) | A-04、A-05 |
+| P4 | 前缀约束命令与查询，事件允许不同服务订阅同一 topic | server [直接订阅事件](assembly.md#62-事件订阅与转交)，core 对同一服务重复订阅同一 topic 返回 `DuplicateEvent` | A-04、A-05 |
 | P5 | 显式启用拼音时返回 `index.pinyin_unsupported`，仍按原文匹配 | foundation 在 protocol 的 `domain::index::warnings` 导出警告码。clients 按通用警告显示 | S-18、E-12 |
 | P6 | UTC 毫秒与 `Timestamp` 的转换统一放在 protocol | foundation 提供双向转换，core 与 server 共用。保留既有 wire 格式 | A-16 |
-| P7 | 清单成员变化即触发 [workspace.scan_updated](workspace.md#8-已发布清单与状态)，250 ms 内合并 | server 发送最新摘要，clients 刷新文件树。与 foundation 对齐数量不变时也通知的语义，沿用现有载荷 | W-23 |
-| P8 | [模型缓存键](document-model.md#61-缓存)去掉修订号，版本与路径随请求投影 | server 先使用内部键。render 公共键的调整由 foundation 确认 | D-22 |
+| P7 | 清单成员变化即触发 [workspace.scan_updated](workspace.md#8-已发布清单与状态)，250 ms 内合并 | server 发送最新摘要，clients 刷新文件树。改名后文档数不变也通知，沿用现有载荷 | W-23 |
+| P8 | [模型缓存键](document-model.md#61-缓存)去掉修订号，版本与路径随请求投影 | render 提供 `DocModelKey`，`DocLayoutKey` 另含宽度。server 按当前路径解析相对链接 | D-22 |
 | P9 | 自动任务与手动任务共用 JobId 分配器，只有手动任务进入会话 Job 表 | server 提供[任务状态](index.md#52-任务的来源与互斥)，clients 按本会话的 `Accepted` 记录决定取消入口。无需新增协议字段 | I-22、E-13 |
 
 [开发任务](tasks.md#5-外部前置条件)列出各项依赖影响的工作。用例编号对应[测试与验收](testing.md#3-用例)。
