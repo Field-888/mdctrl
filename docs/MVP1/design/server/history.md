@@ -144,6 +144,8 @@ pub(crate) struct LaunchBinding {
 pub(crate) struct KnownPath {
     pub path: DocumentPath,
     pub state: DocumentState,
+    /// Last readable content. `None` if it was never readable.
+    pub fingerprint: Option<DocumentFingerprint>,
 }
 ```
 
@@ -167,7 +169,7 @@ MVP1 没有旧 schema，所以没有备份可供恢复。文件名与长期恢�
 
 | 情形 | 判断 | 处理 |
 | --- | --- | --- |
-| 本次运行首次打开成功 | 内存中没有绑定 | 在一个事务内把 `launch_seq` 加一，并删除 `applied_inputs` 的全部旧行。提交成功后保存绑定 |
+| 本次运行首次打开成功 | 内存中没有绑定 | 在一个事务内把 `launch_seq` 加一，并删除 `applied_inputs` 的全部旧行。提交成功后保存绑定。进程启动时若是 `Unavailable`，初扫没有用到已知路径，此时还要置 `reconcile_required` |
 | 本次运行内重新连接 | 已有绑定，且库中 `id_era` 相同 | 沿用原 `launch_seq`，不递增，不删除 `applied_inputs` |
 | 本次运行内换成了新库 | 已有绑定，但 `id_era` 不同（原库损坏后被隔离并新建） | 按首次打开重新取得绑定，并置 `reconcile_required`，由全量对账补上其他路径的当前状态 |
 
@@ -203,6 +205,8 @@ pub(crate) enum HistoryCommand {
     Touch { path: DocumentPath, observed_at: Timestamp },
     SetPolicy(SeriesPolicy),
     ReplayLagged,
+    /// Every observation of this reconciliation round has been queued.
+    ReconcileDone { round: u64 },
     Stop,
 }
 
@@ -313,14 +317,53 @@ pub(crate) struct LagQueue {
 | 重试 | 由分派线程的定时器发送 `ReplayLagged`。数据库处于 `Unavailable` 时先重新打开或新建。间隔依次为 1、2、5、10、30 s，之后保持 30 s。收到新观察时也可以提前尝试，但两次尝试至少间隔 1 s |
 | 补记 | 队首有待核验的批次时先核验。随后按批次提交，使用原来的 `seq`、`observed_at`、版本和来源，持久键因此不变。失败则停止，剩余顺序不变，已核验的结论不回退 |
 | 溢出 | 4096 条为硬上限。加入下一条会超限时，按路径只保留最新输入，保留项之间的先后顺序不变。待核验的输入不参与合并，否则无法判断它是否已经落盘。若仍超限，保留原队列，置 `reconcile_required = true`，本条及其后的观察交由全量对账恢复，累计并记录合并与未入队数量 |
-| 对账 | 有对账标记时先按序补完队列，再请分派线程按已发布清单与历史库已知路径做全量对账。分批比较状态和指纹，复用缺失确认及覆盖规则。对账期间有新观察时再对账一轮，写入失败时保留标记并退避重试 |
-| 完成 | 队列清空且无需继续对账时恢复为 `synced`，逐路径更新清单中的 `HistoryState`，按提交结果发布 `history.changed` |
+| 对账 | 有对账标记时先按序补完队列，再按[第 5.1 节](#51-恢复后的对账)做全量对账。写入失败时保留标记并退避重试 |
+| 完成 | 队列清空、对账产生的观察全部提交且没有新的对账标记时恢复为 `synced`，逐路径更新清单中的 `HistoryState`，按提交结果发布 `history.changed` |
 
 补记不产生新的 `DocumentVersion`，也不发布 `document.changed`，因为文档在当时已经发布过。滞后期间阅读、清单和索引不受影响，`workspace.status` 携带 `history.lagged` 警告。
 
 约束冲突属于程序缺陷而不是暂时故障。整批失败且原因为约束冲突时，逐条重试以隔离出错的输入，该输入记入错误日志后放弃，不阻塞其他路径。
 
 `Touch` 在内存中按路径合并，随下一个事务写出，没有其他写入时每 5 s 写一次。它只影响最近观察时间，丢失不影响变化记录，所以不进入补记队列。
+
+### 5.1 恢复后的对账
+
+补记队列只包含本次运行观察到的变化。进程关闭期间删除的文档从未进入清单，不会产生观察，只有把历史库的已知路径与清单比较才能发现。下列三种情况都置 `reconcile_required`，使用同一流程：
+
+| 触发 | 只靠补记会遗漏的内容 |
+| --- | --- |
+| 进程启动时历史库为 `Unavailable`，之后首次取得绑定 | 关闭期间删除的文档 |
+| 运行中换成新库 | 没有待补观察的其他路径 |
+| 补记队列溢出 | 未入队的观察 |
+
+```rust
+pub(crate) enum HistoryNotice {
+    /// Sent after the backlog is replayed. `known` is read in the same transaction view.
+    ReconcileNeeded { round: u64, known: Vec<KnownPath> },
+}
+
+/// Owned by the dispatcher. Known paths whose region could not be enumerated.
+pub(crate) struct UnresolvedPaths(BTreeMap<DocumentPath, KnownPath>);
+```
+
+1. 历史线程按序补完队列，在一个读事务中取得全部已知路径，清除标记，以 `ReconcileNeeded` 交给分派线程。
+2. 初扫尚未完成时，分派线程保留这份列表，完成后再继续。
+3. 分派线程逐个处理“清单路径 ∪ 已知路径”，每轮最多 256 个，中间照常处理其他消息：
+
+| 路径的情况 | 处理 |
+| --- | --- |
+| 有观察正在提交 | 跳过，它的最新状态已经在历史队列中 |
+| 在清单中，状态与指纹同已知值相同 | 无需写入 |
+| 在清单中，状态或指纹不同，或历史库没有该路径 | 重新提交当前已发布的观察，保留原来的 `observed_at`，来源为 `Reconcile` |
+| 在清单中，状态为 `Unknown` | 不写入，等所在区域恢复 |
+| 不在清单中，已知状态为 `Deleted` | 无需写入 |
+| 不在清单中，文件存在但被规则排除 | 不写历史 |
+| 不在清单中，所在区域枚举失败 | 放入 `UnresolvedPaths`，该区域枚举成功后再判断 |
+| 不在清单中，所在区域枚举成功 | 执行[缺失确认](workspace.md#53-差分)。确认后形成 `Deleted` 观察，`observed_at` 为确认时间；文件其实存在时按新路径读取 |
+
+4. 分派线程在提交完本轮观察后发送 `ReconcileDone { round }`。历史线程写完排在它之前的全部输入，且标记没有被再次置位，才恢复为 `synced`；否则从第 1 步再做一轮。
+
+同一条变化不会重复记录：重新提交的观察与库中状态和指纹相同时只更新观察时间；已确认的删除在清单中保留为 `Deleted`，下一轮不再确认；提交结果不明的输入沿用原来的键核验。`UnresolvedPaths` 不阻止恢复为 `synced`，因为没有证据表明这些文档发生了变化。它不落盘，重启后由历史库重新得出。
 
 ## 6 重启与覆盖限制
 
@@ -331,6 +374,8 @@ pub(crate) struct LagQueue {
 - 内容相同，只更新观察时间；
 - 内容不同，记录一次 change，`observed_at` 是本次观察的时间，来源为 `InitialScan`；
 - 已经不存在，确认后记录 `Deleted`。
+
+启动时历史库不可用的，这项比较推迟到恢复之后，由[第 5.1 节](#51-恢复后的对账)完成。
 
 因此下列信息无法恢复，实现和界面都不应暗示可以：
 
@@ -358,7 +403,7 @@ pub(crate) struct LagQueue {
 1. `schema.rs`、`open.rs`、`ids.rs`，覆盖新建、重开、损坏隔离和每个改名步骤后的中断。
 2. `replay.rs`。核心测试是性质测试：对随机观察序列，“连续执行”与“每步都从库中重放后再执行”的最终行完全一致。
 3. `writer.rs` 的批次、去重键与事务。
-4. `lag.rs`，在开始事务、写入、提交三处注入失败，检查顺序、去重和恢复。
+4. `lag.rs`，在开始事务、写入、提交三处注入失败，检查顺序、去重和恢复，再验证三种触发条件下的全量对账。
 5. 接入发布流水线，验证历史拒写时阅读与索引不受影响。
 
 用例见[测试设计](testing.md#3-用例)中的 `H` 组。
