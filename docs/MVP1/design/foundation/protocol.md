@@ -378,7 +378,7 @@ MVP1 领域事件的 `EventScope` 映射为：`document.changed` 使用 `Documen
 
 workspace 域只提供 `workspace.status` 一个读原语，返回工作区身份、状态、配置摘要、扫描摘要与可选锁信息。`WorkspaceStatus` 包含 `workspace_id`、`schema_version`、`state`、`display_name`、`config_summary`、`scan_summary` 与可选 `lock`；`display_name` 由 server 从工作区根目录名派生，与 `Welcome.workspace` 使用同一值。`WorkspaceState` 使用 `Ready`、`SharedOnly`、`LocalOnly`、`Migrating`、`Error`，与 core 的状态分类一致；`ScanState` 使用 `Scanning`、`Ready`、`Incomplete`、`Error`；`ScanFailedRegion` 由路径与 `CoverageReason` 组成；`LockMode` 使用 `Embedded`、`Daemon`；`LockInfo` 包含进程、模式、启动时间与协议版本。`workspace.status` 的 `Reply.warnings` 承载 `history.lagged` 等不阻断查询的警告；显式启用 `index.pinyin` 时也承载 `index.pinyin_unsupported`。
 
-`WorkspaceStatus.config_summary` 使用 `ConfigSummary { sections: Vec<String>, warnings: Vec<ConfigWarning> }`；`sections` 取 core 配置模型的分区名，`warnings` 保留结构化信息：`ConfigWarning { layer: ConfigLayerKind, key_path: String, kind: ConfigWarningKind, message: Option<String> }`，其中 `ConfigLayerKind` 取 `Shared` 或 `Local`。`ConfigWarningKind` 取 `UnknownKey`、`SuspectedCredential` 或 `ReloadFailed`：前两项与 core 的 `ConfigWarning` 一一对应，`message` 为空；`ReloadFailed` 用于 server 在配置热加载失败并继续使用旧配置时，把失败原因放入 `message`，此时 `key_path` 为空串。配置内容的完整结构由 core 配置模型维护，wire 只投影摘要与警告。`workspace.scan_updated` 事件 payload 为 `ScanSummary` 的摘要部分：`complete`、`documents`、`failed_regions` 与 `updated_at`，在扫描完成、覆盖变化与可见路径集合变化时发布；数量不变的改名同样触发该事件。`updated_at` 与随后 `document.list` 返回的 `scan_updated_at` 取自同一次更新，递增规则见第 5.3 节。250 ms 合并窗口与投递异常后的重新同步由 server 运行时处理，跨模块约定见 `interfaces.md`。
+`WorkspaceStatus.config_summary` 使用 `ConfigSummary { sections: Vec<String>, warnings: Vec<ConfigWarning> }`；`sections` 取 core 配置模型的分区名，`warnings` 保留结构化信息：`ConfigWarning { layer: ConfigLayerKind, key_path: String, kind: ConfigWarningKind, message: Option<String> }`，其中 `ConfigLayerKind` 取 `Shared` 或 `Local`。`ConfigWarningKind` 取 `UnknownKey`、`SuspectedCredential` 或 `ReloadFailed`：前两项与 core 的 `ConfigWarning` 一一对应，`message` 为空；`ReloadFailed` 用于 server 在配置热加载失败并继续使用旧配置时，把失败原因放入 `message`，此时 `key_path` 为空串。配置内容的完整结构由 core 配置模型维护，wire 只投影摘要与警告。`workspace.scan_updated` 事件 payload 为 `ScanSummary` 的摘要部分：`complete`、`documents`、`failed_regions` 与 `updated_at`，在扫描完成、覆盖变化与可见路径集合变化时发布；数量不变的改名同样触发该事件。`updated_at` 与 `document.list` 返回的 `scan_updated_at` 使用同一个递增序列，事件发布时对应的清单已经可以读取，递增规则与可用的比较方式见第 5.3 节。250 ms 合并窗口与投递异常后的重新同步由 server 运行时处理，跨模块约定见 `interfaces.md`。
 
 `workspace.config_changed` 在配置热加载生效后发布，字段为 `{ layer, sections, changed_paths, effective_at }`。一次事件对应一个发生变化的配置层；共享层与本地层同时变化时按层分别发布。`sections` 只列出该层实际变化的分区，`changed_paths` 为该层变化键的点分隔路径列表，无法逐键识别时保持空数组，`effective_at` 为该层生效时间。workspace 域的错误常量覆盖 `workspace.not_found`、`workspace.not_initialized`、`workspace.locked`、`workspace.config_invalid`、`workspace.config_conflict`、`workspace.config_forbidden`、`workspace.schema_unsupported`、`workspace.schema_migration_failed`、`workspace.state_invalid`、`workspace.not_writable`、`path.rejected`、`permission.denied` 与 `internal`；其中本阶段不触发的错误码保留常量定义，便于 server 共用错误投影。
 
@@ -411,7 +411,16 @@ pub fn validate_path_prefix(prefix: &str) -> Result<(), ValidationError>;
 
 空串直接通过；非空前缀去掉至多一个末尾 `/` 后，其余部分必须满足 `DocumentPath` 的词法规则，因此 `/docs`、`docs//`、`../docs`、`.git/` 都不合法。DTO 的 `Validate` 不检查前缀，否则失败会被归为 `protocol.invalid_message`；server 在处理请求时调用该函数，并把失败投影为 `path.rejected`。CLI 使用同一函数在发送前快速失败。
 
-`DocumentListReply` 包含 `documents`、`page`、`scan_complete` 与 `scan_updated_at`。`scan_updated_at` 标识本页取自哪一份清单：同一 server 生命周期内，清单成员或扫描摘要每次对外更新都取严格更大的时间值，两页的值相同即表示来自同一份清单。它通常等于更新时刻的 UTC 毫秒；同一毫秒内再次更新或系统时钟回拨时，取上一次的值加 1 ms，因此可能短暂领先于系统时钟，不能当作精确的发生时间。client 只对它做相等比较，发现变化时从第一页重读。
+`DocumentListReply` 包含 `documents`、`page`、`scan_complete` 与 `scan_updated_at`。`scan_updated_at` 标识本页取自哪一份清单：同一 server 生命周期内，清单成员或扫描摘要每次对外更新都取严格更大的时间值。它通常等于更新时刻的 UTC 毫秒；同一毫秒内再次更新或系统时钟回拨时，取上一次的值加 1 ms，因此可能短暂领先于系统时钟。client 可以这样使用它：
+
+| 用法 | 是否允许 | 含义 |
+| --- | --- | --- |
+| 比较两页的值是否相等 | 允许 | 相等表示来自同一份清单，不等时从第一页重读 |
+| 与 `workspace.scan_updated` 的 `updated_at` 比较先后 | 允许，限同一会话内收到的值 | 值较大的清单较新。列表的值不小于事件的值时，该事件的变化已经包含在列表中 |
+| 跨 server 启动比较 | 不允许 | 新的 server 不延续上一次的取值，重新连接后以新会话的第一次回复为起点 |
+| 当作变化发生的时间 | 不允许 | 只用于排序，界面不得把它显示为修改时间 |
+
+比较先后时使用 `Timestamp::unix_millis`；规范化字符串定长且统一为 UTC，按字节比较的结果与之相同。
 
 `DocumentMetadataRequest { path }` 返回的 protocol `DocumentMetadata { summary, frontmatter }` 是“摘要 + frontmatter”载荷，不是 core 的 `DocumentMetadata` 领域模型（title、tags、lifecycle、frontmatter）。MVP1 在 protocol 中固定四个路径与分页请求载荷：`DocumentMetadataRequest { path: DocumentPath }`、`DocumentOutlineRequest { path: DocumentPath }`、`DocumentLinksRequest { path: DocumentPath, page: PageRequest }` 与 `DocumentBacklinksRequest { path: DocumentPath, page: PageRequest }`。它们作为 MVP1 新增的公共 DTO，把长期文档中对 `document.metadata`、`document.outline`、`document.links` 与 `document.backlinks` 的路径/分页描述落成具体类型，供 server 投影与 clients 调用共用；设计评审确认后同步补充到 protocol 长期实现文档的域类型清单。
 

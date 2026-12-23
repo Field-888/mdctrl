@@ -260,7 +260,7 @@ P2 与 P9 分别涉及 `request_wait` 的返回类型和自动任务的 Job 归�
 | --- | --- | --- | --- |
 | 四个路径与分页请求 DTO | protocol 新增公共类型 | [protocol 第 5.3 节](protocol.md#53-document) | server、clients |
 | 三个前缀字段使用 `Option<String>`，新增 `validate_path_prefix` | DTO 字段类型与一个公共函数 | [protocol 第 5.3 节](protocol.md#53-document) | server、clients |
-| `scan_updated_at` 在同一 server 生命周期内严格递增 | 字段语义，client 只做相等比较 | [protocol 第 5.3 节](protocol.md#53-document) | server、clients |
+| `scan_updated_at` 与 `workspace.scan_updated.updated_at` 使用同一个严格递增的序列 | 字段语义：同一会话内可比较相等与先后，不跨启动比较，不表示发生时间 | [protocol 第 5.3 节](protocol.md#53-document) | server、clients |
 | `SearchSnippet.text` 为源码原样切片 | 字段语义 | [protocol 第 5.5 节](protocol.md#55-search) | server、clients |
 | 布局片段的切分规则 | `Span` 的数量可能增加，字段不变 | [render 第 6.3 节](render.md#63-媒体降级样式与源码索引) | server、clients |
 | 只读启动时只提供部分服务原语 | `Catalog` 与 `Welcome.primitives` 的内容 | [protocol 第 6.2 节](protocol.md#62-原语-trait注册表与启动校验) | server、clients |
