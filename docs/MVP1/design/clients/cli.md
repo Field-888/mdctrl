@@ -1,6 +1,6 @@
 # CLI 设计
 
-> 文档状态：评审中 · 最后复核：2026-12-22
+> 文档状态：评审中 · 最后复核：2026-12-23
 
 > MVP1 的 CLI 是 embedded server 的薄入口：解析参数、启动/连接 server、调用原语、输出结果并映射退出码。
 
@@ -56,10 +56,10 @@ CLI 不直接读写工作区文件，不直接调用领域模块；`init` 调用
 - 选项冲突：`open` 与 `--json` 互斥（退出码 2）；`--json` 与 `--json-stream` 互斥且
   `--json-stream` 在 MVP1 不支持（退出码 2）；
 - 位置参数按命令定义计数；多余参数返回退出码 2；
-- CLI 不做隐式 glob；`--path` 是工作区相对目录或路径前缀，原样传给 server 的
-  `search.query` / `search.find`；
-- 路径参数先按 `DocumentPath` 词法校验快速失败；越界/非法路径由 server 最终校验，错误
-  码为 `path.rejected`（退出码 3）；
+- CLI 不做隐式 glob；`--path` 是工作区相对路径的字符串前缀，规范化规则见
+  [第 2.4 节](#24-mdctrl-search-query)；
+- `open` 的路径按 `DocumentPath`、`--path` 按路径前缀先做词法校验快速失败；越界/非法
+  路径由 server 最终校验，两处的错误码都是 `path.rejected`（退出码 3）；
 - 解析器使用标准库手写，不新增 CLI 解析依赖；帮助文本与命令定义同源，确保快照与
   文档一致。
 
@@ -71,8 +71,9 @@ mdctrl init [--workspace <dir>] [--json]
 
 - 调用 `mdctrl_server::init_workspace(InitOptions { root_hint, cwd })`；这是会话前入口，
   不建立会话、不发送 Request；
-- 根语义：从 `--workspace` 或当前目录向上查找最近的 `mdctrl.toml` 或 `.mdctrl/`；无标记
-  时以目标目录创建根；在已有工作区子目录中初始化时以该子目录为新的嵌套根；
+- 根语义：`--workspace` 或当前目录本身就是要初始化的根，不向上查找。目录已有标记时补全
+  缺失的部分；在已有工作区的子目录中执行时建立新的嵌套工作区，见
+  [server 初始化](../server/workspace.md#3-初始化)。其余命令才从起点向上查找最近的标记；
 - 幂等：创建 `.mdctrl/` 布局、`config/local.toml`、`meta.toml`（`workspace_id`、
   `schema_version`），确保 `.gitignore` 覆盖 `.mdctrl/`；缺少共享配置时创建
   `mdctrl.toml`，已有文件保留原字节，不提供覆盖/force 选项；
@@ -111,11 +112,18 @@ mdctrl open <path> [--pane <pane>] [--workspace <dir>] [--no-color] [--quiet] [-
 - 不在 CLI 预先请求 View；View 请求由 TUI 根据终端布局发送（`document.view`）；路径
   不存在/不可读由 TUI 打开后的响应提示，保持可返回文件树；
 - `--pane` 取 `nav|document|context`（默认 `document`）；非法值退出码 2；
-- 终端恢复与退出码：TUI 正常退出 → 0；TUI 后端/终端致命错误 → 1；server 启动/锁/
-  工作区错误 → 3；server 不可用或关闭导致无法继续 → 4（若属于运行时错误则 1）；
-  被 SIGINT/SIGTERM 中断 → 130。
+- 终端恢复与退出码：
 
-### 2.4 `search`
+| 结果 | 退出码 |
+| --- | --- |
+| `TuiOutcome::Exited`，包括按 `q` 或 Ctrl+C | 0 |
+| `TuiError`，即终端初始化、绘制失败等 | 1 |
+| 启动失败 | 按错误码映射，工作区与锁错误为 3 |
+| `TuiOutcome::ServerClosed`，包括收到 `runtime.session_closing` 与会话断开 | 4 |
+| `TuiOutcome::Interrupted` | 130 |
+| 以上为 0，但 `ServerSession::finish` 失败 | 1 |
+
+### 2.4 `mdctrl search <query>`
 
 ```text
 mdctrl search <query> [--limit <n>] [--path <prefix>] [--json]
@@ -126,7 +134,7 @@ mdctrl search <query> [--limit <n>] [--path <prefix>] [--json]
 - `--limit` 默认 20；解析阶段要求为正整数，握手后按 `Welcome.limits.max_results` 校验，
   超出返回用法错误（退出码 2），不发送超限请求；server 仍会以 `protocol.limit_exceeded`
   防御非法请求；
-- `--path` 为工作区相对目录/路径前缀，传给 `SearchQueryRequest.path`，不是 glob；
+- `--path` 是字符串前缀，不是目录名也不是 glob，规则见下表；
 - 请求 `PageRequest { offset: 0, limit }`；结果保持 server 顺序与 `IndexVersion`；
 - JSON `data` 直接使用 protocol `SearchQueryReply`（`hits`、`page`、`index_version`）；
 - 人类可读输出：`<path>:<line>  <title/片段>` 分组摘要，末尾显示结果数、截断与
@@ -136,7 +144,82 @@ mdctrl search <query> [--limit <n>] [--path <prefix>] [--json]
 - 若 `index.pinyin` 显式启用，`Reply.warnings` 中的 `index.pinyin_unsupported` 写入
   信封/stderr，查询仍按原文匹配并返回结果，不改变 `ok` 与退出码。
 
-### 2.5 `find`
+#### `--path` 的规范化
+
+CLI 去掉用户习惯写的 `./` 开头，其余部分原样交给 server，不改变前缀的含义：
+
+| 输入 | 发送的前缀 | 匹配 |
+| --- | --- | --- |
+| 省略、空串、`.`、`./` | `None` | 整个工作区 |
+| `docs` | `docs` | `docs/a.md`、`docs-old/b.md`、`docs.md` |
+| `docs/`、`./docs/` | `docs/` | 只匹配目录 `docs` 下的文档 |
+| `docs/MVP1/des` | `docs/MVP1/des` | 以该字符串开头的路径 |
+| `/docs`、`../docs`、`docs//a`、`docs\a` | 不发送 | `path.rejected`，退出码 3 |
+
+CLI 不自动补上末尾的 `/`，否则用户无法按文件名前缀过滤；也不检查目录是否存在，因为 `docs` 可能同时是目录名和文件名的开头。帮助文本给出 `docs` 与 `docs/` 的区别。规范化后用 protocol 的 `validate_path_prefix` 校验。
+
+#### 索引尚未就绪时的行为
+
+`search` 与 `find` 使用同一套规则。命令开始执行时确定一个总截止时刻，为 30 s 之后，启动、握手、查询和等待都计入其中，重试不会重新计时。退出时的 `shutdown` 单独计时。
+
+```text
+deadline = 命令开始 + 30 s
+start_embedded(Full) → hello
+if remaining(deadline) <= 500 ms: return 按本地超时处理并关闭会话
+reply = 查询(deadline)
+while reply.error == index.unavailable and remaining(deadline) > 500 ms:
+    status = index.status(deadline)
+    if status 失败: return 按第 4.4 节处理并关闭会话
+    if status.state in {ready, stale} or status.task is None:
+        if remaining(deadline) <= 500 ms: break
+        reply = 查询(deadline)
+        if reply.ok or reply.error != index.unavailable or status.task is None: break
+    sleep(退避时间，不超过 remaining(deadline) - 500 ms，检查中断标志)
+if reply.ok: (reply, latest) = settle(reply)
+shutdown → 输出 reply，只有成功且 latest 为 false 时提示
+
+settle(best):                                    // best 为最后一次成功的回复
+    until = min(now + 2 s, deadline)              // 单调时钟，只确定一次
+    requeries = 0
+    while now < until:
+        status = index.status(until)
+        if status 失败 or now >= until: break
+        if status.index_version == best.index_version:
+            if status.state == ready: return (best, true)
+            if status.state == error: break
+            sleep(退避时间，不超过 remaining(until)，检查中断标志)
+            continue
+        if requeries == 5 or now >= until: break
+        requeries += 1
+        next = 查询(until)
+        if next 失败: break
+        best = next
+    return (best, false)
+```
+
+判断依据是**回复的版本与随后读到的状态属于同一版本，且该状态为 `ready`**。查询与读取状态是两次请求，中间可能提交新的批次。只看 `state == ready` 会把版本 10 的结果当作最新，而索引已经是版本 11，所以版本不同时只在预算内重新查询。`index.status` 的状态与版本由 server [整体发布](../server/index.md#51-状态)，不会出现版本已更新而状态仍是旧值的组合。
+
+| 情形 | 输出 | 退出码 |
+| --- | --- | --- |
+| 索引已就绪，版本与回复相同 | 查询结果 | 0 |
+| 查询之后提交了新版本 | 重新查询，输出新版本的结果 | 0 |
+| 有可读索引，2 s 内追平 | 追平后的结果 | 0 |
+| 有可读索引，2 s 内未追平，或重新查询 5 次后版本仍在变化 | 最后一次成功的结果。stderr 提示“索引正在更新，结果可能不是最新”，并给出 `mdctrl open` | 0 |
+| 已有成功结果，之后的重新查询或状态查询失败 | 最后一次成功的结果，提示同上。后来的错误只写入 `--verbose` | 0 |
+| 没有索引，时限内建成 | 查询结果。等待超过 1 s 时在 stderr 显示一次“正在建立索引” | 0 |
+| 没有索引，构建失败 | 立即返回最后一次 `index.unavailable`，`details` 附带 `last_error` | 4 |
+| 没有索引，时限耗尽 | 最后一次 `index.unavailable`，`hint` 提示运行 `mdctrl open <path>` 并保持打开，直到索引面板显示就绪 | 4 |
+| 首次成功前请求自身超时 | 按 [P2](#44-错误与资源处理) 处理 | 4 |
+
+- 两个阶段分别按 100、200、400、500 ms 退避，之后保持 500 ms。等待可被信号中断，时长下限为 0。首次成功前沿用命令截止时刻，剩余不超过 500 ms 时不再发请求。尚未发出首个查询时预算不足，按本地超时处理。
+- 核对阶段所有状态查询、重新检索和退避共用同一个 `until`。适配器每次提交前计算距离传入截止时刻的剩余整毫秒数 `r`。不足 2 ms 时不再发送，按本地等待到期处理。否则本地等待最多 `r` ms，服务端 `timeout_ms = r - min(500, r / 2)`（整除）。编码和提交耗时计入本地等待。
+- 核对超时、请求失败或次数耗尽都保留最后一次成功结果与警告，退出码为 0。外部中断和关闭失败仍按第 4 节处理，不能被成功结果掩盖。
+- 提示只写入 stderr，`--quiet` 时不显示。JSON 模式同样写入 stderr，信封不增加字段或警告码。`index_version` 只标明结果来自哪个版本，单凭它不能判断是否最新。
+- “最新”以 server 已完成的扫描为准。命令读取状态之后才发生的文件修改不在保证之内。
+- 只使用 CLI 时索引也可能更新：退出前已提交的批次会保留，下次从其余部分继续。如果进程在第一批提交之前就已退出，这次运行不会推进索引，下次重新开始，因此不保证每次运行都有进展，见[增量更新](../server/index.md#41-输入)。需要得到最新索引时，用 `mdctrl open` 打开工作区，在索引面板看到 `ready` 后退出。首次建库不能分次完成，超出时限的大工作区必须用这种方式建立。
+- MVP1 不为此增加 `index` 命令或等待参数。
+
+### 2.5 `mdctrl find <pattern>`
 
 ```text
 mdctrl find <pattern> [--limit <n>] [--path <prefix>] [--json]
@@ -144,7 +227,7 @@ mdctrl find <pattern> [--limit <n>] [--path <prefix>] [--json]
 
 - `pattern` 为文件名/路径片段；调用 `search.find`；
 - `--limit` 默认 50；同样按 `Welcome.limits.max_results` 在握手后校验，超出返回退出码 2；
-  `--path` 语义与 `search` 相同；
+  `--path` 的规范化、索引未就绪时的等待与提示都与 `search` 相同；
 - JSON `data` 使用 protocol `SearchFindReply`（`hits`、`page`、`index_version`）；
 - 人类输出：相对路径与可选标题，保持 server 顺序；
 - `index.unavailable` 退出码 4；`path.rejected`/工作区错误退出码 3；空结果退出码 0；
@@ -152,13 +235,20 @@ mdctrl find <pattern> [--limit <n>] [--path <prefix>] [--json]
   信封/stderr，文件名查找仍按原文匹配，不改变结果、`ok` 与退出码；
 - 文件树浏览属于 TUI；CLI `find` 不降级为扫描文件系统。
 
-### 2.6 `status`
+### 2.6 `mdctrl status`
 
 ```text
 mdctrl status [--json]
 ```
 
-- 依次调用 `workspace.status` 与 `index.status`；只读，不触发初始化、索引更新或重建；
+- 只读：以 `StartupMode::Inspect` 启动 server，依次调用 `workspace.status` 与
+  `index.status`。不初始化工作区，不创建、更新或重建索引，不补记历史，不修改用户文档和
+  共享配置；允许的写入只有工作区锁、`server.json` 与日志，见
+  [只读检查模式](../server/assembly.md#33-只读检查模式)；
+- `Inspect` 的目录包含 9 个控制原语和这两个服务原语，因此 `Hello.required_primitives` 中的
+  服务原语只列这两个；
+- 文件枚举在启动后进行。CLI 每 50 ms 查询一次 `workspace.status`，直到
+  `scan_summary.state` 不再是 `scanning`，最多等待 5 s，超出时按实际状态输出；
 - JSON `data`：
 
 ```json
@@ -171,11 +261,22 @@ mdctrl status [--json]
 字段以 protocol `WorkspaceStatus` 与 `IndexStatus` 为准；嵌套对象完整输出其协议字段，
 枚举使用 `snake_case` wire 值。`task` 在无任务时省略（不是 `"none"`）。
 
-- 人类输出为键值对：工作区状态/ID、扫描覆盖、索引状态/版本、可选任务、覆盖与最近
-  错误；不输出绝对路径；
-- 若 `workspace.status` 失败，直接按工作区错误退出；若 `index.status` 失败，返回
-  `ok=false`、对应 `ErrorInfo`（通常 `index.unavailable`，退出码 4），`data` 不伪造
-  索引状态；
+- 人类输出为键值对：工作区状态/ID、扫描覆盖、索引状态/版本、覆盖与最近错误；不输出绝对
+  路径；
+- 各种现状的输出：
+
+| 现状 | 输出 | 退出码 |
+| --- | --- | --- |
+| 不在工作区内 | `workspace.not_found` | 3 |
+| 未初始化 | `workspace.not_initialized`，提示 `mdctrl init` | 3 |
+| 被其他进程占用 | `workspace.locked` | 3 |
+| 没有索引 | `index.state` 为 `missing`，版本为 0，文本提示“运行 search 或 open 时会自动建立” | 0 |
+| 索引损坏或版本不支持 | `index.state` 为 `error`，附 `last_error`，文本提示“运行 search 或 open 时会自动重建” | 0 |
+| 索引可读 | `index.state` 为 `stale`，文本为“可用，尚未与当前文件核对” | 0 |
+
+- 索引缺失或损坏是要报告的内容而不是命令失败，所以退出码为 0；`index.status` 不返回
+  `index.unavailable`；
+- 任一请求失败时返回 `ok=false` 与对应 `ErrorInfo`，`data` 不伪造状态；
 - `workspace.status` 在显式启用 `index.pinyin` 时可携带 `index.pinyin_unsupported`
   警告；按 `warnings` 输出，不影响 `ok` 与退出码。
 
@@ -201,7 +302,12 @@ mdctrl status [--json]
 - 非 TTY/管道场景不输出颜色与进度；`--no-color`/`NO_COLOR` 禁用颜色；
 - `--json` 时 stdout 只有一个完整 JSON 对象，不混入日志；`--json` 失败时仍输出
   `ok=false` 信封（解析阶段用法错误除外）；
-- 人类可读输出尊重终端宽度；宽字符按显示宽度对齐；不输出控制序列；
+- 人类可读输出尊重终端宽度；宽字符按显示宽度对齐。来自工作区或 server 的文本，包括路径、
+  标题、片段、错误消息与 `hint`、警告、`last_error`，在写入 stdout 与 stderr 前都按
+  [不可信文本的显示](tui-rendering.md#44-不可信文本的显示)替换控制字符，`--verbose` 同样如此。
+  输出到管道时也替换，CLI 自己产生的颜色序列不受影响；
+- JSON 保留字段原文，只做 JSON 规定的转义，供程序读取；需要含控制字符的真实路径时使用
+  `--json`；
 - `--quiet` 抑制非错误进度与提示；不改变 JSON 字段、退出码或错误输出；
 - `--verbose` 只写 stderr，不写正文、密钥或完整环境变量；
 - SIGPIPE：停止写入并正常退出；错误消息不回显完整文档内容或敏感路径。
@@ -253,10 +359,10 @@ struct CliEnvelope<T> {
 | 来源 | 典型码 | 退出码 |
 | --- | --- | --- |
 | 解析 | CLI 用法/选项/参数 | 2 |
-| 工作区 | `workspace.not_found`、`workspace.not_initialized`、`workspace.locked`、`workspace.config_invalid`、`workspace.schema_unsupported`、`workspace.schema_migration_failed`、`path.rejected`、`permission.denied` | 3 |
+| 工作区 | `workspace.state_invalid`、`workspace.not_found`、`workspace.not_initialized`、`workspace.locked`、`workspace.config_invalid`、`workspace.schema_unsupported`、`workspace.schema_migration_failed`、`path.rejected`、`permission.denied` | 3 |
 | 数据不可用 | `index.unavailable`、`index.busy`、`document.state_unknown`、`runtime.timeout`、`runtime.overloaded`、连接失败 | 4 |
 | 运行时 | `protocol.*`、`runtime.cancelled`、`internal`、`index.failed` | 1 |
-| 中断 | SIGINT/SIGTERM | 130 |
+| 中断 | SIGINT/SIGTERM，无论当时的错误码 | 130 |
 
 `ok=true` 对应退出码 0（MVP1；check 的 5 在 MVP2 引入）；`ok=false` 对应 1/2/3/4/
 130。CLI 不解析英文 `message` 做分支，只依赖 `code`、`retryable`、`data` 与退出码。
@@ -280,7 +386,10 @@ crates/mdctrl-cli/src/
   main.rs         进程入口：调用 run、处理 panic/ExitCode
   lib.rs          可测试入口：pub fn run(args, io) -> ExitCode
   cli.rs          参数解析、Command、UsageError、帮助文本
-  app.rs          工作区/环境解析、embedded server 生命周期、命令分派
+  app.rs          工作区/环境解析、ServerSession、命令分派
+  signal.rs       信号标志的注册
+  wait.rs         命令总时限、索引等待与退避
+  path.rs         `--path` 规范化
   client.rs       EmbeddedClient 封装、握手、request_wait、错误映射
   tui_backend.rs  mdctrl_tui::Backend 适配器
   commands/
@@ -305,6 +414,7 @@ pub struct CliIo {
     pub err: Box<dyn Write>,
     pub cwd: PathBuf,
     pub env: CliEnv,              // NO_COLOR/TERM 等只读环境
+    pub interrupt: Arc<AtomicBool>, // 见第 4.5 节，测试可直接置位
 }
 
 pub fn run(
@@ -343,6 +453,7 @@ enum CliFailure {
     Workspace(ErrorInfo),
     Unavailable(ErrorInfo),
     Runtime(ErrorInfo),
+    Interrupted,
 }
 ```
 
@@ -361,43 +472,127 @@ run(args, io):
       report = mdctrl_server::init_workspace(options)
       output InitData（创建/跳过/状态）
     Open:
-      guard = start_embedded(ServerOptions { root_hint, cwd })
-      session = guard.client.handshake(hello)
-      backend = CliBackend::new(session, limits, terminal)
-      outcome = mdctrl_tui::run(&mut backend, TuiOptions { initial_path, ... })
-      guard.shutdown()
+      session = ServerSession::start(Full, hello)
+      outcome = mdctrl_tui::run(&mut CliBackend::new(&mut session.client), TuiOptions { .. })
+      session.finish()
       outcome → ExitCode
     Search/Find/Status:
-      guard = start_embedded(...)
-      session = guard.client.handshake(hello)
-      reply = session.request_wait::<P>(request, meta, timeout)
+      session = ServerSession::start(Full 或 Inspect, hello)
+      reply = 查询，按第 2.4 节处理索引未就绪
+      session.finish()
       output envelope/human
-      guard.shutdown()
   on error: map CliFailure → envelope/err + exit code
 ```
 
-`start_embedded` 返回的 `EmbeddedClient` 必须处于 `Handshaking`；`handshake` 发送带
-MVP1 必需原语与 `TerminalProfile` 的 `Hello`，校验 `Welcome` 后返回会话与 limits；握手
-失败关闭 server 并映射为对应错误码。所有路径通过 RAII guard 确保错误时也调用
-`ServerHandle::shutdown`，释放 `.mdctrl/lock` 与后台线程。
+server 与 client 由同一个守卫持有：
+
+```rust
+/// Field order matters: the client is dropped before the handle.
+struct ServerSession {
+    client: EmbeddedClientAdapter,
+    handle: ServerHandle,
+}
+
+impl ServerSession {
+    fn start(options: ServerOptions, hello: HelloProfile) -> Result<Self, CliFailure> {
+        let (handle, client) = start_embedded(options).map_err(CliFailure::startup)?;
+        match EmbeddedClientAdapter::handshake(client, hello) {
+            Ok(client) => Ok(Self { client, handle }),
+            Err(error) => {
+                handle.shutdown().map_err(CliFailure::startup)?;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Closes the session, then stops the server and releases the lock.
+    fn finish(self) -> Result<(), CliFailure> {
+        let Self { client, handle } = self;
+        let closed = client.close();
+        handle.shutdown().map_err(CliFailure::startup)?;
+        closed.map_err(CliFailure::from)
+    }
+}
+```
+
+`ServerSession` 不实现 `Drop`，因此可以在 `finish` 中移出字段。提前返回或 panic 时，字段按声明顺序析构，先结束会话，再由 `ServerHandle::drop` 执行关闭。`finish` 在输出之前调用，失败时返回 `internal`、退出码 1，不先输出成功信封。各种情形下的锁：
+
+| 情形 | 锁 | 退出码 |
+| --- | --- | --- |
+| `client.close` 与 `shutdown` 都成功 | `finish` 返回前释放 | 由命令结果决定 |
+| `client.close` 失败，`shutdown` 成功 | 仍执行 `shutdown`，返回前释放 | 1 |
+| `shutdown` 的清理步骤失败，但线程已全部退出 | 返回前释放 | 1 |
+| `shutdown` 超时，仍有线程未退出 | 保留到进程退出，由操作系统释放 | 1 |
+| 握手失败、提前返回或 panic | 由 `shutdown` 或 `ServerHandle::drop` 处理，规则同上 | 由原错误决定，panic 为 1 |
+
+锁的判断依据见[超时与异常](../server/assembly.md#82-超时与异常)。CLI 不根据返回的错误推断锁的状态，也不在同一进程内重新启动 server。
+
+`HelloProfile` 按命令给出必需原语：
+
+| 命令 | `required_primitives` |
+| --- | --- |
+| `open` | [MVP1 全部服务原语](interfaces.md#22-服务原语) |
+| `search`、`find` | `search.query` 或 `search.find`，以及 `index.status` |
+| `status` | `workspace.status`、`index.status` |
 
 ### 4.4 错误与资源处理
 
 - 启动失败：`workspace.not_found`/`workspace.not_initialized`/`workspace.locked`/
-  `workspace.not_writable` 等由 server 入口返回，CLI 映射退出码 3；
+  `workspace.not_writable` 等由 server 入口返回，经 `report_to_error_info` 投影后映射
+  退出码 3；
+- 以下请求错误映射适用于尚未取得成功结果的命令。已有成功结果时，核对请求的失败按[索引等待规则](#24-mdctrl-search-query)处理。
 - 请求失败：`request_wait` 返回 `Ok(reply)` 时保留 `Reply.error` 原 code 与
   `Reply.warnings`，逐条放入信封/stderr；不把部分 `data` 当成成功；
 - 服务端超时与本地等待超时：服务端 `runtime.timeout` 是合法 `Reply`（`ok=false`），
   保留 server `ErrorInfo`、warnings 与退出码 4；本地等待超时是 `Err(ClientError::Timeout)`，
   无 server Reply/warnings，合成 `runtime.timeout` 的本地 `ErrorInfo`
   （`retryable=true`、`details` 标记 `origin: "client_wait"`、message/hint 标明本地等待
-  超时），退出码 4；`ClientError::Disconnected` 退出码 4，`Protocol`/`InvalidState` 退出码 1；
-- 超时/取消：CLI 的一次性请求使用 `request_wait` 超时（默认 30 s，受 protocol
-  `RequestMeta.timeout_ms` 上限约束）；收到 SIGINT/SIGTERM 时恢复默认信号退出或取消
-  当前请求，退出码 130；不输出虚假成功信封；`--verbose` 记录超时来源（server reply 或
-  本地等待）；
+  超时），退出码 4；`ClientError::Disconnected` 退出码 4，`Protocol` 按其中的错误码映射，
+  `InvalidState` 退出码 1；
+- 时限分工：服务端请求超时由分派线程计时，本地等待由 `request_wait` 计时，30 s
+  命令总时限由 CLI 掌握，核对阶段另取 2 s 与命令剩余时间的较小值，再换算前两者，`shutdown` 的 30 s 另行计算，见
+  [server 接口约定](../server/interfaces.md#42-clients)；
 - 输出错误（stdout 断开/SIGPIPE）停止写入，不把断管当业务失败；
 - 任何 panic 在 `main` 层捕获/记录诊断并返回 1，不泄露敏感数据。
+
+### 4.5 信号处理
+
+启动 server 的命令需要在 SIGINT 与 SIGTERM 到达时恢复终端、取消任务并释放锁，不能使用系统默认的立即终止。`init` 是短暂的幂等操作，保持默认行为。
+
+```rust
+/// Registered before `start_embedded`.
+fn install_signals() -> io::Result<Arc<AtomicBool>> {
+    let interrupted = Arc::new(AtomicBool::new(false));
+    for signal in [SIGINT, SIGTERM] {
+        // Second signal: exit at once. Must be registered first.
+        flag::register_conditional_shutdown(signal, 130, Arc::clone(&interrupted))?;
+        flag::register(signal, Arc::clone(&interrupted))?;
+    }
+    Ok(interrupted)
+}
+```
+
+| 阶段 | 第一次信号 |
+| --- | --- |
+| `search`、`find`、`status` 等待索引或扫描 | 等待按不超过 50 ms 的间隔检查标志，立即停止等待，执行 `finish`，退出码 130 |
+| 正在 `request_wait` | 该次请求返回后处理。查询不排在建库之后，单次请求的上限是当前阶段的剩余时间 |
+| `open` 的 TUI 运行中 | 标志经 `TuiOptions.interrupt` 传入，事件循环下一帧停止、恢复终端并返回 `TuiOutcome::Interrupted`，CLI 执行 `finish`，退出码 130 |
+| `shutdown` 期间 | 继续关闭 |
+
+第二次信号立即以 130 退出。此时终端可能未恢复，锁由操作系统释放，历史库与索引库按启动恢复规则处理。被中断的命令不输出成功信封，`--json` 时输出 `ok=false`、错误码 `runtime.cancelled` 的信封，退出码仍为 130。
+
+raw 模式下终端不会把 Ctrl+C 转换为 SIGINT，而是作为按键交给 TUI，由[键位表](tui-interaction.md#21-默认键位)处理并正常退出，退出码为 0。只有外部发送的信号才产生 130。
+
+标准库没有信号接口，crossterm 也不提供 SIGINT 与 SIGTERM 的处理，因此需要一个依赖。候选如下，资料于 2026-12-23 查自 crates.io：
+
+| 候选 | 许可证与 MSRV | 依赖影响 | 结论 |
+| --- | --- | --- | --- |
+| `signal-hook` 0.3.18 | Apache-2.0 OR MIT，未声明 MSRV，需在 1.92 上验证 | 只依赖 `libc` 与 `signal-hook-registry`。crossterm 0.29 在 Unix 上启用事件功能时已使用 `signal-hook` 0.3，可共用同一版本，基本不增加依赖节点和体积 | 推荐 |
+| `signal-hook` 0.4 | 同上，MSRV 1.66 | 与 crossterm 使用的 0.3 并存两份 | 待 crossterm 升级后再考虑 |
+| `ctrlc` 3.5 | MIT OR Apache-2.0，MSRV 1.71 | 引入 `nix`，每个进程只允许一个处理器，仍需自行实现标志 | 不采用 |
+| 直接使用 `libc::sigaction` | — | 不新增依赖，但需要自行编写 `unsafe` 信号处理函数 | 不采用 |
+
+`signal-hook` 由 `mdctrl-cli` 直接依赖，`mdctrl-tui` 与 `mdctrl-server` 不依赖它。它尚未获得人工确认，确认前任务 4 只实现标志的传递与检查，用测试直接置位来验证关闭流程，不修改依赖清单。
 
 ## 5 embedded client 与 TUI 适配
 
@@ -414,10 +609,8 @@ pub struct EmbeddedClientAdapter {
 
 impl EmbeddedClientAdapter {
     pub fn handshake(
-        mut client: EmbeddedClient,
-        terminal: TerminalProfile,
-        required: &[PrimitiveId],
-        optional: &[PrimitiveId],
+        client: EmbeddedClient,
+        hello: HelloProfile,          // terminal, required and optional primitives
     ) -> Result<Self, ClientError>;
     pub fn call<P: Primitive>(
         &mut self,
@@ -427,14 +620,15 @@ impl EmbeddedClientAdapter {
     pub fn wait<P: Primitive>(
         &mut self,
         request: P::Request,
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<Reply<P::Reply>, ClientError>;
     pub fn close(self) -> Result<(), ClientError>;
 }
 ```
 
-`EmbeddedClientAdapter::wait` 直接委托 `EmbeddedClient::request_wait`，保留完整
-`Reply`（含 error/warnings）；只有 `ClientError` 才转为 `CliFailure`。
+`EmbeddedClientAdapter::wait` 按[调用方传入的阶段截止时刻](#24-mdctrl-search-query)换算 `timeout_ms` 与
+本地等待，再委托 `EmbeddedClient::request_wait`，保留完整 `Reply`（含 error/warnings）；
+只有 `ClientError` 才转为 `CliFailure`。
 
 `mdctrl-cli::tui_backend::CliBackend` 实现 `mdctrl_tui::Backend`：
 
@@ -444,21 +638,37 @@ impl EmbeddedClientAdapter {
 - `poll(timeout)`：轮询 `EmbeddedClient` 响应与事件；根据 `pending` 把响应解码为
   `UiResponse`；将 `Event` 解码为 `BackendEvent`（未知 topic 忽略）；保留
   `ResponseMeta.generation`；
-- `cancel(id)`：转发 `runtime.cancel`；`close()`：关闭会话/触发 server shutdown；
+- 订阅、Job 查询与取消同样通过 `EmbeddedClient::request` 发送对应的 `runtime.*` 原语，
+  回复由 `poll` 返回，因此 `send` 从不等待；
+- `cancel(id)`：转发 `runtime.cancel`；`close()`：取消在途查询并拒绝后续 `send`。
+  `CliBackend` 只借用 client，会话的结束与 server 的关闭由 `ServerSession::finish` 完成；
 - `CliBackend` 不访问 TUI 状态，不改变结果顺序；TUI 通过 `BackendMessage` 收到全部
   信息。
 
-`open` 的 TUI 退出路径：正常退出、`runtime.session_closing`、后端断开、终端错误都
-经过同一清理：TUI 恢复终端 → CLI 关闭 backend → `ServerHandle::shutdown` → 释放锁 →
-返回 `ExitCode`。TUI 的视图/布局/交互细节见 [tui.md](tui.md)、
+`open` 的 TUI 退出路径：正常退出、外部信号、`runtime.session_closing`、后端断开、终端
+错误都经过同一清理：TUI 恢复终端 → `ServerSession::finish` 关闭 client →
+`ServerHandle::shutdown` 停止线程并释放锁 → 返回 `ExitCode`。TUI 的视图/布局/交互细节见 [tui.md](tui.md)、
 [tui-interaction.md](tui-interaction.md) 与 [tui-rendering.md](tui-rendering.md)。
 
 ## 6 测试重点
 
 - 参数解析：全局选项前后位置、`--`、缺失/多余参数、未知命令、`open --json`、
   `--json-stream`、`--limit` 边界；
-- 命令处理：`init` 幂等/嵌套根/已有 `mdctrl.toml` 字节保留；`status` 字段；`search`/
-  `find` 路径前缀与索引不可用；`open` 退出码；
+- 命令处理：`init` 幂等/嵌套根/已有 `mdctrl.toml` 字节保留；`open` 退出码；
+- `status` 只读：在未初始化、没有索引、索引损坏、索引可读四种工作区执行，前后逐文件比较，
+  除锁、`server.json`、日志与 SQLite 伴随文件外没有变化；
+- `--path`：第 2.4 节表中的每一行，`docs` 与 `docs/` 在含 `docs-old/` 的夹具中结果不同；
+- 索引等待：用可控时钟与假后端覆盖第 2.4 节结果表的每一行；多次重试后总时长仍不超过
+  30 s；握手后只剩 500 ms 时不发首个查询并以 4 退出；构建失败后立即返回；追平等待不超过 2 s；在核对开始后 1.9 s 分别阻塞状态查询和重新检索，验证最迟在 2 s 结束；命令剩余不足 2 s 时以命令截止时刻为准；
+- 结果核对：用脚本化后端在检索回复与状态查询之间提交新版本，状态为 `ready` 与 `stale` 时
+  都重新查询；版本每次都领先时在 5 次后结束；重新查询失败、状态查询失败时保留上一次成功
+  结果并提示，退出码 0；`--quiet` 不显示提示；JSON 信封的字段不变；
+- 信号：直接置位标志，验证等待中断、终端恢复、锁释放与退出码 130；依赖获批后再以子进程
+  发送真实 SIGINT 与 SIGTERM，并验证第二次信号立即退出；
+- 守卫：握手失败、命令提前返回、`client.close` 失败、清理步骤失败四种情形锁都已释放；线程
+  超时时锁保留到进程退出，退出后另一进程可以取得；
+- 显示安全：路径、标题、片段、错误消息含 ESC、BEL、C1、双向控制符与换行时，stdout 与 stderr
+  不含这些字符且每个结果仍占一行；同样输入的 JSON 解码后等于原文；
 - 输出：JSON 信封 schema、错误对象、warnings（含 `index.pinyin_unsupported`）、
   stdout/stderr 隔离、颜色/TTY 差异、SIGPIPE；
 - 退出码映射：工作区/数据/协议/中断/用法；服务端超时与本地等待超时的输出与退出码区分；

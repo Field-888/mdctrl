@@ -50,6 +50,7 @@ crates/mdctrl-tui/src/
     grid.rs         Cell、CellGrid、脏行 diff
     style.rs        style_token + 修饰字段 → CellStyle
     width.rs        字素簇、宽度、截断与 CJK 规则
+    text.rs         外部文本的控制字符替换
   theme.rs          主题 token、颜色降级、OSC 11/NO_COLOR
   terminal.rs       crossterm 终端探测、raw/alternate screen、输入轮询
   testkit.rs        无 TTY 测试后端、事件脚本与快照辅助
@@ -68,11 +69,14 @@ pub struct TuiOptions {
     pub initial_pane: Option<PaneId>,
     pub color: ColorChoice,               // Auto | Always | Never
     pub theme: Option<ThemeName>,
+    /// Set by the CLI signal handler. Checked once per loop iteration.
+    pub interrupt: Arc<AtomicBool>,
 }
 
 pub enum TuiOutcome {
     Exited,
     ServerClosed,
+    Interrupted,
 }
 
 pub fn run(
@@ -108,8 +112,8 @@ pub enum UiRequest {
     SearchFind { request: SearchFindRequest },
     WorkspaceStatus,
     IndexStatus,
-    IndexUpdate { paths: Option<Vec<DocumentPath>> },
-    IndexRebuild,
+    IndexUpdate { paths: Option<Vec<DocumentPath>>, idempotency_key: String },
+    IndexRebuild { idempotency_key: String },
     JobStatus { job_id: JobId },
     JobCancel { job_id: JobId },
     Subscribe { scopes: Vec<EventScope>, topics: Option<Vec<EventTopic>> },
@@ -176,8 +180,10 @@ pub enum BackendError {
 - `RequestId` 由后端/会话生成并返回；TUI 在本地 `pending` 表保存请求上下文（查询
   令牌、generation、路径、视口等）。`generation` 只在 document.view 响应用于校验。
 - `Backend::send` 不阻塞；`poll` 非阻塞或等待至多 `timeout`；`cancel` 尽力取消；
-  `close` 释放连接。`BackendError::Busy` 可在 in-flight 达到上限时返回，TUI 退避或丢弃
-  可取消的查询。
+  `close` 取消在途查询并停止收发，不关闭 server。`BackendError::Busy` 可在 in-flight
+  达到上限时返回，TUI 退避或丢弃可取消的查询。
+- `idempotency_key` 由 TUI 为每次用户操作生成，适配器写入 `RequestMeta`，规则见
+  [索引操作流程](tui-interaction.md#72-操作流程)。
 
 ## 4 事件循环
 
@@ -187,8 +193,9 @@ pub enum BackendError {
 run_backend:
   terminal.enter_alternate_screen/raw_mode/restore_guard
   install panic hook
-  send initial:
-    runtime.subscribe([Workspace, Index])
+  runtime.subscribe([Session])
+  runtime.subscribe([Workspace], topics)
+  after both Subscribed, or on failure, send snapshot queries:
     workspace.status
     index.status
     document.list(prefix = None, page = { offset: 0, limit: FILES_LIMIT })
@@ -203,7 +210,7 @@ run_backend:
     if state.dirty.any():
         render_frame(&state, terminal, theme)
         state.dirty.clear()
-    if state.exit_requested || backend_closed:
+    if state.exit_requested || backend_closed || options.interrupt:
         break
   terminal.restore()
 ```
@@ -220,18 +227,21 @@ run_backend:
   不直接写终端。
 - `render_frame` 是纯视图计算 + `CellGrid` 输出；渲染失败转 `TuiError::Terminal`，进入
   统一恢复路径。
-- 退出路径统一：用户退出、`runtime.session_closing`、后端断开、致命错误、信号
-  （SIGINT/SIGTERM）都恢复终端状态并返回明确结果；panic hook 尝试恢复终端后重新抛出
-  或转诊断，不吞掉 panic。
+- 退出路径统一：用户退出、`runtime.session_closing`、后端断开、致命错误、外部信号
+  （SIGINT/SIGTERM）都恢复终端状态并返回明确结果；信号由 CLI 注册，TUI 只检查
+  `interrupt` 标志，返回 `Interrupted`；panic hook 尝试恢复终端后重新抛出或转诊断，不吞掉
+  panic。
 
 ### 4.2 定时器与去抖
 
 | 定时器 | 触发 | 行为 |
 | --- | --- | --- |
 | 搜索/查找去抖 | 输入变化 | 150 ms 后发送新查询；输入继续变化则重置 |
-| 查询超时提示 | 请求超时阈值 | 不自动重发破坏性操作；只读查询可按策略重试一次 |
+| 查询超时提示 | 请求超时阈值 | 只读查询可按策略重试一次；索引操作只以同一幂等键重试 |
+| 状态查询 | 有索引任务或滞后警告 | 间隔与停止条件见[第 6.2 节](#62-事件处理表) |
+| 文件树刷新 | 有待处理的清单变化 | 扫描期间至少间隔 1 s，见[加载与刷新](tui-interaction.md#32-加载与刷新) |
 | 状态提示 | Toast | 3 s 后自动消失；错误保留到用户关闭 |
-| 帧预算 | 每帧 | 驱动动画/进度刷新，不以定时器轮询替代事件 |
+| 帧预算 | 每帧 | 驱动动画/进度刷新。有事件可用时不轮询 |
 
 ## 5 输入处理
 
@@ -264,6 +274,8 @@ crossterm Event
 | `Normal` | 全局/窗格 | 焦点切换、滚动、打开、搜索、查找、索引面板、健康占位、帮助、退出 |
 | `Search(FileName)` | 查找覆盖层 | 输入、删除、选择文件结果、确认打开、取消 |
 | `Search(FullText)` | 搜索覆盖层 | 输入、删除、上下选择结果、翻页、确认跳转、取消 |
+| `Panel(PaneId)` | 窄布局中以覆盖层显示的文件树或上下文窗格 | 与该窗格在 `Normal` 中的动作相同，另有关闭 |
+| `Health` | 健康占位覆盖层 | 滚动、关闭 |
 | `IndexPanel` | 索引面板 | `update`、`rebuild` 确认、取消 Job、刷新状态、关闭 |
 | `Help` | 帮助覆盖层 | 滚动、关闭 |
 | `Confirm` | 确认覆盖层 | 确认/取消（重建索引、退出确认等） |
@@ -274,12 +286,18 @@ enum Action {
     FocusPrev,
     FocusPane(PaneId),
     Scroll { pane: PaneId, delta: LineDelta },
-    SelectTree(Option<usize>),
-    ToggleTreeDir,
-    OpenSelected,
+    MoveSelection(SelectionDelta),        // tree, outline, backlinks
+    ExpandTreeDir,
+    CollapseTreeDir,
+    OpenSelected,                         // document, directory, node or backlink
+    ShowContextTab(ContextTab),
+    SelectLink(LinkDirection),            // Next | Previous
+    ActivateLink,
     StartSearch(SearchKind),
     SearchInput(TextInputEvent),
     SearchSelect(SelectionDelta),
+    SearchPreview,
+    SearchPage(PageDirection),
     SearchConfirm,
     SearchCancel,
     OpenIndexPanel,
@@ -287,6 +305,7 @@ enum Action {
     IndexRebuildRequest,
     IndexCancelJob,
     OpenHealthPlaceholder,
+    OpenHelp,
     NavigateBack,
     NavigateForward,
     Confirm(bool),
@@ -310,9 +329,9 @@ TUI 在握手完成后建立第一组订阅：
 
 - `Session` scope：接收 `runtime.session_closing` 与 `runtime.resync_required` 等
   会话生命周期/控制事件；
-- `Workspace` scope：接收 `workspace.scan_updated`、`workspace.config_changed`、
-  `index.updated`、`index.failed`、`history.changed` 等 workspace 级通知；
-  `history.changed` 在 MVP1 不使用，忽略且不触发 UI 刷新；
+- `Workspace` scope：用 `topics` 限定为 `workspace.scan_updated`、
+  `workspace.config_changed`、`index.updated` 与 `index.failed`。不订阅
+  `history.changed`，首次扫描时它的数量与文档数相同，只会占满事件队列；
 - `Document(path)` scope：只针对当前打开的文档订阅 `document.changed`；
 - `Job(job_id)` scope：仅在收到本会话手动 `index.update`/`index.rebuild` 的 `Accepted`
   后订阅；自动任务不在会话 Job 表，只通过 `index.status.task` 展示进度，不订阅 Job
@@ -332,26 +351,32 @@ struct Subscriptions {
 }
 ```
 
-打开/切换文档时先为新产品建立订阅，再取消旧文档订阅；旧文档的迟到事件按路径过滤。
-订阅失败不阻塞阅读：显示连接/能力提示，后续重查当前状态。
+所有订阅都遵循“先订阅，收到 `Subscribed` 后再取快照”的顺序。反过来做时，快照与订阅之间的变化不会通知任何人。打开/切换文档时先为新文档建立订阅，再取消旧文档订阅；旧文档的迟到事件按路径过滤。切换得很快时，只保留最后一个文档的订阅，之前尚未确认的订阅在确认后立即取消。
+
+订阅失败不阻塞阅读：直接取快照，显示连接/能力提示，之后随用户操作重新查询。
 
 ### 6.2 事件处理表
 
 | 事件 | 客户端动作 |
 | --- | --- |
-| `document.changed` | 若是当前文档：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/链接；`history_state=lagged` 显示警告但不阻塞阅读。若是其他路径：刷新文件树/当前搜索结果的过期标记 |
-| `workspace.scan_updated` | 可见路径集合变化（含数量不变的改名，250 ms 合并）后刷新文件树（`document.list`）、分页与扫描覆盖提示；不按文档数判断是否刷新 |
+| `document.changed` | 只会收到当前文档的事件：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/元数据。元数据按[文件树合并规则](tui-interaction.md#32-加载与刷新)更新显示中和加载中的节点，不请求文件清单；`history_state=lagged` 显示警告但不阻塞阅读。路径与当前文档不同的迟到事件直接忽略 |
+| `workspace.scan_updated` | 重新读取文件清单，见[文件树的加载与刷新](tui-interaction.md#32-加载与刷新)；更新扫描覆盖提示，并查询一次 `index.status` |
 | `workspace.config_changed` | 刷新 `workspace.status` 缓存与状态栏提示；不修改本地主题/键位 |
-| `index.updated` | 更新 `IndexStatus` 缓存；标记搜索结果/反链过期，按需重新查询；自动任务完成也通过此处收敛；更新 View 的行内诊断/链接可重新请求当前 View |
+| `index.updated` | 查询 `index.status`；标记搜索结果/反链过期，按需重新查询。当前文档的正文不变，View 只在含有断链或跨文档锚点时重新请求 |
 | `index.failed` | 更新索引状态与 `last_error`；保留旧索引/旧结果，显示失败提示 |
-| `history.changed` | MVP1 不使用，忽略且不触发 UI 刷新 |
-| `runtime.job.*` | 仅更新本会话手动 Job 的进度、终态；`completed/failed/cancelled` 后查询 `index.status`，按结果刷新搜索/反链 |
-| `runtime.resync_required` | 按 scopes 重新查询：`workspace.status`、`index.status`、当前 View、文件树与当前手动 Job（自动任务由 `index.status` 收敛）；保留订阅关系，不重放旧事件 |
+| `runtime.job.*` | 仅更新本会话手动 Job，按[合并规则](transport-policy.md#53-job-表)处理；到达终态后退订并查询 `index.status`，按结果刷新搜索/反链 |
+| `runtime.resync_required` | 按 scopes 重新查询：`workspace.status`、`index.status`、当前 View、文件树，以及每个未到终态的手动 Job 的 `runtime.job.status`；保留订阅关系，不重放旧事件 |
 | `runtime.session_closing` | 停止新请求，提示服务关闭，走终端恢复并返回 `ServerClosed` |
 | 未知 topic | 忽略并记录诊断，不影响已有状态 |
 
-事件不保证跨 scope 全序；同一 scope 内顺序由 server 保证。TUI 不根据事件时间戳推断
-新旧，而以 `DocumentVersion`、`IndexVersion`、`RequestId` 与 generation 判断。
+有两类状态没有对应的事件，需要定期查询，都只在必要时进行，且同一时刻最多一个在途请求：
+
+| 状态 | 条件 | 间隔 | 停止 |
+| --- | --- | --- | --- |
+| 自动索引任务的进度 | `index.status.task` 存在 | 索引面板打开时 500 ms，否则 2 s | 任务消失。之后由 `index.updated`、`index.failed`、`workspace.scan_updated`、新的手动任务或打开面板重新触发一次查询 |
+| 历史滞后的恢复 | 正在显示 `history.lagged` 警告 | 5 s 查询 `workspace.status` | 回复不再携带该警告，此时清除提示 |
+
+同一 scope 内顺序由 server 保证，跨 scope 没有全序。只有同一次运行的清单版本与 `workspace.scan_updated.updated_at` 可以直接比较。其他事件按 `DocumentVersion`、`IndexVersion`、`RequestId` 与 generation 判断新旧。
 
 ### 6.3 失效刷新与竞态
 
@@ -401,6 +426,8 @@ pub struct DocumentViewState {
     pub cache: ViewCache,                     // 当前/相邻视口，有限条目
     pub scroll: ScrollState,
     pub cursor_source: Option<SourcePosition>,
+    pub selected_link: Option<SourceSpan>,    // start of the selected link group
+    pub jump: Option<JumpCheck>,              // verified when the View arrives
     pub diagnostics_visible: bool,
     pub stale: bool,
 }
@@ -424,7 +451,7 @@ pub struct DocumentViewState {
 | 窗口/窗格 resize | 重新计算文档窗格宽度与高度，递增 generation，丢弃旧宽度缓存 |
 | 主题变化 | 更新 `theme_mode`，递增 generation，重新请求 View（server 可复用文本布局） |
 | 文档/索引/健康失效 | 递增 generation，按需请求 `latest` View |
-| 本地滚动未命中缓存 | 保持当前版本 generation 或同版本请求新的视口；过期响应不能覆盖当前视口 |
+| 本地滚动未命中缓存 | 不递增 generation，用同版本 `exact` 请求新的视口。连续滚动时只有最后一次请求的 `RequestId` 有效，先前的取消，回复丢弃 |
 
 请求构造：
 
@@ -438,6 +465,8 @@ DocumentViewRequest {
     source_span: jump_span,
 }
 ```
+
+`width` 或 `height` 为 0 时不发送请求，等待下一次 resize。
 
 `latest` / `exact` 语义：
 
@@ -465,13 +494,13 @@ DocumentViewRequest {
 
 | 场景 | TUI 行为 | 退出/恢复 |
 | --- | --- | --- |
-| 后端断开 / `BackendMessage::Closed` | 保留当前画面并显示连接断开；停止新请求 | 退出 TUI，CLI 返回运行时错误 |
-| `runtime.session_closing` | 显示服务关闭提示，取消在途可取消请求 | 恢复终端并返回 `ServerClosed` |
+| 后端断开 / `BackendMessage::Closed` | 停止新请求，恢复终端后由 CLI 在 stderr 说明连接断开 | 返回 `ServerClosed`，CLI 映射 4 |
+| `runtime.session_closing` | 显示服务关闭提示，取消在途可取消请求 | 恢复终端并返回 `ServerClosed`，CLI 映射 4 |
 | `workspace.locked` / 工作区错误 | 启动阶段直接显示可操作提示（由 CLI 预检/启动返回） | 退出，CLI 映射 3 |
 | `document.not_found` / `unreadable` | 文档面板空态与路径提示；可返回树 | 继续运行 |
 | `document.version_mismatch` | exact 请求失败后按 `latest` 重取一次；再次失败则保留旧 View 并提示 | 继续运行 |
 | `protocol.limit_exceeded` | 缩小 viewport 高度/结果 limit 或提示缩小查询；View 缩小高度重试 | 继续运行 |
-| `index.unavailable` | 搜索/反链面板显示“索引不可用”；文件树、阅读与导航仍可用 | 继续运行 |
+| `index.unavailable` | 搜索/反链面板按 `index.status` 区分“正在建立索引”（附进度）与“索引不可用”（附 `last_error`）；构建完成后自动重试当前查询；文件树、阅读与导航仍可用 | 继续运行 |
 | `index.busy` | 索引面板显示当前任务与 `job_id`，不重复提交；提示稍后重试 | 继续运行 |
 | `runtime.job_not_found` | 自动任务 JobId 不经 `runtime.job.*` 查询；若本地已接受的手动 Job 记录失效，则清除记录并重查 `index.status`，保留自动任务进度 | 继续运行 |
 | `index.failed` | 保留旧索引/旧搜索结果，显示失败与 `last_error` | 继续运行 |
@@ -490,14 +519,19 @@ DocumentViewRequest {
 ## 9 测试重点
 
 - 事件循环：输入优先、帧合并、去抖、消息洪峰、退出清理；
-- 输入：各模式键位、粘贴、组合键、resize、未知序列；
+- 输入：各模式与焦点下的键位、重复绑定检测、粘贴、组合键、resize、未知序列；`Tab` 与
+  `Ctrl+I`、`Backspace` 与 `Ctrl+H` 以相同按键事件到达时行为一致；
+- 信号：运行中置位 `interrupt`，一帧内恢复终端并返回 `Interrupted`；
 - 状态：模式切换、覆盖层回退、导航栈边界、缓存失效；
 - 请求代次：latest/exact、generation、宽度不匹配、版本变化、错误重试；
 - 订阅/事件：`Session` scope 接收 `resync_required`/`session_closing`，文档切换订阅、
   乱序、索引/文档事件独立过期；`workspace.scan_updated` 数量不变改名刷新；自动任务
-  无 `runtime.job.*`；不订阅 `Index`/媒体 scope；
+  无 `runtime.job.*`；不订阅 `Index`/媒体 scope 与 `history.changed`；订阅确认前不发送
+  快照查询；
+- 定期查询：只在条件成立时进行、不重叠，任务结束或滞后恢复后停止；
 - 警告/Job：`index.pinyin_unsupported` 提示不阻塞；自动任务仅 `index.status` 进度，手动
   Job 取消入口条件；
+- 请求槽：帧预算不足而回复积压时，新请求得到 `runtime.overloaded`，取走回复后重试成功；
 - 错误：每类错误码的降级与终端恢复；panic hook；无 TTY 测试后端。
 
 布局、栅格化、交互与 CI 测试分别见 [tui-rendering.md](tui-rendering.md)、

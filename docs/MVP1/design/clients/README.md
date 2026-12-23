@@ -31,7 +31,7 @@ mdctrl init → mdctrl open <path>
 
 本方向实现范围：
 
-- **embedded 运行时**：进程内 typed channel、握手、会话、请求关联、取消、Job、订阅与事件投递；
+- **embedded 运行时**：进程内 typed 通道、握手、会话、请求关联、取消、Job、订阅与事件投递；
 - **policy**：principal、原语目录与能力校验，阻止未授权原语与越权事件订阅；
 - **TUI**：同步事件循环、输入处理、视图状态、请求代次与失效刷新；
 - **TUI 交互**：文件树、文档阅读、大纲、反链、文件名查找、全文检索、跳转与导航栈；
@@ -59,7 +59,7 @@ mdctrl init → mdctrl open <path>
 | --- | --- | --- | --- |
 | `mdctrl-tui` | 终端交互、视图状态、布局与栅格化、搜索/查找/索引界面 | 文档解析、布局生成、索引与规则、文件读写 | [tui.md](tui.md) · [tui-interaction.md](tui-interaction.md) · [tui-rendering.md](tui-rendering.md) |
 | `mdctrl-cli` | 二进制入口、参数解析、一次性命令、embedded server 生命周期、输出与退出码 | 业务规则、索引算法、文档状态 | [cli.md](cli.md) |
-| `mdctrl-server::transport` | embedded 通道、握手、会话、请求/取消/Job、订阅与事件队列、错误投影 | 领域状态、索引、文档解析、权限策略内容 | [transport-policy.md](transport-policy.md) |
+| `mdctrl-server::transport` | embedded 通道、握手、会话、请求/取消/Job、订阅与事件队列 | 领域状态、索引、文档解析、权限策略内容、错误投影、请求计时、工作区锁 | [transport-policy.md](transport-policy.md) |
 | `mdctrl-server::policy` | principal、能力目录、原语与事件订阅的权限判断 | 身份认证、配置存储、路径校验 | [transport-policy.md](transport-policy.md) |
 | CI / 测试支撑 | GitHub Actions 检查、文档链接校验、headless TUI/CLI 测试矩阵 | 产品业务实现 | [ci-testing.md](ci-testing.md) |
 
@@ -122,6 +122,7 @@ Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门�
 | `serde`、`serde_json` | CLI 信封 JSON 与测试夹具；复用 workspace 版本 | MIT/Apache-2.0 | `mdctrl-cli`、测试 | 复用 workspace/foundation 已有依赖，不新增重复版本；体积影响由 foundation 统一评估 | 已确认（#17） |
 | `thiserror` | 库错误类型 | MIT/Apache-2.0 | `mdctrl-tui`、`mdctrl-cli`、`mdctrl-server` | 小，过程宏仅编译期；复用 workspace | 已确认（#17） |
 | `anyhow` | 二进制入口错误汇总 | MIT/Apache-2.0 | `mdctrl-cli` 的 `main.rs` | 小；仅二进制入口使用 | 已确认（#17） |
+| `signal-hook` 0.3 | 接收 SIGINT/SIGTERM，恢复终端并有序关闭 | MIT/Apache-2.0 | `mdctrl-cli` | crossterm 在 Unix 上已使用同一系列，预计不增加新的依赖节点，任务 1 实测 | **候选，待人工确认**，比较见 [cli.md](cli.md#45-信号处理) |
 | `insta` | TUI/CLI 快照测试 | Apache-2.0 | dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
 | `proptest` | 宽度、截断与解析属性测试 | MIT/Apache-2.0 | dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
 | `assert_cmd` | CLI 进程级测试 | MIT/Apache-2.0 | `mdctrl-cli` dev-dependencies | 仅测试构建，不进入发布二进制 | 已确认（#17） |
@@ -137,7 +138,7 @@ Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门�
 实现约定：
 
 - 不引入异步运行时；TUI 渲染、输入与状态转换保持同步，embedded 传输与 server 使用标
-  准库线程/有界 channel；
+  准库的线程、锁与有界队列；
 - CLI 参数解析先用标准库实现，覆盖 MVP1 五个命令；若后续命令面扩大再评估解析库；
 - 新依赖通过 workspace 统一声明版本与 feature，避免各自锁定；
 - 所有依赖变更说明用途、许可证、体积影响与回退方案。
@@ -158,12 +159,24 @@ Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门�
 | 事项 | 影响 | 跟踪 |
 | --- | --- | --- |
 | 新增依赖确认 | TUI/CLI 与测试的构建依赖 | [#17](https://github.com/Field-888/mdctrl/issues/17) 已确认方案一，本表已补充体积影响说明；server 侧依赖按 [#23](https://github.com/Field-888/mdctrl/issues/23) P1 确认，`libsimple` 独立验证通过后才加入 workspace |
-| server 嵌入式启动入口、Bus/事件句柄与生命周期 | `mdctrl-cli` 与 `mdctrl-server` 的公共边界 | [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认方案一，按 `mdctrl-server` 根导出 `EmbeddedClient` 调整；细节由 #15/#22 细化 |
+| server 嵌入式启动入口、Bus/事件句柄与生命周期 | `mdctrl-cli` 与 `mdctrl-server` 的公共边界 | [#18](https://github.com/Field-888/mdctrl/issues/18) 已确认方案一，按 `mdctrl-server` 根导出 `EmbeddedClient` 调整；字段与生命周期见 [server 装配设计](../server/assembly.md) |
 | 跨模块接口与技术决策（P1～P9） | CLI/TUI 契约、文件树刷新、拼音警告与自动任务展示 | [#23](https://github.com/Field-888/mdctrl/issues/23) 已确认 clients 项 P1/P2/P5/P7/P9；结论见 [interfaces.md](interfaces.md#5-跨方向确认结果) |
-| protocol implementation 的枚举 wire 值（`snake_case`）与既有 clients 文档示例不一致 | CLI JSON、快照与文档一致性 | [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认方案一：wire 值保持 `snake_case`，既有 CLI/TUI 文档另开修正 PR |
+| 枚举 wire 值 | CLI JSON、快照与文档一致性 | [#19](https://github.com/Field-888/mdctrl/issues/19) 已确认方案一：wire 值保持 `snake_case` |
 | `EventScope::Document` 仅覆盖单个文档路径；TUI 切换文档时需更新订阅 | 当前文档刷新与事件覆盖 | TUI 切换文档时更新订阅；按 [#23](https://github.com/Field-888/mdctrl/issues/23) P7，`workspace.scan_updated` 覆盖数量不变改名，见 [tui-interaction.md](tui-interaction.md#32-加载与刷新) |
 | foundation 的媒体降级与事件 scope 约定（PR #24） | 媒体展示与订阅范围 | 已按 foundation 设计对齐：`View.media=[]`，媒体按普通 `LineKind::Text` 显示，无 `media.*` 事件；MVP1 订阅 `Session`/`Workspace`/`Document`/`Job` scope |
 | 终端 ambiguous-width 字符与中文宽度 | 本地标签与预览对齐 | 与 foundation 宽度夹具共同确认，见 [tui-rendering.md](tui-rendering.md) |
+
+### 5.1 待确认事项
+
+以下补充已写入设计供评审，在对应任务开始编码前仍需确认：
+
+| 事项 | 类型 | 影响范围 | 设计位置 |
+| --- | --- | --- | --- |
+| `ServerOptions.mode` 与 `StartupMode`；只读检查模式的目录与 `Welcome.primitives` 为 9 个控制原语加 2 个服务原语 | 新增公共 API 与握手内容 | `mdctrl status` 的只读行为 | [server 装配设计](../server/assembly.md#33-只读检查模式) |
+| 从 `mdctrl-server` 根导出 `ServerMessage`、`ClientError` | 新增公共 API | `EmbeddedClient` 的调用方 | [transport-policy.md](transport-policy.md#51-客户端会话-api) |
+| `TuiOptions.interrupt`、`TuiOutcome::Interrupted`、索引请求的 `idempotency_key` | `mdctrl-tui` 公共 API | CLI 与 TUI 之间 | [tui.md](tui.md#3-公共入口与-backend-接口) |
+| 路径前缀使用 `Option<String>` 与 `validate_path_prefix`；`SearchSnippet.text` 为源码原样切片；`scan_updated_at` 严格递增且同一次运行内可比较先后；文本字段保留原文，由 client 在显示前替换控制字符 | protocol 类型与字段语义 | 搜索、查找、文件树、高亮、终端安全 | [server 接口约定](../server/interfaces.md#41-foundation) |
+| `signal-hook` 0.3 | 新增依赖 | `mdctrl-cli` | [cli.md](cli.md#45-信号处理) |
 
 ## 6 验收对应
 
@@ -193,7 +206,9 @@ Ubuntu-24.04 LTS，验证以该平台为准，三平台构建不作为 MVP1 门�
 - [x] 实现方案足以指导后续编码（类型、函数、流程、错误语义与文件组织）；
 - [x] 提供与需要的接口明确，提案接口已用 Issue 跟踪；
 - [x] 测试方案、验收标准与任务拆分覆盖 MVP1 验收标准；
-- [x] 与现有 crate 技术文档一致；发现的枚举 wire 值冲突已登记 [#19](https://github.com/Field-888/mdctrl/issues/19)；
-- [x] 新增依赖已确认并补充体积影响说明 [#17](https://github.com/Field-888/mdctrl/issues/17)；server 嵌入式入口与跨模块接口已确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；枚举 wire 值已确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；跨方向决策 P1/P2/P5/P7/P9 已确认并落写设计 [#23](https://github.com/Field-888/mdctrl/issues/23)；
+- [x] 枚举 wire 值按 [#19](https://github.com/Field-888/mdctrl/issues/19) 统一；
+- [ ] 与 crate 长期文档一致。键位、ZWJ 宽度等处以本设计为准，长期文档尚未同步；
+- [ ] [待确认事项](#51-待确认事项)已全部确认；
+- [x] #17 所列依赖已确认并补充体积影响说明 [#17](https://github.com/Field-888/mdctrl/issues/17)；server 嵌入式入口与跨模块接口已确认 [#18](https://github.com/Field-888/mdctrl/issues/18)；枚举 wire 值已确认 [#19](https://github.com/Field-888/mdctrl/issues/19)；跨方向决策 P1/P2/P5/P7/P9 已确认并落写设计 [#23](https://github.com/Field-888/mdctrl/issues/23)；
 - [x] 已按 foundation 阶段设计（PR #24）对齐媒体降级、订阅 scope 与 Ubuntu-24.04 LTS 平台基线；
 - [x] 文档链接、格式与 `docs/MVP1/design/README.md` 的 clients 设计入口已更新；文档状态为 `评审中`。

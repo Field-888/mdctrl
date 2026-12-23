@@ -76,9 +76,9 @@ pub fn compute_layout(
 | 可用宽度 | 模式 | 布局策略 |
 | --- | --- | --- |
 | `>= 120` | `ThreePane` | 导航 + 文档 + 上下文三栏；状态栏底部 |
-| `80–119` | `TwoPane` | 导航 + 文档；上下文通过 `3`/面板覆盖层切换 |
-| `60–79` | `SinglePane` | 单栏文档；导航/上下文用页签/覆盖层切换；状态栏保留路径、模式、连接 |
-| `< 60` | `Tiny` | 只保留文档/提示与压缩状态栏；隐藏次要信息；仍以实际宽度请求 View |
+| `80–119` | `TwoPane` | 导航 + 文档；上下文以 `3`/`o`/`b`/`m` 打开覆盖层 |
+| `60–79` | `SinglePane` | 单栏文档；导航以 `1`、上下文以 `3`/`o`/`b`/`m` 打开覆盖层；状态栏保留路径、模式、连接 |
+| `< 60` | `Tiny` | 只保留文档/提示与压缩状态栏；隐藏次要信息；仍以实际宽度请求 View。覆盖层占满内容区，键位与 `SinglePane` 相同 |
 
 断点与规则：
 
@@ -94,9 +94,8 @@ pub fn compute_layout(
 ### 2.3 焦点与窗格切换
 
 - `Tab` / `Shift+Tab` 在可见窗格间循环移动焦点；`1`/`2`/`3` 直接聚焦导航/文档/上
-  下文窗格；数字键在窗格不可见时先打开对应页签或覆盖层；
-- `TwoPane` 与 `SinglePane` 下，上下文/导航通过覆盖层或页签访问；覆盖层打开时焦点进
-  入覆盖层，关闭后回到进入前窗格；
+  下文窗格；窗格不可见时打开对应的 `Panel` 覆盖层，焦点进入覆盖层，关闭后回到进入前
+  窗格，见[键位表](tui-interaction.md#21-默认键位)；
 - 关闭/隐藏当前焦点窗格后，焦点转移到文档窗格；窗口恢复时还原可见性与上次展开状态；
 - 切换焦点不改变文档版本或递增 generation；只有窗格宽度变化改变文档 `Viewport.width`
   时才递增 generation 并请求新 View；
@@ -111,8 +110,8 @@ pub fn compute_layout(
 ```
 
 - 路径显示工作区相对 `DocumentPath`，超宽时保留文件名与父级后缀，截断在字素簇边界；
-- `warn` 显示 `history.lagged`、扫描覆盖不完整、索引失败等可操作提示；点击/按键可查看
-  详情；
+- `warn` 显示 `history.lagged`、扫描覆盖不完整、索引失败等可操作提示；索引与覆盖的详情
+  在索引面板（`i`）中查看；
 - 进度（索引 Job）在状态栏右侧显示 `done/total`，不阻塞输入；
 - 颜色只用于辅助，符号/文字必须能独立表达状态。
 
@@ -184,7 +183,8 @@ pub struct RenderInput<'a> {
     pub theme: &'a Theme,
     pub caps: &'a TerminalCapabilities,
     pub diagnostics: &'a [ViewDiagnostic],
-    pub selection: Option<&'a Selection>,
+    pub highlights: &'a [SourceSpan],          // verified jump target
+    pub selected_link: Option<SourceSpan>,
 }
 ```
 
@@ -193,7 +193,7 @@ pub struct RenderInput<'a> {
 ```text
 for each visible ViewLine:
   map spans to grapheme cells (uses server display_width, validates sum)
-  apply style_token → apply modifiers → apply selection/diagnostic overlay
+  apply style_token → apply modifiers → apply highlight/selected link/diagnostic overlay
   write to CellGrid; wide glyph writes continuation cell
 mark dirty rows; convert CellGrid to ratatui Buffer / backend output
 ```
@@ -210,7 +210,73 @@ mark dirty rows; convert CellGrid to ratatui Buffer / backend output
 - 脏行 diff 只跳过未变化行；resize、主题切换、CellGrid 重建时全量重绘；
 - 所有“本地 UI 文本”（标题、状态栏、按钮、帮助、错误）由 client 自己按
   `unicode-width`/字素簇断行或截断，截断在字素簇边界并追加 `…`；不与文档 View 的
-  断行规则混用。
+  断行规则混用。其中来自外部的内容先按[第 4.4 节](#44-不可信文本的显示)处理。
+
+### 4.3 源码区间到单元格的映射
+
+跳转高亮、诊断标记和链接选择都以源码区间表示，需要换算为单元格。以下四种单位不能互换：
+
+| 单位 | 用于 |
+| --- | --- |
+| UTF-8 字节偏移 | Rust 字符串切片，只在单个字符串内部使用 |
+| Unicode 标量 | `SourcePosition.column`，从 1 开始，区间右开 |
+| 扩展字素簇 | `Cell` 的内容、光标与截断 |
+| 终端列 | `display_width` 与 `Cell` 坐标 |
+
+```rust
+/// Grapheme-aligned byte range of `span.text` covered by `target`.
+fn covered_range(span: &Span, target: &SourceSpan) -> Option<Range<usize>>;
+```
+
+1. 片段没有 `source_span`，或与目标区间不相交时，返回 `None`。
+2. `source_span` 位于同一源码行，且列数等于 `text` 的标量数时，片段中第 `i` 个标量对应 `start.column + i`，据此取出相交的标量。
+3. 否则片段是一个不可再分的单元，如解码后的实体或展开的 Tab，返回整个片段。
+4. 把结果向两侧扩展到完整的字素簇，再按每个字素簇的宽度写入单元格。
+
+第 2 步的判断依赖 render 的切分规则：片段要么与源码逐个标量相同，要么恰好是一个转换单元，server 投影时不合并片段，见 [server 视图设计](../server/view.md#43-各类跳转)。没有遵守该规则的文本不能这样判断。`SearchSnippet` 不使用此函数，它的 `text` 就是源码切片，直接从 `source_span.start` 推进行列。
+
+高亮跨越强调标记时会得到多个区间，逐个处理，标记本身不在 View 中，因此显示为连续的文字。
+
+`covered_range` 只负责坐标换算，不判断内容是否仍与检索时相同。区间相交而文字已改变时它同样返回结果，因此检索命中必须先通过[跳转后的核对](tui-interaction.md#62-跳转后的核对)，再把区间交给 `RenderInput.highlights`。
+
+### 4.4 不可信文本的显示
+
+文档、文件名和错误消息都可能含有终端控制字符。protocol 按原文传递它们，只有 `Span.text` 已由 server 布局时替换。其余文本由 client 在显示前替换，规则与 render 相同：
+
+| 字符 | 显示为 |
+| --- | --- |
+| C0（`U+0000`～`U+001F`，不含 Tab、LF 与 CR LF）、孤立的 CR、`U+007F`、C1（`U+0080`～`U+009F`） | 每个标量一个 `U+FFFD` |
+| 双向嵌入、覆盖与隔离控制符（`U+202A`～`U+202E`、`U+2066`～`U+2069`） | 每个标量一个 `U+FFFD` |
+| LF、CR LF、`U+2028`、`U+2029` | 一个空格，CR LF 合为一个 |
+| Tab | 展开到 4 列的下一个 tab stop |
+
+适用范围是全部未经布局的外部文本：
+
+| 来源 | 显示位置 |
+| --- | --- |
+| `DocumentPath`、目录名、`title` | 文件树、状态栏、搜索与查找结果、反链、导航提示 |
+| `SearchSnippet.text` | 搜索结果摘要 |
+| `DocumentMetadata` 的标签、`owner`、`frontmatter` 键与值 | 元数据页签 |
+| 大纲标题、`ViewLink` 与 `DocumentLink` 的目标，包括 `External` 地址 | 大纲、状态栏 |
+| `ErrorInfo.message` 与 `hint`、`Warning`、`ViewDiagnostic`、`last_error` | 提示、索引面板、空态 |
+| 用户输入与粘贴内容 | 输入框 |
+
+处理顺序固定，先后颠倒会使高亮错位或漏掉由组合产生的宽度变化：
+
+1. 以原文的标量为单位计算高亮标记；
+2. 按上表替换，标记随标量一起移动；
+3. 切分扩展字素簇，簇内任一标量带标记则整个簇高亮；
+4. 展开 Tab，计算每个字素簇的宽度；
+5. 在字素簇边界截断并加 `…`。
+
+```rust
+/// Replaces terminal control characters. Idempotent, never allocates for clean text.
+fn sanitize(text: &str) -> Cow<'_, str>;
+```
+
+只替换显示用的副本。打开文档、发送请求和比较路径都使用原文。栅格化写入 `Cell` 前对 `Span.text` 再执行一次相同的检查，正常情况下没有变化；一旦发现控制字符，说明 server 的输出不符合约定，替换后记录诊断。标题栏、OSC 等终端序列中不放入任何外部文本。
+
+`mdctrl-cli` 的人类可读输出使用同样的规则。两个 crate 各有一份小函数，与 render 共用同一组测试夹具来保证一致，不为此增加公共 API。
 
 ## 5 样式、主题与颜色降级
 
@@ -279,16 +345,21 @@ pub struct TerminalCapabilities {
 | ASCII 可见字符 | server `display_width` | `unicode-width` 1 |
 | CJK 汉字、假名、谚文 | server `display_width`（通常 2） | `unicode-width` 2 |
 | 全角标点/全角字母 | server `display_width`（通常 2） | 2 |
-| emoji | 以 server 计算与显示宽度为准 | 按 `unicode-width`，优先 2；按终端实测降级 |
-| 组合附加符 | 并入前一字素簇，宽度 0 | `unicode-segmentation` 保持字素簇 |
-| ZWJ 序列 | 不拆分字素簇 | 整体作为一个字素簇，按首字符宽度 |
+| emoji、肤色、旗帜 | server `display_width` | 整个字素簇为 2 |
+| 组合附加符 | 并入所在字素簇 | 不单独占位，`e` 加组合重音为 1 |
+| ZWJ 序列 | 不拆分字素簇 | 整个字素簇为 2，不按首字符或逐个标量求和 |
+| ambiguous-width 字符 | server `display_width`，按 1 计算 | 默认 1，本机配置可改为 2 |
 | 制表符 | server 在布局中处理 | 本地标签按 4 列 tab stop 展开 |
 
 - 文档宽度只信任 server `ViewLine/Span.display_width`；client 不按 UTF-8 字节或标量
   重新计算文档列宽；
-- 本地 UI 文本使用 `unicode-segmentation` 切分字素簇，再用 `unicode-width` 求宽；
-  ambiguous-width 字符采用项目统一策略（默认非 CJK 宽度，终端能力/配置可覆盖），
-  与 foundation 测试夹具一致；
+- 本地 UI 文本使用与 render 相同的算法：用 `unicode-segmentation` 切分扩展字素簇，
+  对整个字素簇字符串调用 `UnicodeWidthStr::width`，行宽为各字素簇宽度之和，不对整行
+  一次求宽。两侧使用同一主版本的依赖和同一份宽度夹具，因此结果一致；
+- `Cell.width` 只能为 1 或 2。单独出现的零宽字符并入前一格，位于行首时不输出；宽度
+  大于 2 的字素簇按 2 处理并记录诊断；
+- ambiguous-width 的覆盖只影响本地 UI 文本。文档行始终使用 server 的宽度，否则会与
+  布局不一致；
 - 截断只发生在字素簇边界，追加省略符后重新计算宽度；文档正文不截断，超宽时由
   server 按宽度断行/硬断；窗口宽度不匹配时重新请求 View，而不是在 client 裁切文档；
 - 全角标点避头尾、长 URL/标识符硬断、表格堆叠由 server layout 执行；client 不改变
@@ -322,12 +393,14 @@ pub struct TerminalCapabilities {
 | 高度 | 正常、5 行边界、3 行极小、1 行 |
 | 颜色 | `TrueColor`、`Ansi256`、`Ansi16`、`Mono`；`NO_COLOR` |
 | 背景/主题 | 深色、浅色、未知、切换 |
-| 文本 | ASCII、中文、全角标点、emoji、组合字符、ZWJ、制表符 |
+| 文本 | ASCII、中文、全角标点、emoji、组合字符、ZWJ、制表符、ESC 序列、C1、双向控制符 |
 | 内容 | 段落、标题、列表、引用、代码块、表格、媒体降级文本、诊断 |
 | 终端 | 测试后端/无 TTY（CI）、Ubuntu-24.04 LTS 终端/tmux（手工） |
 
 快照覆盖：三栏/两栏/单栏/Tiny 布局、状态栏、长路径截断、CJK 对齐、表格堆叠、代码块、
-选中/跳转高亮、诊断标记、主题/颜色降级、索引进度提示。快照只比较 Cell Grid 稳定
+链接选中/跳转高亮、诊断标记、主题/颜色降级、索引进度提示。快照只比较 Cell Grid 稳定
 表示，不包含转义序列细节；`insta` 快照变更需在 PR 说明原因。
+
+宽度与映射另有属性测试：任意字符串经栅格化后，各单元格宽度之和等于 `display_width`；任意区间的 `covered_range` 都落在字素簇边界上。用例包含实体、转义、Tab、行内代码中的换行、组合字符、ZWJ 序列，以及跨强调标记的高亮。`sanitize` 另测：任意字符串处理后不含第 4.4 节表中的字符，执行两次与一次相同；片段中高亮之前有控制字符时，高亮仍落在原来的文字上。
 
 测试层次与 CI 命令见 [ci-testing.md](ci-testing.md)。
