@@ -17,7 +17,8 @@ use mdctrl_server::{
     StartupMode, init_workspace, report_to_error_info, start_embedded,
 };
 use mdctrl_tui::{
-    Backend, BackendError, BackendMessage, ColorChoice, TuiError, TuiOptions, TuiOutcome, UiRequest,
+    Backend, BackendError, BackendMessage, ColorChoice, TerminalIo, TuiError, TuiOptions,
+    TuiOutcome, UiRequest,
 };
 
 type Client = EmbeddedClient;
@@ -121,6 +122,28 @@ impl Backend for Offline {
     }
 }
 
+#[derive(Default)]
+struct TestTerminal {
+    entered: bool,
+    restored: bool,
+}
+
+impl TerminalIo for TestTerminal {
+    fn enter(&mut self) -> std::io::Result<()> {
+        self.entered = true;
+        Ok(())
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        self.restored = true;
+        Ok(())
+    }
+
+    fn size(&self) -> std::io::Result<(u16, u16)> {
+        Ok((80, 24))
+    }
+}
+
 #[test]
 fn the_interface_runs_on_an_outside_backend() {
     let _: fn(&mut Client, TuiOptions) -> Result<TuiOutcome, TuiError> =
@@ -133,7 +156,12 @@ fn the_interface_runs_on_an_outside_backend() {
         theme: None,
         interrupt: Arc::new(AtomicBool::new(interrupted)),
     };
-    assert!(mdctrl_tui::run(&mut Offline, options(false)).is_err());
+    let mut terminal = TestTerminal::default();
+    let outcome = mdctrl_tui::run_with_terminal(&mut Offline, &mut terminal, options(false))
+        .expect("the offline backend closes the session cleanly");
+    assert_eq!(outcome, TuiOutcome::ServerClosed);
+    assert!(terminal.entered);
+    assert!(terminal.restored);
     let outcome = mdctrl_tui::run(&mut Offline, options(true));
     assert_eq!(outcome.unwrap(), TuiOutcome::Interrupted);
 }

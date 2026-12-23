@@ -8,3 +8,11 @@ license.workspace = true
 [dependencies]
 mdctrl-protocol = { workspace = true }
 thiserror = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+unicode-width = { workspace = true }
+unicode-segmentation = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }
+proptest = { workspace = true }

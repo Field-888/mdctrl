@@ -1,14 +1,15 @@
 //! Entry points and terminal life cycle.
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mdctrl_protocol::DocumentPath;
 
 use crate::backend::Backend;
+use crate::event;
 use crate::state::PaneId;
-use crate::terminal::TerminalIo;
+use crate::terminal::{CrosstermTerminal, TerminalIo};
 use crate::theme::{ColorChoice, ThemeName};
 
 /// Options of [`run`].
@@ -46,40 +47,53 @@ pub enum TuiError {
 }
 
 /// Runs the interface on the terminal of the process.
-///
-/// Not available yet: fails with [`TuiError::Terminal`] unless the interrupt flag is set.
 pub fn run(backend: &mut dyn Backend, options: TuiOptions) -> Result<TuiOutcome, TuiError> {
-    // Placeholder (clients task 5): open the process terminal and call `run_with_terminal`.
-    let _ = backend;
-    start(&options)
+    if options.interrupt.load(Ordering::Relaxed) {
+        return Ok(TuiOutcome::Interrupted);
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(TuiError::Terminal(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "the interface needs an interactive terminal",
+        )));
+    }
+    let mut terminal = CrosstermTerminal::new();
+    run_with_terminal(backend, &mut terminal, options)
 }
 
 /// Runs the interface on the given terminal.
 ///
-/// Not available yet: fails like [`run`], without using the backend or the terminal.
+/// The terminal is always restored after entering it, including when the
+/// backend ends the session or returns an error.
 pub fn run_with_terminal(
     backend: &mut dyn Backend,
     terminal: &mut dyn TerminalIo,
     options: TuiOptions,
 ) -> Result<TuiOutcome, TuiError> {
-    // Placeholder (clients task 5): enter the terminal, run the event loop, always restore.
-    let _ = (backend, terminal);
-    start(&options)
-}
-
-fn start(options: &TuiOptions) -> Result<TuiOutcome, TuiError> {
     if options.interrupt.load(Ordering::Relaxed) {
         return Ok(TuiOutcome::Interrupted);
     }
-    Err(TuiError::Terminal(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "the terminal interface is not implemented",
-    )))
+    terminal.enter()?;
+    let result = event::run_loop(backend, terminal, &options);
+    let restore = terminal.restore();
+    match result {
+        Err(error) => Err(error),
+        Ok(outcome) => match restore {
+            Ok(()) => Ok(outcome),
+            Err(error) => Err(TuiError::Terminal(error)),
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use mdctrl_protocol::runtime::Subscribed;
+    use mdctrl_protocol::{EventScope, SubscriptionId};
+    use ratatui::buffer::Buffer;
+
+    use crate::backend::{BackendMessage, BackendReply, UiRequest, UiResponse};
     use crate::testkit::{MemoryTerminal, ScriptedBackend};
 
     fn options(interrupted: bool) -> TuiOptions {
@@ -92,31 +106,223 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_unavailable_interface_never_reports_a_normal_exit() {
-        let mut backend = ScriptedBackend::default();
-        let mut terminal = MemoryTerminal::default();
-        let results = [
-            run(&mut backend, options(false)),
-            run_with_terminal(&mut backend, &mut terminal, options(false)),
-        ];
-        for result in results {
-            let Err(TuiError::Terminal(error)) = result else {
-                panic!("expected a terminal error");
-            };
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        }
-        assert!(backend.sent.is_empty());
-        assert_eq!(terminal, MemoryTerminal::default());
+    fn quit_event() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))
+    }
+
+    fn buffer_rows(buffer: &Buffer) -> Vec<String> {
+        let area = buffer.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol().to_owned()))
+                    .collect::<String>()
+            })
+            .collect()
     }
 
     #[test]
-    fn an_interrupt_ends_the_interface() {
+    fn a_quit_key_exits_and_restores_the_terminal() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::default();
+        terminal.push_event(quit_event());
+        let outcome = run_with_terminal(&mut backend, &mut terminal, options(false)).unwrap();
+        assert_eq!(outcome, TuiOutcome::Exited);
+        assert_eq!(terminal.entered, 1);
+        assert_eq!(terminal.restored, 1);
+        assert!(backend.closed);
+        assert_eq!(backend.sent.len(), 2);
+        assert!(matches!(backend.sent[0], UiRequest::Subscribe { .. }));
+        let rows = buffer_rows(terminal.drawn.last().unwrap());
+        assert!(rows.iter().any(|row| row.contains("Files")));
+        assert!(rows.iter().any(|row| row.contains("docs/a.md")));
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_interface_before_touching_the_terminal() {
         let mut backend = ScriptedBackend::default();
         let mut terminal = MemoryTerminal::default();
         let outcome = run_with_terminal(&mut backend, &mut terminal, options(true));
         assert_eq!(outcome.unwrap(), TuiOutcome::Interrupted);
         let outcome = run(&mut backend, options(true));
         assert_eq!(outcome.unwrap(), TuiOutcome::Interrupted);
+        assert_eq!(terminal.entered, 0);
+        assert_eq!(terminal.restored, 0);
+        assert!(backend.sent.is_empty());
+    }
+
+    #[test]
+    fn an_enter_failure_is_reported_without_using_the_backend() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal {
+            fail_enter: true,
+            ..MemoryTerminal::default()
+        };
+        let result = run_with_terminal(&mut backend, &mut terminal, options(false));
+        assert!(matches!(result, Err(TuiError::Terminal(_))));
+        assert_eq!(terminal.restored, 0);
+        assert!(backend.sent.is_empty());
+    }
+
+    #[test]
+    fn a_closed_session_restores_the_terminal_and_maps_to_server_closed() {
+        let mut backend = ScriptedBackend::default();
+        backend
+            .incoming
+            .push_back(BackendMessage::Closed { error: None });
+        let mut terminal = MemoryTerminal::default();
+        let outcome = run_with_terminal(&mut backend, &mut terminal, options(false)).unwrap();
+        assert_eq!(outcome, TuiOutcome::ServerClosed);
+        assert_eq!(terminal.restored, 1);
+        assert!(backend.closed);
+    }
+
+    #[test]
+    fn a_session_closing_event_maps_to_server_closed() {
+        let mut backend = ScriptedBackend::default();
+        backend.incoming.push_back(BackendMessage::Event(
+            crate::backend::BackendEvent::SessionClosing,
+        ));
+        let mut terminal = MemoryTerminal::default();
+        let outcome = run_with_terminal(&mut backend, &mut terminal, options(false)).unwrap();
+        assert_eq!(outcome, TuiOutcome::ServerClosed);
+        assert_eq!(terminal.restored, 1);
+    }
+
+    #[test]
+    fn subscriptions_precede_snapshot_queries() {
+        let mut backend = ScriptedBackend::default();
+        let subscribed = |scope: EventScope, id: &str| {
+            UiResponse::Subscribed(BackendReply::from(mdctrl_protocol::Reply::success(
+                Subscribed {
+                    subscription_id: SubscriptionId::new(id).unwrap(),
+                    scopes: vec![scope],
+                    topics: Vec::new(),
+                },
+            )))
+        };
+        backend.incoming.push_back(BackendMessage::Response {
+            id: mdctrl_protocol::RequestId::new("r-1").unwrap(),
+            generation: None,
+            response: subscribed(EventScope::Session, "s-1"),
+        });
+        backend.incoming.push_back(BackendMessage::Response {
+            id: mdctrl_protocol::RequestId::new("r-2").unwrap(),
+            generation: None,
+            response: subscribed(EventScope::Workspace, "s-2"),
+        });
+        backend
+            .incoming
+            .push_back(BackendMessage::Closed { error: None });
+        let mut terminal = MemoryTerminal::default();
+        let outcome = run_with_terminal(&mut backend, &mut terminal, options(false)).unwrap();
+        assert_eq!(outcome, TuiOutcome::ServerClosed);
+        let kinds: Vec<&'static str> = backend
+            .sent
+            .iter()
+            .map(|request| match request {
+                UiRequest::Subscribe { .. } => "subscribe",
+                UiRequest::WorkspaceStatus => "workspace",
+                UiRequest::IndexStatus => "index",
+                UiRequest::DocumentList { .. } => "list",
+                UiRequest::DocumentView { .. } => "view",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "subscribe",
+                "subscribe",
+                "workspace",
+                "index",
+                "list",
+                "view"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_restore_error_is_reported_as_a_terminal_error() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal {
+            fail_restore: true,
+            ..MemoryTerminal::default()
+        };
+        terminal.push_event(quit_event());
+        let result = run_with_terminal(&mut backend, &mut terminal, options(false));
+        assert!(matches!(result, Err(TuiError::Terminal(_))));
+    }
+
+    #[test]
+    fn hidden_initial_pane_opens_as_an_overlay_in_a_narrow_terminal() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(50, 12);
+        terminal.push_event(quit_event());
+        let mut narrow = options(false);
+        narrow.initial_pane = Some(PaneId::FileTree);
+        let outcome = run_with_terminal(&mut backend, &mut terminal, narrow).unwrap();
+        assert_eq!(outcome, TuiOutcome::Exited);
+        assert!(!terminal.drawn.is_empty());
+        let rows = buffer_rows(terminal.drawn.last().unwrap());
+        assert!(rows.iter().any(|row| row.contains("Files")));
+        assert!(rows.iter().any(|row| row.contains("No documents yet")));
+    }
+
+    #[test]
+    fn search_mode_receives_characters_as_text_until_escape() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(100, 24);
+        for code in [
+            KeyCode::Char('/'),
+            KeyCode::Char('q'),
+            KeyCode::Esc,
+            KeyCode::Char('q'),
+        ] {
+            terminal.push_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        let outcome = run_with_terminal(&mut backend, &mut terminal, options(false)).unwrap();
+        assert_eq!(outcome, TuiOutcome::Exited);
+        // Only the two subscriptions were sent: the query was cancelled before
+        // the debounce expired and q in search mode was plain text.
+        assert_eq!(backend.sent.len(), 2);
+        let rendered_query = terminal
+            .drawn
+            .iter()
+            .any(|buffer| buffer_rows(buffer).iter().any(|row| row.contains("> q")));
+        assert!(rendered_query);
+    }
+
+    #[test]
+    fn search_input_debounces_and_sends_one_query() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::default();
+        terminal.push_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+        )));
+        terminal.push_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+        )));
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&interrupt);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            signal.store(true, Ordering::Relaxed);
+        });
+        let mut opts = options(false);
+        opts.initial_path = None;
+        opts.interrupt = interrupt;
+        let outcome = run_with_terminal(&mut backend, &mut terminal, opts).unwrap();
+        handle.join().unwrap();
+        assert_eq!(outcome, TuiOutcome::Interrupted);
+        assert_eq!(terminal.restored, 1);
+        let queries = backend
+            .sent
+            .iter()
+            .filter(|request| matches!(request, UiRequest::SearchQuery { .. }))
+            .count();
+        assert_eq!(queries, 1);
     }
 }
