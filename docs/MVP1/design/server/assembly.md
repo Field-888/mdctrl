@@ -246,7 +246,7 @@ struct StartupBundle {
 | `mdctrl-query` | 查询任务 | 每个任务对应一个在途请求，合计不超过 `max_inflight_requests`（64） | 不会超过，多出的请求在 transport 已被拒绝 |
 | `mdctrl-io`、`mdctrl-parse` | 路径 | 按路径合并，只保留最新目标，后台部分受上表的在途上限约束 | 路径留在路径状态表中等待，条目数不超过清单文档数 |
 | `mdctrl-history` | 观察 | 按[滞后队列](history.md#5-滞后与补记)的 4096 条上限 | 标记为需要全量对账，不丢弃“有变化”这一事实 |
-| `mdctrl-index` | 脏路径 | 按路径合并为集合 | 集合大小不超过清单文档数 |
+| `mdctrl-index` | 脏路径 | 按路径保留发布序号最大的目标，完整快照保留其截点 | 集合大小不超过清单文档数 |
 | `mdctrl-scan` | 对账请求 | 合并为一次待执行的完整对账 | 不会超过一条 |
 | 后续任务队列 | 内部命令 | 按命令种类与路径合并，最多 8192 条 | 清空路径类命令，改为登记一次完整对账 |
 
@@ -325,7 +325,7 @@ pub(crate) type Resume<T> =
 | `workspace.reconcile` | 监听溢出、轮询到期、忽略规则或配置变化 | 合并为一次待执行的对账 |
 | `history.observe` | 解析完成并复核通过 | 把观察交给历史线程 |
 | `history.observe_view` | `document.view` 成功 | 更新最近观察，按路径合并 |
-| `history.replay_lagged` | 有滞后观察，定时触发 | 请求历史线程补记 |
+| `history.replay_lagged` | 历史库不可用、补记队列非空或需要对账时，按[重试规则](history.md#5-滞后与补记)定时触发 | 请求历史线程补记 |
 | `index.enqueue` | 文档发布、扫描结束、配置变化 | 把路径并入脏集合 |
 
 ### 5.4 ServerCore

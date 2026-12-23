@@ -311,14 +311,16 @@ pub(crate) struct LagQueue {
 }
 ```
 
+完整启动时，分派线程根据打开结果设置第一次重试。只要历史库为 `Unavailable`、补记队列非空或 `reconcile_required` 已置位，任一条件成立就需要恢复。历史线程在每次处理后把下次重试时间或停止重试的决定通知分派线程。每次最多保留一个定时器和一个待处理的 `ReplayLagged`。已有对账轮次等待 `ReconcileDone` 时不重复发起对账，写入失败则结束该轮、保留标记并退避。只读检查模式不安排重试。
+
 | 步骤 | 规则 |
 | --- | --- |
-| 进入 | 事务因磁盘满、I/O 错误、只读或数据库不可用而失败时，按原顺序逐条入队，返回 `Lagged`。后续观察按到达顺序处理，容量不足时应用下述溢出规则 |
+| 进入 | 启动时库不可用就进入 `Lagged` 并安排重试，不等待第一条观察。事务因磁盘满、I/O 错误、只读或数据库不可用而失败时，按原顺序逐条入队，返回 `Lagged`。后续观察按到达顺序处理，容量不足时应用下述溢出规则 |
 | 重试 | 由分派线程的定时器发送 `ReplayLagged`。数据库处于 `Unavailable` 时先重新打开或新建。间隔依次为 1、2、5、10、30 s，之后保持 30 s。收到新观察时也可以提前尝试，但两次尝试至少间隔 1 s |
 | 补记 | 队首有待核验的批次时先核验。随后按批次提交，使用原来的 `seq`、`observed_at`、版本和来源，持久键因此不变。失败则停止，剩余顺序不变，已核验的结论不回退 |
 | 溢出 | 4096 条为硬上限。加入下一条会超限时，按路径只保留最新输入，保留项之间的先后顺序不变。待核验的输入不参与合并，否则无法判断它是否已经落盘。若仍超限，保留原队列，置 `reconcile_required = true`，本条及其后的观察交由全量对账恢复，累计并记录合并与未入队数量 |
 | 对账 | 有对账标记时先按序补完队列，再按[第 5.1 节](#51-恢复后的对账)做全量对账。写入失败时保留标记并退避重试 |
-| 完成 | 队列清空、对账产生的观察全部提交且没有新的对账标记时恢复为 `synced`，逐路径更新清单中的 `HistoryState`，按提交结果发布 `history.changed` |
+| 完成 | 数据库已可用、队列清空、没有未结束的对账轮次、对账产生的观察全部提交且没有新的对账标记时恢复为 `synced`，逐路径更新清单中的 `HistoryState`，按提交结果发布 `history.changed` |
 
 补记不产生新的 `DocumentVersion`，也不发布 `document.changed`，因为文档在当时已经发布过。滞后期间阅读、清单和索引不受影响，`workspace.status` 携带 `history.lagged` 警告。
 
@@ -338,6 +340,8 @@ pub(crate) struct LagQueue {
 
 ```rust
 pub(crate) enum HistoryNotice {
+    /// The dispatcher replaces its retry timer, or disarms it on None.
+    RetryAt(Option<Instant>),
     /// Sent after the backlog is replayed. `known` is read in the same transaction view.
     ReconcileNeeded { round: u64, known: Vec<KnownPath> },
 }
@@ -346,7 +350,7 @@ pub(crate) enum HistoryNotice {
 pub(crate) struct UnresolvedPaths(BTreeMap<DocumentPath, KnownPath>);
 ```
 
-1. 历史线程按序补完队列，在一个读事务中取得全部已知路径，清除标记，以 `ReconcileNeeded` 交给分派线程。
+1. 历史线程取得绑定后按序补完队列（空队列直接继续），在一个读事务中取得全部已知路径，清除标记，以 `ReconcileNeeded` 交给分派线程。
 2. 初扫尚未完成时，分派线程保留这份列表，完成后再继续。
 3. 分派线程逐个处理“清单路径 ∪ 已知路径”，每轮最多 256 个，中间照常处理其他消息：
 
@@ -354,14 +358,14 @@ pub(crate) struct UnresolvedPaths(BTreeMap<DocumentPath, KnownPath>);
 | --- | --- |
 | 有观察正在提交 | 跳过，它的最新状态已经在历史队列中 |
 | 在清单中，状态与指纹同已知值相同 | 无需写入 |
-| 在清单中，状态或指纹不同，或历史库没有该路径 | 重新提交当前已发布的观察，保留原来的 `observed_at`，来源为 `Reconcile` |
+| 在清单中且状态不是 `Unknown`，状态、指纹有差异或历史库没有该路径 | 重新提交当前已发布的观察，保留原来的 `observed_at`，来源为 `Reconcile` |
 | 在清单中，状态为 `Unknown` | 不写入，等所在区域恢复 |
 | 不在清单中，已知状态为 `Deleted` | 无需写入 |
 | 不在清单中，文件存在但被规则排除 | 不写历史 |
 | 不在清单中，所在区域枚举失败 | 放入 `UnresolvedPaths`，该区域枚举成功后再判断 |
 | 不在清单中，所在区域枚举成功 | 执行[缺失确认](workspace.md#53-差分)。确认后形成 `Deleted` 观察，`observed_at` 为确认时间；文件其实存在时按新路径读取 |
 
-4. 分派线程在提交完本轮观察后发送 `ReconcileDone { round }`。历史线程写完排在它之前的全部输入，且标记没有被再次置位，才恢复为 `synced`；否则从第 1 步再做一轮。
+4. 分派线程在提交完本轮观察后发送 `ReconcileDone { round }`。历史线程忽略已失效轮次的完成通知。当前轮次写完排在它之前的全部输入，且标记没有被再次置位，才恢复为 `synced`；否则从第 1 步再做一轮。
 
 同一条变化不会重复记录：重新提交的观察与库中状态和指纹相同时只更新观察时间；已确认的删除在清单中保留为 `Deleted`，下一轮不再确认；提交结果不明的输入沿用原来的键核验。`UnresolvedPaths` 不阻止恢复为 `synced`，因为没有证据表明这些文档发生了变化。它不落盘，重启后由历史库重新得出。
 

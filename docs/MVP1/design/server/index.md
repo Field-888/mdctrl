@@ -172,12 +172,12 @@ pub(crate) struct IndexSnapshot<'a> {
 
 ```rust
 pub(crate) enum IndexCommand {
-    Changed { path: DocumentPath, target: IndexTarget },
+    Changed { seq: u64, path: DocumentPath, target: IndexTarget },
     /// Full comparison against a published snapshot.
-    Reconcile { snapshot: Arc<WorkspaceSnapshot> },
+    Reconcile { through: u64, snapshot: Arc<WorkspaceSnapshot> },
     ResourceHint(BTreeSet<String>),
-    Update { paths: Option<Vec<DocumentPath>>, snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
-    Rebuild { snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
+    Update { paths: Option<Vec<DocumentPath>>, through: u64, snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
+    Rebuild { through: u64, snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
     Configure(IndexSettings),
     Stop,
 }
@@ -192,7 +192,9 @@ pub(crate) enum IndexTarget {
 
 `document.changed` 产生 `Changed`。扫描完成产生 `Reconcile`，把清单中的每个路径和库中的每一行换算为目标，按[第 4.4 节](#44-路径的完成判定)判定，尚未落实的进入脏集合。启动后第一次对账完成前，已有索引的状态为 `stale`，但可以立即查询。
 
-脏集合以路径为键，同一路径只保留最新目标。
+分派线程按工作区状态发布次序分配内部序号。单条 `Changed` 带上对应的 `seq`，取得完整快照时同时记录其已包含的最大序号 `through`。序号只在本次运行内有效，与索引提交版本、分页时间戳无关。自动建库、重建和无库时的手动更新也在冻结快照时记录截点。
+
+待发区和索引线程都按路径保留序号最大的变化。索引线程在路径处理完毕后仍保留其序号，拒绝重复或迟到的变化，直到完整快照覆盖该序号。只接收截点更新的完整快照，忽略 `seq <= through` 的变化。对账时先从快照生成目标，再用截点之后的变化覆盖同一路径，最后才按第 4.4 节判断是否还需要写入。限定路径的手动更新不推进全局截点。
 
 有可读库时，server 每次启动都会自动追平：扫描完成后的 `Reconcile` 找出与当前文件不同的文档，按批更新，全部完成后 `state` 从 `stale` 变为 `ready`。能否追平取决于进程运行多久：
 
@@ -219,7 +221,7 @@ flowchart TB
 
 1. 第一条变化到达后等待 200 ms，没有新变化就开始，连续变化时最迟 1 s 开始。文档变化本身已经过防抖，这里只合并多文件改动。
 2. 通过 `ModelRequester` 请求指定指纹的模型。分派线程先查缓存，没有时以后台优先级读取和解析。文件内容已经不同，则返回 `Superseded`，该路径等待新的 `Changed`。索引线程最多同时等待 8 个模型，等待期间可以响应停止。
-3. 提交前处理命令队列。路径已有更新的指纹时丢弃本次材料，保证迟到的旧模型不会写入。
+3. 提交前处理命令队列，复核每条路径的目标和序号。目标已被新变化或新快照替换时丢弃旧材料，不能凭指纹相同清除后到的任务。
 4. 在同一事务中按[链接重解析规则](search-links.md#52-写入与重解析)登记新路径、更新文档与 FTS 行、替换抽取材料并重算受影响的边。已有路径更新时沿用原 `doc_id`。
 5. 提交成功后替换 `PathTable`，发布 `index.updated`。队列非空时 `state` 为 `stale`。
 
@@ -347,14 +349,14 @@ pub(crate) fn judge(
 
 ### 6.1 构建候选库
 
-1. 冻结清单快照、抽取键和分词器，在 `cache/tmp/index-{T}.db` 建立候选库，`index_version` 为 0。
+1. 冻结清单快照及其截点、抽取键和分词器，在 `cache/tmp/index-{T}.db` 建立候选库，`index_version` 为 0。
 2. 按路径顺序分批抽取和写入。候选库使用 `synchronous = OFF`，中断后直接丢弃，完成时统一刷新。
 3. 批次之间处理命令，不修改候选库，也不更新活动库的内容，权重除外：
 
 | 命令 | 重建期间的处理 |
 | --- | --- |
-| `Changed` | 进入脏集合，同一路径只保留最新目标 |
-| `Reconcile` | 不与活动库比较，只保留最新快照，并用它改写脏集合中已有路径的目标。活动库即将被替换，此时按它判定会丢掉候选库需要的变化 |
+| `Changed` | 只保留当前截点之后、每条路径最新的变化。即使候选库已满足该目标，也保留到合并完成 |
+| `Reconcile` | 保留截点最新的完整快照及其 `failed_regions`，丢弃它已经覆盖的变化，保留截点之后的变化。此时不与活动库或候选库比较 |
 | `ResourceHint` | 合并保留，切换后重新解析指向这些路径的边 |
 | 权重变化 | 立即在活动库上提交并发布新版本 |
 | 分词器变化 | 候选库作废，在下一个安全点丢弃，用新分词器从第 1 步重新构建，任务标识不变。恢复为原值时不需要重来。写入切换记录之后到达的，在切换完成后另起一次重建 |
@@ -365,14 +367,14 @@ pub(crate) fn judge(
 
 构建期间所有查询继续使用活动库。
 
-重建不清空脏集合。切换完成后 `state` 先为 `stale`，随后：
+切换成功后以新库为准，失败或取消时仍以原活动库为准。有可读库时先保持 `stale`，按以下顺序追平。无可读库则沿用第 5 节的建库失败处理。
 
-1. 对脏集合中的每条路径，读取新库中的行与缺口，按[第 4.4 节](#44-路径的完成判定)判定，只有 `Settled` 才移除。
-2. 用重建期间保留的最新快照对新库做一次 `Reconcile`；没有收到新快照时使用第 1 步冻结的快照。脏集合中的目标比快照新，不被快照改写。
-3. 处理保留的资源提示。
-4. 其余路径按增量处理，全部落实后变为 `ready`。
+1. 从冻结快照与重建期间收到的完整快照中选出截点最新的一份。遍历快照、库内文档、缺口和待处理路径的并集，按第 4.3 节得出每条路径的目标，包括删除、规则排除和无法枚举的区域。
+2. 用 `seq > through` 的最新变化覆盖对应路径的目标。合并完成前不得因库中内容相同而移除变化。目录级缺口仍取自所选快照。
+3. 对最终目标调用一次 [`judge`](#44-路径的完成判定)。只清除本次核对的 `Settled` 项，`MarkOnly` 和 `Apply` 在事务成功且目标未被替换后清除。追平期间的新命令继续按第 4 节处理。
+4. 处理资源提示，复核链接与覆盖。没有待处理的变化、对账或重建要求时才发布 `ready`。
 
-因此重建期间修改、新增、删除、变为不可读或被规则排除的文档，以及恢复可读但内容未变的文档，都会得到正确的内容、标记和覆盖，冻结清单中的旧状态不会覆盖较新的状态。重建失败或取消时，脏集合、快照与资源提示原样用于活动库，按同样的步骤处理。
+例如候选库已有可读的 A，快照 12 记录 A 暂时不可读，变化 13 又恢复为原内容。先用 13 覆盖 12，再比较候选库，A 已满足目标。若先删除 13 再应用 12，就会把已恢复的 A 错标为过期。
 
 ### 6.2 切换
 
