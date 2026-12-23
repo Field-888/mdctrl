@@ -251,7 +251,7 @@ CI 默认浅克隆，取不到该提交。联网获取或改 CI 配置都不属�
 | S-18 | I | 拼音提示 | 在默认、显式开启、再次关闭三种配置下请求 `search.query`、`search.find`、`workspace.status` | 仅开启时每份回复带一条 `index.pinyin_unsupported`。匹配、排序和索引版本不变 |
 | S-19 | I | 文档修改后的跳转 | 索引完成后暂停索引线程，在命中和反链之前插入两行，再用旧结果打开；恢复索引后重新查询 | 旧坐标打开的 View 中，高亮文字或链接目标与预期不符，可由[核对方法](view.md#43-各类跳转)发现。命中落在 `&amp;` 等实体上、原位置换成等长的另一个实体或普通文字时，原文解码结果与 View 不同，同样判为不一致。重新查询后坐标正确。大纲坐标带版本时返回 `document.version_mismatch` |
 | S-20 | U | 链接物化 | 含转义、实体、空格、锚点、引用式定义与 wiki 语法的链接，抽取后释放模型 | `LinkSource` 的目标、锚点和区间与源码一致，释放模型后仍可分类。注入一次 `SourceError` 时只缺少该链接 |
-| S-21 | I | 控制字符保留与替换 | F11，执行检索、清单、出链、大纲与 View | `SearchSnippet.text` 等于源码切片，高亮区间正确，标题、路径与链接目标为原文，经 `codec` 往返不变。View 的片段不含 [render 替换表](interfaces.md#41-foundation)中的字符，并带 `layout.control_character` 诊断 |
+| S-21 | I | 控制字符保留与替换 | F11，执行检索、清单、大纲与 View | `SearchSnippet.text` 等于源码切片，高亮区间正确，标题、路径与链接目标为原文，经 `codec` 往返不变。View 的片段不含 [render 替换表](interfaces.md#41-foundation)中的字符，并带 `layout.control_character` 诊断 |
 
 ### 3.8 E 组：跨方向契约与联调
 
