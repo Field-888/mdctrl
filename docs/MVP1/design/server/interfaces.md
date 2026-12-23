@@ -98,7 +98,7 @@ pub(crate) enum JobOutcome {
 | 原语 | 请求 → 回复 | 读取的数据 | 等待 | 主要错误 | 设计 |
 | --- | --- | --- | --- | --- | --- |
 | `workspace.status` | 空 → `WorkspaceStatus` | 已发布清单、扫描摘要、配置摘要 | 否 | `internal` | [workspace](workspace.md#8-已发布清单与状态) |
-| `document.list` | `DocumentListRequest` → `DocumentListReply` | 已发布清单 | 否 | `path.rejected`、`protocol.limit_exceeded` | [文档查询](document-model.md#7-查询) |
+| `document.list` | `DocumentListRequest` → `DocumentListReply` | 已发布清单 | 否 | `path.rejected`、`protocol.limit_exceeded`、`internal` | [文档查询](document-model.md#7-查询) |
 | `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
 | `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
 | `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | [视图](view.md) |

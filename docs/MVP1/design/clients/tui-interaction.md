@@ -127,6 +127,7 @@ pub struct FileTreeState {
     pub latest_event: Option<Timestamp>,
     pub truncated: bool,                  // more than MAX_TREE_DOCUMENTS
     pub load: Option<TreeLoad>,
+    pub current_summary: Option<DocumentSummary>, // latest accepted for the open path
     /// Load again even if no newer event was seen.
     pub refresh_pending: bool,
     pub error: Option<ErrorInfo>,
@@ -161,7 +162,7 @@ pub struct TreeLoad {
 
 ### 3.2 加载与刷新
 
-文件树读取完整的文档清单后在本地构建，目录展开和折叠不发送请求。每项只含路径、标题和状态，不含正文。
+文件树读取完整的文档清单后在本地构建，目录展开和折叠不发送请求。每项保留摘要，显示路径、标题和状态，不含正文。
 
 | 步骤 | 规则 |
 | --- | --- |
@@ -172,14 +173,14 @@ pub struct TreeLoad {
 | 数量上限 | 最多载入 50 000 篇。超过时停止翻页，在树顶部提示总数，并建议用 `f` 查找 |
 | 取消 | 退出、断线或收到 `runtime.resync_required` 时取消在途请求。已过期的回复按 `RequestId` 丢弃 |
 
-server 端的列表每 250 ms 最多替换一次，只在文档变化时替换，因此重试主要发生在扫描期间，工作区停止变化后必然收敛，见[清单与状态](../server/workspace.md#8-已发布清单与状态)。
+server 端的列表通常在 250 ms 窗口结束时替换，扫描完成时可提前替换，因此重试主要发生在扫描期间，版本仍可分配且工作区停止变化后即可收敛，见[清单与状态](../server/workspace.md#8-已发布清单与状态)。
 
 刷新由 `workspace.scan_updated` 触发，它覆盖新增、删除、改名和忽略规则变化，包括文档总数不变的改名。同一次 server 运行内 `scan_updated_at` 严格递增，可以比较先后，但不表示变化发生的时间：
 
 - 收到事件时，`latest_event` 取它与 `updated_at` 的较大者。`latest_event` 大于已显示的 `scan_updated_at` 时需要刷新；不大于时说明显示的清单已经包含该变化，忽略事件。例如加载期间到达的事件，其变化可能已在取得的清单中。
 - 需要刷新且没有加载在进行时立即开始；已有加载时等它完成，再用新的 `scan_updated_at` 重新比较，仍然落后才再加载一次。
 - 收到 `runtime.resync_required` 时事件可能已丢失，设置 `refresh_pending`，无论比较结果如何都重新加载一次。
-- 事件值等于 `Timestamp` 上限时不再递增，一律视为有新变化，见[边界情况](../server/workspace.md#8-已发布清单与状态)。
+- `Timestamp` 上限也是有效版本，收到同值事件仍忽略。按[版本耗尽提议](../server/workspace.md#8-已发布清单与状态)，`document.list` 返回 `internal` 时终止本次加载，清除待重试标记，丢弃未完成的分页，保留上次完整树并标明过期。首次加载时撤下部分树，显示错误。不要仅凭 `internal` 推断原因。重新连接时清空版本与缓存，从第一页开始。
 - `scan_complete = false` 期间两次加载的开始时间至少相隔 1 s，最后一次事件一定会被处理。
 - 每帧最多处理一页，构建和替换不影响输入。`scan_complete = false` 时在树顶部显示“扫描尚未完成”。
 
@@ -189,9 +190,15 @@ server 端的列表每 250 ms 最多替换一次，只在文档变化时替换�
 | 变化 | 文件树 |
 | --- | --- |
 | 当前文档的正文 | 不变，不发送 `document.list` |
-| 当前文档的标题或状态 | `document.changed` 之后重新取得的元数据就地更新该节点，不发送 `document.list` |
+| 当前文档的标题或状态 | `document.changed` 后用元数据更新摘要，读取失败时标记状态，不为此请求清单。扫描覆盖变化由扫描事件处理 |
 | 其他文档的标题或状态 | 没有通知，随下一次因成员变化或重新同步而进行的加载更新，不保证时限 |
 | 新增、删除、改名、忽略规则 | 由 `workspace.scan_updated` 触发重新加载 |
+
+**分页与元数据并发**。清单的摘要可能比实时元数据晚 250 ms 才更新。树的成员只由清单决定，标题按同一 server、同一路径的文档修订号合并，不能用清单时间戳判断正文的新旧。
+
+1. 只接受当前路径、当前请求和当前代次的 `document.metadata` 回复。将 `summary` 记入 `current_summary`，同步更新已显示和已收集的同路径节点。节点尚未载入时只记摘要。切换文档时清空当前摘要。
+2. 每页加入、首次逐页显示和最终替换前，都将该页节点与同路径的已显示节点、当前摘要比较。有版本者优先于无版本者，`version.revision` 较大者提供标题和内容字段。旧元数据晚到时也遵守此规则。分页重试保留当前摘要。
+3. 状态可在修订号不变时变化。修订号相同或都缺失且状态冲突时，先按新清单显示，替换后对当前路径再查一次元数据，以该次有效回复校正状态，不递归刷新。路径不在清单或超出载入上限时不补建节点。
 
 50 000 篇、每页 1000 项时共 50 次顺序请求。每项以约 200 字节估算，树与加载中的副本合计约 20 MB，实际数值在实现后测量。
 
@@ -516,6 +523,8 @@ pub struct IndexTaskView {
   在 1 s 后恢复、超过 50 000 篇的提示、加载期间输入响应；事件值小于、等于、大于已显示的
   `scan_updated_at` 时分别忽略、忽略、刷新，加载期间到达的事件最多再触发一次加载；
   `runtime.resync_required` 总是重新加载；只改正文或当前文档标题时没有 `document.list` 请求；
+  新元数据先于旧页返回或在重试前返回时标题不回退，较新的清单不被旧摘要覆盖，删除后不恢复节点；
+  上限版本仍可分页，下一次更新导致 `internal` 时撤下残页，重连后重置比较基准；
 - 阅读：滚动/翻页、缓存、`max_view_lines`、诊断标记、媒体降级文本；
 - 大纲/反链：定位跳转、索引缺失降级、`IndexVersion` 过期；
 - 键位：表中每一行；输入框接收 `/`、`[`、`q`、`n`；60 列与 40 列下 `o`/`b`/`m`/`1`/`3`

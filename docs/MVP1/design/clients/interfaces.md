@@ -71,7 +71,7 @@ MVP1 必需原语见 [interfaces 原语表](#22-服务原语)。
 | 原语 | access/execution | 请求/响应类型 | MVP1 客户端用途 | 主要错误 |
 | --- | --- | --- | --- | --- |
 | `workspace.status` | Read/Unary | `WorkspaceStatus` | CLI `status`、TUI 状态栏/扫描覆盖 | `internal`。`workspace.*` 错误只在启动时出现 |
-| `document.list` | Read/Unary | `DocumentListRequest` / `DocumentListReply` | 文件树、扫描完整性 | `path.rejected`、`protocol.limit_exceeded` |
+| `document.list` | Read/Unary | `DocumentListRequest` / `DocumentListReply` | 文件树、扫描完整性 | `path.rejected`、`protocol.limit_exceeded`、`internal` |
 | `document.view` | Read/Unary | `DocumentViewRequest` / `View` | TUI 文档阅读、滚动、定位 | `document.not_found`、`document.unreadable`、`document.state_unknown`、`document.version_mismatch`、`path.rejected`、`protocol.invalid_message`、`runtime.timeout` |
 | `document.metadata` | Read/Unary | 路径请求 / `DocumentMetadata` | TUI 元数据面板 | `document.not_found`、`document.unreadable`、`document.state_unknown`、`path.rejected` |
 | `document.outline` | Read/Unary | 路径请求 / `DocumentOutline` | 大纲与锚点定位 | `document.not_found`、`document.unreadable`、`document.state_unknown`、`path.rejected`、`runtime.timeout` |

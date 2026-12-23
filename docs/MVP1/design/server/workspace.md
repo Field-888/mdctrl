@@ -390,6 +390,7 @@ pub(crate) struct Catalog {
     scan: ScanProgress,
     /// What `document.list` serves. Replaced when a merge window ends.
     listing: Arc<Listing>,
+    listing_exhausted: bool, // sticky until restart
 }
 
 pub(crate) struct Listing {
@@ -426,7 +427,8 @@ pub(crate) struct WorkspaceSnapshot {
 | 变化 | `document.changed` | `workspace.scan_updated` | 文件树 |
 | --- | --- | --- | --- |
 | 正文变化，标题不变 | 发布 | 不发布 | 不变，不请求清单 |
-| 当前打开文档的标题或状态变化 | 发布 | 不发布 | client 用随后取得的元数据就地更新该节点 |
+| 当前文档的标题变化、不可读或恢复 | 发布 | 成员与扫描覆盖不变时不发布 | client 用随后取得的元数据更新节点，读取失败时标记状态 |
+| 仅因覆盖变化进入或离开 `Unknown` | 不发布 | 发布 | 重新读取清单 |
 | 其他文档的标题变化 | 发布，但 client 未订阅该路径 | 不发布 | 下次因其他原因读取清单时更新，不保证时限 |
 | 新增、删除、改名、忽略规则变化 | 按[发布规则](document-model.md#43-是否发布-documentchanged) | 发布 | 重新读取清单 |
 
@@ -442,22 +444,25 @@ pub(crate) struct WorkspaceSnapshot {
 
 按 [P7](interfaces.md#6-服务端决策与协作分工)，扫描完成、状态或失败区域变化、可见路径集合变化都会触发 `workspace.scan_updated`。新增、删除、改名和忽略规则引起的增减都按路径集合判断。即使 `documents` 数量相同，改名也要刷新文件树。
 
-分派线程从第一次变化起最多合并 250 ms，后续变化不延长窗口。到期后的首次变化开启下一窗口，扫描完成时提前结束当前窗口。每个窗口结束时先替换 `Listing`，再发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`，事件中的 `updated_at` 等于所替换清单的 `scan_updated_at`。client 收到事件后通过 `document.list` 重新读取，此时返回的值不小于事件中的值，更大说明清单又更新过。分页期间 `scan_updated_at` 变化时从第一页重读。
+分派线程从第一次变化起最多合并 250 ms，后续变化不延长窗口。到期后的首次变化开启下一窗口，扫描完成时提前结束当前窗口。窗口结束时先替换 `Listing`。只有满足上述事件条件时，才发送最新的 `complete`、`documents`、`failed_regions` 和 `updated_at`，事件中的 `updated_at` 等于所替换清单的 `scan_updated_at`。client 收到事件后通过 `document.list` 重新读取，成功时返回的值不小于事件中的值，更大说明清单又更新过。分页期间 `scan_updated_at` 变化时从第一页重读。
 
 `updated_at` 在同一 server 生命周期内严格递增：
 
 ```rust
-fn next_update(clock: &dyn Clock, last: Option<Timestamp>) -> Timestamp;
+fn next_update(clock: &dyn Clock, last: Option<Timestamp>) -> Option<Timestamp>;
 ```
 
-取 `max(当前 UTC 毫秒, 上一次的值 + 1)`。
+首份清单使用当前 UTC 毫秒。此后先检查上一个值能否加 1 ms，能则取结果与当前时间的较大者，不能则返回 `None`。
 
 | 情形 | 结果 |
 | --- | --- |
 | 正常 | 等于当前时间 |
 | 同一毫秒内再次更新 | 上一次的值加 1 ms，两份清单仍可区分 |
 | 系统时钟回拨 | 从上一次的值继续每次加 1 ms，时钟追上后恢复为当前时间。更新受合并窗口限制，每秒最多约 4 次，因此只会领先于回拨后的时钟，不会越来越快 |
-| 到达 `Timestamp` 上限 | 停留在上限并记录错误日志，此时仍以事件通知变化，client 把等于上限的事件一律视为有新变化。有效范围到 9999 年，只有时钟异常才会出现 |
+| 首次达到 `Timestamp` 上限 | 正常发布这份清单，仍可分页。相等的版本始终对应同一份清单 |
+| 上一份清单已在上限，窗口结束又需替换 | `next_update` 返回 `None`。保留原快照，置 `listing_exhausted` 并记录一次错误，不发带旧版本的扫描事件。此后本次运行的 `document.list` 一律返回 `internal`，其余实时查询照常处理 |
+
+版本耗尽的处理与 foundation 一同提请确认，沿用现有错误码。已取得旧快照的请求仍可完成，后续请求不能用相同版本读到另一份清单。
 
 该值不写入数据库，重启后重新开始；client 的分页也不会跨越 server 生命周期。它只用于区分清单和比较同一次运行内的先后，历史记录中的观察时间仍取自真实时钟。事件投递丢失时，client 按 `runtime.resync_required` 指定的范围重新获取快照。单纯的正文修改由 `document.changed` 通知。
 

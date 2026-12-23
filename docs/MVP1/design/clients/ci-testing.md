@@ -84,7 +84,7 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | 幂等键 | 重复请求执行中、成功后重试、可重试错误后重试 | `runtime.request_in_progress`/相同 `job_id`/重新执行；容量淘汰语义 |
 | Job 订阅竞态 | 任务在 `Accepted` 前、订阅前、订阅后完成；终态后到达旧进度 | client 都得到终态且不倒退，见 [Job 表](transport-policy.md#53-job-表) |
 | Job（手动/自动） | 手动 `index.update`/`rebuild` Accepted、进度、完成、失败、取消、未知 Job；自动任务仅经 `index.status.task` | 手动 Job 进会话表且事件/`runtime.job.status` 一致；自动任务无 Job 表、无 `runtime.job.*`，查询/取消返回 `runtime.job_not_found`；终态结果可解码 |
-| 订阅/事件 | `Session`/`Workspace`/`Document`/`Job` scope、topic 过滤、同 scope 顺序、事件合并、队列溢出 | 只投递匹配事件；`Session` scope 接收 `resync_required`/`session_closing`；无 `media.*` 事件；溢出保留订阅，步骤与断言见 [E-15](../server/testing.md#38-e-组跨方向契约与联调) |
+| 订阅/事件 | `Session`/`Workspace`/`Document`/`Job` scope、topic 过滤、同 scope 顺序、事件合并、队列溢出 | 只投递匹配事件；`Session` scope 接收 `resync_required`/`session_closing`；无 `media.*` 事件；溢出保留订阅，任务 3 执行甲，SV-14 和 SV-15 都接入后联调乙，步骤与断言见 [E-15](../server/testing.md#38-e-组跨方向契约与联调) |
 | policy | User 允许/未知原语/能力缺失/非 User/未授权 scope | 允许或 `protocol.unsupported_primitive`/`permission.denied`；非 User 对 12 个服务原语全部被拒绝 |
 | 错误投影与警告 | `ErrorReport` 多错误、`history.lagged`、`index.pinyin_unsupported` | primary `ErrorInfo` + `details.related`；warnings 独立，pinyin 警告不改变结果 |
 | 关闭/排空 | client close 后 server 仍运行；shutdown、分派线程退出、重复关闭、事件溢出后关闭 | close 不释放锁；shutdown 发送 `runtime.session_closing`，溢出时也不丢失；等待中的调用得到 `Disconnected`。锁的结果见 [A-10](../server/testing.md#31-a-组装配与生命周期) |
@@ -101,7 +101,7 @@ MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中
 | 链接选择 | 同一行多个链接、折行链接、四种 `kind` | 每个链接都能选中；只有 `Document` 打开文档 |
 | 视图状态 | latest/exact、generation、宽度不匹配、版本变化 | 过期响应丢弃；`document.version_mismatch` 重试；滚动/选择夹紧 |
 | 事件刷新 | `document.changed`、`workspace.scan_updated`、`index.updated`/`failed`、`runtime.resync_required` | 对应区域失效/重查；文档版本与索引版本独立；resync 不重放 |
-| 文件树 | 分页、展开/折叠、扫描覆盖不完整、删除当前文档、数量不变改名触发 `workspace.scan_updated`、分页期间 `scan_updated_at` 变化、清单持续变化、超过 50 000 篇；事件值小于、等于、大于已显示值；只改正文、只改当前文档标题；resync | 树结构正确；提示覆盖有限；选择回退；改名后刷新；分页从第一页重读且最多重试 3 次；只有事件值更大或 resync 时重新加载；只改内容时没有 `document.list` 请求，当前文档的标题就地更新；输入不受影响 |
+| 文件树 | 分页、展开/折叠、扫描覆盖不完整、删除当前文档、数量不变改名触发 `workspace.scan_updated`、分页期间 `scan_updated_at` 变化、清单持续变化、超过 50 000 篇；事件值小于、等于、大于已显示值；只改正文、只改当前文档标题；新元数据先于旧页或晚于更新页到达、首次逐页显示与重试、同修订状态冲突、版本耗尽；resync | 树结构正确；提示覆盖有限；选择回退；改名后刷新；分页从第一页重读且最多重试 3 次；只有事件值更大或 resync 时重新加载；只改内容时没有 `document.list` 请求，当前文档的标题就地更新；旧页不回退标题，旧回复不复活已删除节点，状态冲突只补查一次，版本耗尽后不拼接残页；输入不受影响 |
 | 阅读与锚点 | 大纲、反链、链接跳转、目标失败/锚点缺失 | 跳转正确；失败保留当前视图；导航栈正确 |
 | 搜索/查找 | 去抖、空结果、截断、错误、`highlights` 为空/多个、`index.pinyin_unsupported` 警告 | 结果顺序保持；按 source_span 跳转；索引不可用区分为错误；警告不影响结果与失败状态 |
 | 索引面板 | 首次构建（自动）、手动更新/重建确认、失败保留旧索引、busy、自动任务无取消入口、已接受手动 Job 取消、`runtime.job_not_found` | 自动任务进度来自 `index.status.task`；仅本会话接受且可取消的手动 Job 显示取消入口；错误提示可操作；不重复提交 |

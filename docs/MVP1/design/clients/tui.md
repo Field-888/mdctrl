@@ -359,7 +359,7 @@ struct Subscriptions {
 
 | 事件 | 客户端动作 |
 | --- | --- |
-| `document.changed` | 只会收到当前文档的事件：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/元数据。元数据回复中的标题与状态就地更新文件树中的对应节点，不请求文件清单；`history_state=lagged` 显示警告但不阻塞阅读。路径与当前文档不同的迟到事件直接忽略 |
+| `document.changed` | 只会收到当前文档的事件：标记版本过期、递增 `ViewGeneration`、请求 `latest` View、刷新大纲/反链/元数据。元数据按[文件树合并规则](tui-interaction.md#32-加载与刷新)更新显示中和加载中的节点，不请求文件清单；`history_state=lagged` 显示警告但不阻塞阅读。路径与当前文档不同的迟到事件直接忽略 |
 | `workspace.scan_updated` | 重新读取文件清单，见[文件树的加载与刷新](tui-interaction.md#32-加载与刷新)；更新扫描覆盖提示，并查询一次 `index.status` |
 | `workspace.config_changed` | 刷新 `workspace.status` 缓存与状态栏提示；不修改本地主题/键位 |
 | `index.updated` | 查询 `index.status`；标记搜索结果/反链过期，按需重新查询。当前文档的正文不变，View 只在含有断链或跨文档锚点时重新请求 |
@@ -376,8 +376,7 @@ struct Subscriptions {
 | 自动索引任务的进度 | `index.status.task` 存在 | 索引面板打开时 500 ms，否则 2 s | 任务消失。之后由 `index.updated`、`index.failed`、`workspace.scan_updated`、新的手动任务或打开面板重新触发一次查询 |
 | 历史滞后的恢复 | 正在显示 `history.lagged` 警告 | 5 s 查询 `workspace.status` | 回复不再携带该警告，此时清除提示 |
 
-事件不保证跨 scope 全序；同一 scope 内顺序由 server 保证。TUI 不根据事件时间戳推断
-新旧，而以 `DocumentVersion`、`IndexVersion`、`RequestId` 与 generation 判断。
+同一 scope 内顺序由 server 保证，跨 scope 没有全序。只有同一次运行的清单版本与 `workspace.scan_updated.updated_at` 可以直接比较。其他事件按 `DocumentVersion`、`IndexVersion`、`RequestId` 与 generation 判断新旧。
 
 ### 6.3 失效刷新与竞态
 
