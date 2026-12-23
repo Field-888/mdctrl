@@ -135,7 +135,7 @@ CI 默认浅克隆，取不到该提交。联网获取或改 CI 配置都不属�
 | D-08 | I | exact 失配 | 用旧指纹请求 View | `document.version_mismatch`，详情为当前完整版本 |
 | D-09 | I | exact 等待 | 变化正在解析时，分别用旧、新指纹请求 | 发布后旧指纹失配，新指纹成功 |
 | D-10 | I | 等待超时 | 解析暂停，请求超时设为 200 ms | `runtime.timeout`，恢复后重试成功 |
-| D-11 | I | 删除与恢复 | 删除文件，再写回相同内容 | `deleted`、`restored` 各一次，版本不变，期间 View 返回 `document.not_found` |
+| D-11 | I | 删除与恢复 | 删除文件，触发一次对账，再写回相同内容并对账 | `deleted`、`restored` 各一次，版本不变，期间 View 返回 `document.not_found` |
 | D-12 | I | 不可读与恢复 | 改为非法 UTF-8 再改回 | View 返回 `document.unreadable` 与原因，恢复后正常 |
 | D-13 | I | 模型淘汰后查看 | 清空缓存，分别在文件未变和已变时请求 | 未变时重新解析且没有事件，已变时返回新版本 |
 | D-14 | U | 解析限制 | F2 与 F4 | 致命失败时元数据为空且原因为 `parse_limit`，非致命时带诊断显示 |
@@ -280,20 +280,22 @@ CI 默认浅克隆，取不到该提交。联网获取或改 CI 配置都不属�
 | 契约 | 用例 | 失败判定 | 负责方向 | 落地任务 |
 | --- | --- | --- | --- | --- |
 | 关闭 client 与 server 生命周期 | A-15 | 关闭 client 后其他进程能取得锁，或自动任务停止 | server、clients | SV-03 |
-| `shutdown` 与锁释放 | A-09、A-10、A-11 | 超时后仍释放锁，或流程执行两次 | server | SV-03 |
-| transport 与核心的装配 | E-14、A-03 | transport 需要解析服务载荷，或任一错误被投影两次 | server、clients | SV-01、SV-03 |
+| `shutdown` 与锁释放 | A-09、A-10、A-11 | 线程超时后仍释放锁，线程已全部退出却因清理失败保留锁，或流程执行两次 | server | SV-03 |
+| transport 与核心的装配 | E-14、A-03 | transport 需要解析服务载荷，或任一错误被投影两次 | server、clients | SV-03、SV-16 |
 | Job 快速完成与订阅竞态 | E-03、I-07 | client 停留在运行中，或终态被旧事件覆盖 | clients、server | SV-15 |
 | 事件丢失、积压与重新同步 | E-15、A-06 | 溢出后没有 `runtime.resync_required`，或 client 状态与快照不一致 | clients、server | SV-14 |
 | 索引缺失、构建、损坏与失败 | I-01、I-09、I-17、I-24 | 出现没有任务的 `missing`，或把不可用显示为无结果 | server、clients | SV-10、SV-16 |
-| `status` 只读 | A-17、A-18、E-06 | 执行前后工作区文件发生变化 | server、clients | SV-03、SV-10 |
-| 全新工作区首次检索 | E-16 | 每次重试都重新计算 30 s，或构建失败后仍等到超时 | clients、server | SV-11 |
+| `status` 只读 | A-17、A-18、E-06 | 执行前后工作区文件发生变化，或目录中缺少控制原语 | server、clients | SV-04、SV-10 |
+| 全新工作区首次检索 | E-16 | 每次重试都重新计算 30 s，或构建失败后仍等到超时 | clients、server | SV-11，clients 任务 8 |
+| 授权 | E-04 | 任一主体的结果与描述符声明不同 | clients、server | SV-03 |
 | 自动任务的观察 | I-22、E-13 | 对自动任务显示取消入口，或在没有任务时持续轮询 | clients、server | SV-15 |
-| 文档修改后的跳转 | S-19、E-09 | 在错误的文字上显示高亮 | server、clients | SV-13 |
+| 文档修改后的跳转 | S-19、E-09 | 在错误的文字上显示高亮，或把无法确认的位置当作一致 | server、clients | SV-11、SV-13 |
+| 控制字符的显示边界 | S-21，foundation 的 K-06 | 片段或路径中的控制字符写入终端，或协议字段被改写 | foundation、server、clients | SV-11，clients 任务 5 |
 | YAML 与 TOML 元数据检索 | S-06、S-07 | 只有一种格式能命中，或在正文首行显示高亮 | server、clients | SV-10、SV-11 |
 | 文本提取与高亮映射 | S-06、V-15 | 高亮文字与查询不同 | foundation、server、clients | SV-06、SV-11 |
 | 同内容不同路径 | D-22 | 两篇文档得到相同的链接目标 | server | SV-06 |
 | 历史库断开、重连与补记 | H-05、H-16、H-17、H-18、H-19 | 出现重复 change，同一观察换了键，或漏记关闭期间的删除 | server | SV-08 |
-| 相同时间戳与分页 | W-24、D-20 | 两份清单的 `scan_updated_at` 相同，或拼接后有重复、遗漏 | server、clients | SV-14 |
+| 清单版本、分页与刷新 | W-24、D-20、E-09 | 两份清单的 `scan_updated_at` 相同，拼接后有重复、遗漏，或只改正文就重新请求清单 | server、clients | SV-14 |
 | 多链接导航、宽度与窄终端 | E-05、E-10 | 同一行只能激活一个链接，或窄屏下焦点落在隐藏的面板 | clients、foundation | SV-06、SV-18 |
 | 重建期间的文档变化 | I-23、I-26、I-27 | 切换后缺少变化，旧内容覆盖新内容，或过期标记与缺口没有更新 | server | SV-16 |
 | 检索结果与索引状态的对应 | I-29、E-17 | 把旧版本的结果当作最新结果返回 | server、clients | SV-11、SV-15 |
