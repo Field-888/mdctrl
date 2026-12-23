@@ -30,11 +30,11 @@
 
 | 目录 | 负责人 | 负责范围 | 设计入口 |
 | --- | --- | --- | --- |
-| `foundation/` | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`；server 内 `media` 占位 | 待提交 |
-| `server/` | ylgd0915 | server 组合根与 `workspace`、`document`、`model`、`view`、`history`、`index`、`logging` 等模块 | [server 阶段设计](server/README.md) |
+| `foundation/` | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`；server 内 `media` 占位 | 见[第 4.1 节](#41-foundation) |
+| `server/` | ylgd0915 | server 组合根与 `workspace`、`document`、`model`、`view`、`history`、`index`、`logging` 等模块 | 见[第 4.2 节](#42-server) |
 | `clients/` | silkage15 | `mdctrl-tui`、`mdctrl-cli`；server 内 `transport` 与 `policy`；CI | [clients/README.md](clients/README.md) |
 
-每个目录以 `README.md` 为入口，其他文件由负责人按需组织。提交设计时，把上表的“设计入口”改为对应链接。
+每个目录以 `README.md` 为入口，其他文件由负责人按需组织。提交设计时，把入口链接写在[第 4 节](#4-各方向的设计重点)的对应小节，或直接写在上表。
 
 ## 3 编写要求
 
@@ -71,6 +71,8 @@
 - 样式 token、代码块基础样式与媒体占位。
 
 ### 4.2 server
+
+设计入口：[server 阶段设计](server/README.md)
 
 - 组合根、模块装配、启动与关闭，以及供 CLI 调用的初始化和启动入口；
 - 工作区、独占锁、配置、文件扫描与路径安全；
