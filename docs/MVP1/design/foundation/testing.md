@@ -122,7 +122,7 @@ render 测试验证纯函数解析、语义模型、布局、视口投影与缓�
 
 | 测试目标 | 场景与输入 | 期望 | 对应设计 |
 | --- | --- | --- | --- |
-| 源码位置与文本 helper | BOM、CRLF、LF、Tab、空行、越界、非字符边界、实体/转义 | `SourceMap` 转换正确；helper 按类型处理文本并保留源码映射；非法区间返回 `SourceError` | [render.md](render.md#3-源码位置与文本模型) |
+| 源码位置与文本 helper | BOM、CRLF、LF、段落中的孤立 CR、Tab、空行、越界、非字符边界、实体/转义 | `SourceMap` 转换正确；helper 按类型处理文本并保留源码映射；非法区间返回 `SourceError` | [render.md](render.md#3-源码位置与文本模型) |
 | parse 语法覆盖 | CommonMark/GFM、表格、任务列表、脚注、callout、frontmatter、HTML、公式、Mermaid、图片、wiki 链接 | 节点 kind/属性/ByteSpan 正确；扩展关闭时降级并产生诊断 | [render.md](render.md#4-parse-解析前端) |
 | 解析硬限制与错误 | 超源大小、超节点、超过硬深度 `max_depth`、非法 sourcepos、parser 失败 | 返回对应 fatal `ParseError`，不生成半成品 AST | [render.md](render.md#4-parse-解析前端) |
 | 解析警告与诊断 | 超长行（内部 64 KiB）、嵌套深度超过警告阈值 64 但不超过 `max_depth`、未支持语法或非法扩展 | 保留 AST 与可用节点，并产生对应 `parse.*` 诊断 | [render.md](render.md#4-parse-解析前端) |
@@ -132,6 +132,7 @@ render 测试验证纯函数解析、语义模型、布局、视口投影与缓�
 | 链接与媒体节点 | 链接语法与原始目标、引用缺失、公式/Mermaid/图片节点 | `DocLink` 与 `MediaNode` 区间正确；不解析工作区路径；不读取文件 | [render.md](render.md#52-链接与媒体节点) |
 | 宽度与断行 | CJK、全角标点、组合字符、emoji、ZWJ、ambiguous-width 字符、Tab、长 URL、宽代码、40/60/80/100/120 列 | 字素簇不拆分；ZWJ 家庭、肤色与旗帜序列各占 2 列；片段宽度之和等于行宽；ambiguous-width 按非 CJK/宽度 1；避头尾正确；硬断有诊断；显示宽度不超过布局宽度 | [render.md](render.md#61-宽度字素簇与断行) |
 | 块布局 | 各块类型、表格列宽压缩/堆叠、代码换行、控制字符、脚注区、极窄物理限制 | 结构、样式、诊断正确；内容不静默截断；控制字符替换为 `U+FFFD` 并产生 `layout.control_character`，表格压缩/堆叠产生对应诊断，极窄产生 `layout.physical_limit` | [render.md](render.md#62-块布局规则) |
+| 控制字符替换 | 正文、代码块、表格、图片目标与 HTML 中的 ESC、BEL、`U+007F`、`U+009B`、`U+202E`、`U+2066`、孤立 CR、`U+2028`；`&#27;` 与 `&#x9b;` 实体；控制字符后接组合附加符 | 输出的任何片段都不含[替换表](render.md#61-宽度字素簇与断行)所列字符；替换前后标量数相同，源码区间仍指向原字符；产生 `layout.control_character`；ZWJ 序列不受影响 | [render.md](render.md#61-宽度字素簇与断行) |
 | 媒体降级 | 公式/Mermaid/图片，`displayable = false`，缺 fallback | 生成普通文本降级行，保留 `SourceSpan`/`block_id`，产生 `layout.media_fallback` | [render.md](render.md#63-媒体降级样式与源码索引) |
 | 片段与源码的对应 | 逐字文本、实体、反斜杠转义、展开为 1 列和多列的 Tab、行内代码中的换行、控制字符、基字符后接实体形式的组合符、列表标记；CRLF 与 BOM 源码；全部宽度 | 每个片段只属于一类；逐字片段与源码切片逐标量相同；判定条件成立时按列偏移切出的源码与片段文本相同，或片段只有一个标量；切分前后断行与宽度一致 | [render.md](render.md#63-媒体降级样式与源码索引) |
 | 链接文本物化 | 带转义、实体、空格与锚点的目标；越界与非字符边界的区间 | 文本与解码结果一致；非法区间返回 `SourceError`；同一模型内的区间总能物化 | [render.md](render.md#3-源码位置与文本模型) |
@@ -163,6 +164,7 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 | K-03 | 链接目标与标签冲突的输入 | 含转义、实体、空格、锚点的链接；同时带两个内置标签的 frontmatter | 用 `source_map` 物化目标；对原始标签调用 `TagSet::classify` | 目标文本完整，`ignored_builtin` 列出被忽略的标签 | 需要重新读取文件才能取得文本，或冲突标签丢失 | foundation；server 验证分类与诊断 |
 | K-04 | 片段切分规则 | 第 4.3 节“片段与源码的对应”的语料，宽度 40、60、80、100、120 | 对每个片段执行判定并与源码切片比较 | 判定成立的片段逐字相同或只有一个标量，其余整体对应 | 判定成立而文字不同 | foundation；clients 验证高亮 |
 | K-05 | 宽度一致 | ZWJ 家庭、肤色、旗帜、组合重音、全角标点、ambiguous-width 字符、Tab | 计算每个字素簇、片段与行的宽度 | 与[宽度表](render.md#61-宽度字素簇与断行)一致，行宽等于片段宽度之和 | 任一层的和不相等，或 ZWJ 序列按首个标量计算 | foundation；clients 用同一语料验证栅格化 |
+| K-06 | 控制字符的显示边界 | ESC 序列、BEL、`U+007F`、C1 的 `U+009B`、`U+202E`、`U+2066`、孤立 CR、LF、`U+2028`、Tab 与 ZWJ emoji，分别放入正文、片段、标题、文件名、链接目标和错误消息 | 对正文执行布局；对协议字段执行编解码往返；按[替换表](render.md#61-宽度字素簇与断行)处理其余文本 | 布局片段不含表中字符；协议字段往返后仍为原文；两条路径对同一字符得到相同的替换结果和宽度 | 终端控制字符进入布局片段，协议字段被改写，或替换后高亮区间错位 | foundation 验证布局与协议；server 验证字段保留原文，clients 验证显示 |
 
 同内容不同路径的模型复用由第 4.3 节“缓存键与并发”覆盖；相对链接是否按各自目录解析属于 server 的契约测试。
 

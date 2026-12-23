@@ -131,6 +131,7 @@ clients 的 MVP1 接口由 protocol 类型与 server 投影后的 `View` 构成�
 | protocol 公共类型 | protocol → clients | 请求/回复/事件载荷、基础值 | 类型化 DTO、`Reply`、`ErrorInfo`、`Warning` | 枚举 wire 值为 `snake_case`；字段与校验由 protocol 定义 | [protocol.md](protocol.md#4-消息运行时与握手) |
 | `View` 载荷 | server（源自 render）→ clients | 文档路径、版本、视口 | `View`、`ViewLine`、`Span`、`ViewDiagnostic` | 每次返回完整视口；`display_width` 是栅格化唯一宽度依据 | [protocol.md](protocol.md#54-view) · [render.md](render.md#7-view-视口投影) |
 | 片段内高亮换算 | render 切分规则 → server 投影 → clients | `Span.text`、`Span.source_span`、目标 `SourceSpan` | 逐字对应时得到标量区间，否则只能整体对应 | 换算单位是 Unicode 标量，显示时扩展到完整字素簇；`SearchSnippet.text` 是源码切片，可直接按行列推进 | [render.md](render.md#63-媒体降级样式与源码索引) · [protocol.md](protocol.md#55-search) |
+| 文本的显示边界 | render、protocol → clients | `Span.text` 与其他文本字段 | `Span.text` 不含终端控制字符；片段、标题、路径、链接目标与消息保留原文 | client 在写入终端前按同一张字符表替换未经 layout 的文本；机器可读输出不替换 | [render.md](render.md#61-宽度字素簇与断行) · [protocol.md](protocol.md#71-序列化与-wire-约定) |
 | 样式 token 与 ViewLink | protocol → clients | `style_token`、修饰字段、`ViewLink` | 语义样式与链接目标分类 | 未知 token 回退 `text`；client 先应用 token 再叠加修饰 | [protocol.md](protocol.md#54-view) · [render.md](render.md#7-view-视口投影) |
 | 媒体 View 形状 | protocol → clients | `View.media`、`ViewLine.media_id` | MVP1 固定为空数组与空值 | clients 按普通布局行显示媒体降级文本，不依赖媒体描述符或媒体事件 | [protocol.md](protocol.md#54-view) · [media.md](media.md#5-clients-展示边界) |
 | 错误与警告形状 | protocol → clients | `ErrorInfo`、`Warning`、`Reply` | 稳定错误码、retryable、可读 message、warnings | CLI 退出码与文案由 clients 映射；warnings 不改变成功状态 | [protocol.md](protocol.md#41-消息信封与事件范围) |

@@ -198,7 +198,7 @@ AST 使用 arena 与 `AstNodeId` 组织，根节点固定为 `Document`，节点
 | 项目扩展 | frontmatter（YAML/TOML）、callout、数学公式、Mermaid 代码块、wiki 链接 |
 | 引用与定义 | `LinkReferenceDefinition`、`FootnoteDefinition` 与对应引用的目标、标签和属性区间 |
 
-parse 只实现一个 parser：`comrak`。`parse::adapter` 是唯一引用 `comrak` 的模块，关闭默认 features，把 CommonMark/GFM/扩展配置转换为 `NodeKind`、`ByteSpan` 与属性区间；`comrak` sourcepos 经单一转换 helper 转为原始字节区间，并处理 CJK、CRLF、BOM 与字符边界。callout、wiki 链接等 `comrak` 不直接提供的扩展由 adapter 在 AST 与源码区间上按确定性规则识别，识别失败时降级为普通文本节点并追加 `parse.*` 诊断。适配过程使用显式栈统计节点数与嵌套深度，超过 `max_nodes`、`max_depth` 或源大小限制返回 fatal `ParseError`；`comrak` AST 在转换完成后释放，只保留 render 自己的 AST。
+parse 只实现一个 parser：`comrak`。`parse::adapter` 是唯一引用 `comrak` 的模块，关闭默认 features，把 CommonMark/GFM/扩展配置转换为 `NodeKind`、`ByteSpan` 与属性区间；`comrak` sourcepos 经单一转换 helper 转为原始字节区间，并处理 CJK、CRLF、BOM 与字符边界。`comrak` 把不与 LF 相连的 CR 也当作行结束符，而 `SourceMap` 只按 LF 分行，因此 helper 按 `comrak` 的分行规则维护自己的行起点表，换算出字节偏移后再交给 `SourceMap`，不直接使用 `comrak` 的行号。callout、wiki 链接等 `comrak` 不直接提供的扩展由 adapter 在 AST 与源码区间上按确定性规则识别，识别失败时降级为普通文本节点并追加 `parse.*` 诊断。适配过程使用显式栈统计节点数与嵌套深度，超过 `max_nodes`、`max_depth` 或源大小限制返回 fatal `ParseError`；`comrak` AST 在转换完成后释放，只保留 render 自己的 AST。
 
 不可恢复错误由 `ParseError` 表达：
 
@@ -368,7 +368,18 @@ layout 以扩展字素簇为单位计算宽度：用 `unicode-segmentation` 切�
 | 单独出现的零宽字符 | 0，并入相邻片段 |
 | ambiguous-width 字符 | 1 |
 
-ambiguous-width 字符默认按非 CJK（宽度 1）处理；MVP1 render 不读取终端能力或配置覆盖显示宽度，文档布局的 `display_width` 只由该规则计算，clients 可在不改变文档行布局的前提下覆盖本地 UI 显示策略。Tab 按固定 tab stop 展开，源码中的 Tab 仍计 1 个源码列；不可打印控制字符替换为 `U+FFFD` 并记录 `layout.control_character` 诊断。
+ambiguous-width 字符默认按非 CJK（宽度 1）处理；MVP1 render 不读取终端能力或配置覆盖显示宽度，文档布局的 `display_width` 只由该规则计算，clients 可在不改变文档行布局的前提下覆盖本地 UI 显示策略。Tab 按固定 tab stop 展开，源码中的 Tab 仍计 1 个源码列。
+
+**控制字符**。文档内容不可信，终端会执行其中的转义序列，因此 layout 输出的文本不含下列字符：
+
+| 字符 | 处理 |
+| --- | --- |
+| C0（`U+0000`～`U+001F`，不含作为行结束符的 CR、LF 和 Tab）、`U+007F`、C1（`U+0080`～`U+009F`） | 每个标量换为一个 `U+FFFD`，宽度 1 |
+| 双向嵌入、覆盖与隔离控制符（`U+202A`～`U+202E`、`U+2066`～`U+2069`） | 同上。它们不可见，却能改变相邻文字的显示顺序，使显示内容与源码不符 |
+| 未被解析为行结束符的孤立 CR | 同上 |
+| `U+2028`、`U+2029` | 换为一个空格 |
+
+替换作用于解码之后的文本，`&#27;` 与直接写入的 ESC 得到相同结果；先替换，再切分字素簇和计算宽度。前三类记录 `layout.control_character` 诊断。ZWJ、变体选择符与组合附加符不在此列，仍按字素簇处理。clients 对不经过 layout 的文本使用同一张表。
 
 断行机会包括空白、CJK 字符之间、合法的标点边界以及列表、引用、表格单元格的边界。全角收尾标点不能出现在行首，起始标点不能出现在行尾，连续标点整体移动，不拆分字素簇。长 URL、长单词、长标识符在字素簇边界硬断并产生 `layout.hard_break` 诊断。可渲染宽度小于单个字素簇宽度时，layout 先压缩装饰、缩进与前缀，仍无法容纳时以 `U+FFFD` 占位且占位宽度不超过可用列，产生 `layout.physical_limit` 诊断；正文不静默截断。
 
@@ -403,12 +414,12 @@ layout 结合块上下文与 `DocSpan.style` 生成 `ResolvedStyle`：标题层�
 | 类别 | 内容 | `source_span` |
 | --- | --- | --- |
 | 逐字片段 | `text` 与 `source_span` 覆盖的源码逐个 Unicode 标量相同 | 位于同一源码行 |
-| 单元片段 | 恰好对应一个不可再分的转换单元：一个实体、一个反斜杠转义、一个 Tab、一个折叠为空格的行结束符（连同其后被块语法消耗的前缀）、一个被替换的控制字符、一处物理限制占位，或含有上述单元的一个字素簇 | 覆盖该单元的全部源码 |
+| 单元片段 | 恰好对应一个不可再分的转换单元：一个实体、一个反斜杠转义、一个 Tab、一个折叠为空格的行结束符（连同其后被块语法消耗的前缀）、一个按[第 6.1 节](#61-宽度字素簇与断行)替换的字符、一处物理限制占位，或含有上述单元的一个字素簇 | 覆盖该单元的全部源码 |
 | 生成片段 | 没有源码对应的内容，如列表标记的替换符号、边框、缩进和引用前缀 | `None` |
 
 转换单元不与前后的逐字文本合并。例如 `a&amp;b` 生成 `a`、`&`、`b` 三个片段，中间一个的 `source_span` 覆盖 5 列。切分只影响片段边界，断行、避头尾和宽度仍按完整的字素簇流计算，不因片段变多而改变。
 
-由此可以得到一个确定的判定：`source_span` 位于同一源码行，且列数等于 `text` 的标量数时，片段中第 `i` 个标量对应 `start.column + i`。逐字片段按定义满足这一点。单元片段中，实体、转义和含有它们的字素簇解码后必然变短，展开为多个空格的 Tab 会变长，行结束符跨行，都不会满足条件；宽度为 1 的 Tab、单个控制字符等只有一个标量，即使满足条件也只有唯一的对应位置。该判定的正确性来自切分规则，不能用于没有遵守该规则的文本。
+由此可以得到一个确定的判定：`source_span` 位于同一源码行，且列数等于 `text` 的标量数时，片段中第 `i` 个标量对应 `start.column + i`。逐字片段按定义满足这一点。单元片段中，实体、转义和含有它们的字素簇解码后必然变短，展开为多个空格的 Tab 会变长，行结束符跨行，都不会满足条件；宽度为 1 的 Tab、单个被替换的字符等只有一个标量，即使满足条件也只有唯一的对应位置。该判定的正确性来自切分规则，不能用于没有遵守该规则的文本。
 
 不满足条件的片段只能整体对应 `source_span`，高亮落在其中时覆盖整个片段。
 

@@ -58,7 +58,7 @@ protocol、core、render 三条线在 FD-01 之后可以部分并行：FD-08 不
 | FD-07 | Bus | core `bus` | FD-04 | — | 4.2 的注册、分派与事件 |
 | FD-08 | 源码映射与解析 | render `source`、`parse` | FD-01 | `comrak` | [4.3](testing.md#43-render) 的源码位置、语法、限制 |
 | FD-09 | DocModel | render `doc_model`、`keys` | FD-05、FD-08 | YAML/TOML 解析库 | 4.3 的元数据、块树、锚点、链接物化、缓存键；K-02、K-03 |
-| FD-10 | 布局 | render `layout` | FD-09 | `unicode-width`、`unicode-segmentation` | 4.3 的宽度、块布局、片段与源码的对应、媒体降级；K-04、K-05 |
+| FD-10 | 布局 | render `layout` | FD-09 | `unicode-width`、`unicode-segmentation` | 4.3 的宽度、块布局、片段与源码的对应、控制字符替换、媒体降级；K-04、K-05、K-06 |
 | FD-11 | 视口投影 | render `view` | FD-10 | — | 4.3 的视口与投影、确定性 |
 | FD-12 | 媒体占位与契约夹具 | server `src/media/` 占位、共享夹具 | FD-03、FD-10、FD-11 | — | [4.4](testing.md#44-media-占位) |
 
@@ -135,7 +135,7 @@ protocol、core、render 三条线在 FD-01 之后可以部分并行：FD-08 不
 - **目标**：server 能构造占位 `MediaMetrics`，三方使用同一类语料。
 - **范围**：`src/media/` 类型转发，宽度、元数据、片段与链接的共享语料说明。
 - **非目标**：资源读取、渲染器与媒体事件。
-- **完成条件**：K-01 到 K-05 的输入与预期可被 server 与 clients 直接引用。
+- **完成条件**：K-01 到 K-06 的输入与预期可被 server 与 clients 直接引用。
 
 ## 5 与 server、clients 的衔接
 
