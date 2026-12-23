@@ -338,10 +338,10 @@ MVP1 的运行时错误由 `runtime.*` 与通用 `protocol.*` 共同覆盖。握
 | `runtime.timeout` | server 处理请求超过 `timeout_ms` 或 server 默认超时。client 本地等待到期不是 server 回复，由 client 自行表达 | true |
 | `runtime.request_id_conflict` | 同会话 in-flight 请求复用 `RequestId` | false |
 | `runtime.request_in_progress` | 同一会话内，幂等键对应的请求尚未产生回复；client 应稍后以同一幂等键重试，不得换用新键 | true |
-| `runtime.request_not_found` | 取消未知或已结束的请求 | false |
+| `runtime.request_not_found` | 取消未知的请求，或回复已经产生的请求，无论 client 是否取走 | false |
 | `runtime.job_not_found` | 查询或取消未知/自动任务 Job | false |
 | `runtime.subscription_not_found` | 结束未知订阅 | false |
-| `runtime.overloaded` | 在途请求达到 `max_inflight_requests` | true |
+| `runtime.overloaded` | 未取走回复的请求达到 `max_inflight_requests`，或 server 的分派队列已满 | true |
 
 `runtime.resync_required` 与 `runtime.session_closing` 使用 `Session` scope；`runtime.resync_required` 的载荷字段固定为 `{ scopes }`，并在事件队列溢出或投递异常时优先发送。客户端必须建立 `Session` scope 订阅以接收会话生命周期与控制事件；收到 `resync_required` 后按 `scopes` 重新查询当前快照并保留原订阅，发送失败时 server 关闭会话。Job 事件使用 `Job(job_id)` scope；`Index` scope 在 MVP1 保留，但当前索引领域事件使用 `Workspace` scope。
 

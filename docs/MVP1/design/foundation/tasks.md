@@ -141,12 +141,13 @@ protocol、core、render 三条线在 FD-01 之后可以部分并行：FD-08 不
 
 | foundation 任务 | 供给的任务 | 未完成时对方可先做的部分 |
 | --- | --- | --- |
-| FD-01、FD-02、FD-04 | server `SV-01`、`SV-02`；clients 任务 1、2 | 目录结构、锁与参数解析 |
-| FD-03 | server `SV-03`、`SV-04`、`SV-10`；clients 任务 4、6、7 | 用测试原语验证分派与会话 |
+| FD-01、FD-02、FD-04 | server `SV-01`（契约类型）、`SV-02`；clients 任务 2 | 目录结构、锁与参数解析 |
+| FD-03 | server `SV-01`（错误码投影与 12 个原语的编解码）、`SV-03`、`SV-04`、`SV-10`；clients 任务 4、5、6、7 | 用测试原语验证分派与会话，`dispatch` 契约可以先合并 |
 | FD-07 | server `SV-03` | 用假服务验证等待队列与超时 |
-| FD-05、FD-08、FD-09 | server `SV-05`、`SV-10`、`SV-13` | 用固定模型验证状态机 |
+| FD-05 | server `SV-04`、`SV-05` | 用只含指纹的观察结果验证扫描与清单 |
+| FD-08、FD-09 | server `SV-05`、`SV-10`、`SV-13` | 用固定模型验证状态机 |
 | FD-06 | server `SV-07` | 数据库打开、安装与损坏处理 |
-| FD-10、FD-11、FD-12 | server `SV-06`；clients 任务 5、6 | client 用手工构造的 `View` 验证栅格化 |
+| FD-10、FD-11、FD-12 | server `SV-06`；clients 任务 5、6 | client 用手工构造的 `View` 与宽度夹具验证栅格化 |
 
 契约测试在提供方与使用方的任务中同时落地，不等到阶段末联调。K 组由 foundation 验证输出，server 与 clients 用同样的输入验证各自一侧。
 
