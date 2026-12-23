@@ -27,10 +27,11 @@ src/view/
   mod.rs          ViewAssembler、ViewInputs
   viewport.rs     视口校验、源码定位
   links.rs        可见链接的解析与投影
+  diagnostics.rs  server 生成的文档级诊断
   project.rs      RenderView 到 protocol View
 ```
 
-解析、断行、宽度计算和切片都由 `mdctrl-render` 完成。view 模块只选择视口、解析链接、转换类型，不改变文本和宽度。
+解析、断行、宽度计算和切片都由 `mdctrl-render` 完成。view 模块只选择视口、解析链接、补充标签冲突诊断、转换类型，不改变文本和宽度。
 
 ## 2 调用流程
 
@@ -40,7 +41,8 @@ flowchart LR
   L -->|"SourceIndex"| P["选择 start_line"]
   P --> R["render_view"]
   R --> K["解析可见链接"]
-  K --> V["protocol View"]
+  K --> T["起始页附加标签冲突诊断"]
+  T --> V["protocol View"]
 ```
 
 ```rust
@@ -147,11 +149,21 @@ pub(crate) fn target_line(
 | 正文链接带锚点 | 目标文档大纲中同名锚点的 `source_span` | client 先请求目标的 `document.outline` |
 | 导航后退 | 上次的 `viewport` | client 保存 |
 
-命中坐标来自索引版本，View 来自当前文档版本。文件刚修改、索引尚未更新时，两者可能相差几行。此时 server 仍按当前内容解释坐标，视口可能不含命中文本。client 收到 `index.updated` 后重新检索即可得到新坐标。协议的 `SearchHit` 不携带文档指纹，本阶段不扩展。
+定位的可靠程度取决于坐标与 View 是否来自同一版本：
+
+| 坐标来源 | 是否带文档版本 | 可靠程度 | client 的核对方法 |
+| --- | --- | --- | --- |
+| 大纲、正文链接的锚点 | `DocumentOutline.version` | 精确。请求 View 时带上该版本，不一致返回 `document.version_mismatch`，重新取大纲后再试 | 不需要 |
+| 检索命中 | 没有，只有 `IndexVersion` | 尽力。索引落后于文件时可能相差几行 | 用 `SearchSnippet.text` 取出高亮文字，与 View 中同一区间的文字比较 |
+| 反链 | 同上 | 尽力 | 检查该区间内是否有链接，且 `resolved_path` 为当前目标文档 |
+
+`SearchHit` 和 `Backlink` 不携带文档指纹，本阶段不扩展协议。尽力定位时 server 仍按当前内容解释坐标，视口可能不含命中文本。核对不一致时，client 不显示高亮，提示位置可能已变化，并在收到 `index.updated` 后重新查询。命中位于 frontmatter 时没有对应的布局行，处理见[frontmatter 字段定位](search-links.md#23-frontmatter-字段定位)。
+
+View 中的 `Span` 按 render 的切分规则与源码对应：区间在同一源码行且列数等于文本标量数时逐字对应，否则只能整体对应。这条规则由切分方式保证，投影时片段逐个复制，不合并、不拆分，client 才能据此在片段内部显示高亮。
 
 ## 5 链接与锚点
 
-只解析当前视口中出现的链接。目标的文本处理和路径规则与索引共用 `resolve_target`，见[链接解析](search-links.md#51-目标解析)，保证 `ViewLink` 与 `DocumentLink` 分类一致。
+只解析当前视口中出现的链接。先用本次请求的 `DocModel.source_map` 物化 `DocLink`，目标的文本处理和路径规则再与索引共用 `resolve_target`，见[链接解析](search-links.md#51-目标解析)，保证 `ViewLink` 与 `DocumentLink` 分类一致。
 
 | 判断 | 依据 |
 | --- | --- |
@@ -179,7 +191,16 @@ MVP1 不渲染公式、Mermaid 和图片。layout 的输入对每个 `MediaNode`
 
 ### 6.2 诊断
 
-`render_view` 已经合并解析与布局诊断，并按视口筛选。view 模块只做字段转换。链接解析不额外产生诊断，断链由 `ViewLink.kind = unresolved` 表达。没有健康检查时不生成替代内容。
+`render_view` 已经合并解析与布局诊断，并按视口筛选，view 模块对它们只做字段转换。链接解析不额外产生诊断，断链由 `ViewLink.kind = unresolved` 表达。没有健康检查时不生成替代内容。
+
+唯一由 server 生成的诊断是 `document.tag_conflict`。一篇文档带有多个内置标签时，core 只采用第一个，并在 `TagClassification.ignored_builtin` 中返回其余的；render 不把它写入 `DocMetadata`，需要 server 告诉用户：
+
+1. `view/diagnostics.rs` 从 `DocModel.metadata.frontmatter` 取出原始标签，取值规则与 render 构建元数据时相同，再次调用 `TagSet::classify`。
+2. `ignored_builtin` 非空时生成一条 `severity = warning`、`code = document.tag_conflict` 的诊断，`message` 列出采用的和忽略的标签。
+3. `source_span` 由 `frontmatter_span` 经 `SourceMap` 换算，缺失或换算失败时省略。
+4. frontmatter 没有布局行，所以它按文档级诊断处理，只在视口包含文档第一条布局行时返回。文档没有布局行时，空 View 也返回它。
+
+计算只在返回起始页时进行，不影响 `DocMetadata.tags`、清单和索引。
 
 ## 7 投影与限制
 
@@ -200,7 +221,7 @@ MVP1 不渲染公式、Mermaid 和图片。layout 的输入对每个 `MediaNode`
 | 情形 | 行为 |
 | --- | --- |
 | 没有索引、索引损坏或正在重建 | 正常返回 View，仅跨文档锚点不核验 |
-| 空文件、只有 frontmatter 或只有引用定义 | 空 View，不是错误。元数据由 `document.metadata` 提供 |
+| 空文件、只有 frontmatter 或只有引用定义 | 空 View，不是错误。文档级诊断照常返回，元数据由 `document.metadata` 提供 |
 | `LayoutError`、`ViewError` | 输入已经校验过，视为缺陷，返回 `internal` 并记录日志 |
 | 解析致命失败 | 见[解析失败](document-model.md#53-解析失败) |
 | 请求取消或超时 | 在布局前后和链接解析之间检查 |

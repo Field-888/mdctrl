@@ -58,8 +58,7 @@ CREATE TABLE documents (
   fingerprint      TEXT,
   title            TEXT,
   size             INTEGER,
-  frontmatter      TEXT,
-  frontmatter_line INTEGER,
+  source           TEXT,
   indexed_at       INTEGER NOT NULL,
   stale            INTEGER NOT NULL DEFAULT 0 CHECK (stale IN (0, 1))
 ) STRICT;
@@ -121,12 +120,12 @@ CREATE UNIQUE INDEX links_by_source ON links(src_doc_id, seq);
 | --- | --- |
 | `index_meta` | `index_version`、`built_at`、`updated_at`、`tokenizer`、`weights`、`extract_key`、`coverage_complete`、`last_error` |
 | `documents.fingerprint` | 抽取所用内容的指纹。为空表示路径已知但没有可索引的内容，例如不可读或解析失败的新文档。这类文档仍可按文件名找到，也可以作为链接目标 |
-| `documents.frontmatter` | 原始 frontmatter 内容与起始行，用于显示元数据命中的片段，上限 64 KiB |
+| `documents.source` | 抽取所用的源码，去掉 BOM 并把 CRLF 规范为 LF，行列坐标不变。片段从这里截取，见[片段与高亮](search-links.md#33-片段与高亮)。只在读取当前页的命中时访问。没有可索引内容时为空。库体积因此约增加一份源码的大小，计入 [SV-09](search-links.md#63-参照与指标) 的体积测量 |
 | `fts.rowid` | 等于 `doc_id`，每次提交时与 `documents` 一一对应。新路径按[链接图写入顺序](search-links.md#52-写入与重解析)在同一事务内补齐两张表 |
 | `schema` 版本 | `PRAGMA user_version = 1`，不符时直接重建，不做迁移 |
 | 连接参数 | `foreign_keys = ON`，`synchronous = NORMAL`，日志模式与历史库相同 |
 
-与[长期表结构](../../../crates/mdctrl-server/index.md#表与约束)相比，不建 `pinyin` 列，`model_key` 由库级的 `extract_key` 代替，`frontmatter` 两列为新增。索引可以重建，以后增加列只需提升 `user_version`。
+与[长期表结构](../../../crates/mdctrl-server/index.md#表与约束)相比，不建 `pinyin` 列，`model_key` 由库级的 `extract_key` 代替，`source` 列为新增。索引可以重建，以后增加列只需提升 `user_version`。
 
 ## 3 连接与读快照
 

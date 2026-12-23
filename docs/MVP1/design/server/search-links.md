@@ -39,9 +39,11 @@ pub(crate) struct ExtractedDocument {
     pub headings: FieldText,
     pub body: FieldText,
     pub meta: FieldText,
-    pub frontmatter: Option<FrontmatterText>,
     pub anchors: Vec<AnchorRow>,
-    pub links: Vec<DocLink>,        // render type
+    pub links: Vec<LinkSource>,     // materialized, see section 5.1
+    /// Raw source: BOM removed, CRLF folded to LF. Lines and columns are
+    /// the same as in `SourceMap`.
+    pub source: String,
 }
 
 pub(crate) struct FieldText {
@@ -67,7 +69,9 @@ pub(crate) fn extract(model: &DocModel) -> ExtractedDocument;
 | `body` | 段落、列表、引用、表格单元格、脚注的纯文本，代码、公式和 Mermaid 的源码，图片的替代文本。不含链接地址 |
 | `meta` | frontmatter 中除标题外各键的值，包括嵌套值和列表项 |
 
-文本通过 render 的 `plain_text`、`raw_text` 等函数取得，同时得到到源码的映射。`linear = 1` 的段可以按标量逐个换算，`0` 的段（转义、实体、折叠空白）只能整段映射。跨多行的原文按行拆成多个段。
+文本通过 render 的 `plain_text`、`raw_text` 等函数取得，同时得到到源码的映射。`linear` 由抽取过程根据映射来源给出，不通过比较长度推断：段内每个标量都直接复制自源码、没有经过解码或替换时才为 `1`，可以逐个换算。经过转义、实体或空白折叠的部分单独成段，记为 `0`，只能整段映射。跨多行的原文按行拆成多个段。
+
+`source` 随抽取材料一起写入 `documents.source`，使片段始终与命中的坐标来自同一内容。磁盘文件和模型缓存在查询时可能已是更新的版本，不能用来截取片段。
 
 ### 2.2 分隔与清理
 
@@ -78,15 +82,24 @@ pub(crate) fn extract(model: &DocModel) -> ExtractedDocument;
 
 ### 2.3 frontmatter 字段定位
 
-render 只给出整个 frontmatter 的区间和解析后的值。为了让命中落到具体的值上，`frontmatter.rs` 在原文中按行定位：
+render 支持 YAML（`---`）与 TOML（`+++`）两种 frontmatter，只给出整块的区间和解析后的值。为了让命中落到具体的值上，`frontmatter.rs` 先按定界符判断格式，再在原文中按行确定每个顶层键的范围：
 
-1. 只识别从行首开始、形如 `key:` 的顶层键，键的范围到下一个顶层键之前结束。
-2. 单行标量去掉引号后与解析值逐字相同，记为 `linear = 1`，坐标精确到值。
-3. 列表和嵌套值在该键的范围内按出现顺序逐项核对，全部一致时同样精确定位。
-4. 任一项核对不上，例如使用了折叠标量、转义或锚点，就把整个键的范围作为坐标，`linear = 0`。
-5. 顶层键重复或找不到时，使用整个 frontmatter 的区间。
+| 格式 | 顶层键 | 键的范围 |
+| --- | --- | --- |
+| YAML | 从行首开始的 `key:` | 到下一个顶层键或定界符之前 |
+| TOML，表头之前 | 从行首开始的 `key =`，键可以带引号或点号 | 到下一个键、表头或定界符之前，多行数组和多行字符串内部的行不当作键 |
+| TOML，`[table]` 与 `[[table]]` | 表头中的第一段 | 同名表的全部内容；多个同名表各自成为一段范围，按出现顺序对应 |
 
-不确定时范围变大，但不会指向错误的位置。`owner: 张三` 位于第 3 行时，值的坐标为 `[3:8, 3:10)`。
+随后两种格式使用同一套核对规则：
+
+1. 单行标量去掉引号后与解析值逐字相同，记为 `linear = 1`，坐标精确到值。
+2. 列表、数组、嵌套映射和表内的值在该键的范围内按出现顺序逐项核对，全部一致时同样精确定位。
+3. 任一项核对不上，例如使用了折叠标量、转义、YAML 锚点或 TOML 多行字符串，就把整个键的范围作为坐标，`linear = 0`。
+4. 键重复或找不到时，使用整个 frontmatter 的区间。
+
+数字、布尔值和日期按原文文本核对和检索，不使用解析后重新格式化的写法。不确定时范围变大，但不会指向错误的位置。`owner: 张三` 位于第 3 行时，值的坐标为 `[3:8, 3:10)`；写成 `owner = "张三"` 时为 `[3:10, 3:12)`，不含引号。
+
+frontmatter 不产生布局行。client 用命中区间打开文档时，视口落在其后的第一条布局行，那里没有对应文字，因此不应在正文中显示高亮，而应提示用户在元数据面板查看。client 可以这样识别：返回的 `start_line` 为 0，且命中区间早于视口中第一个带源码区间的片段，或者整篇文档没有布局行。
 
 ## 3 全文检索
 
@@ -146,22 +159,27 @@ pub(crate) struct FieldHit {
 }
 
 pub(crate) fn build_snippet(
+    source: &str,                   // documents.source of the same row
     text: &FieldText,
     hit: &FieldHit,
 ) -> Result<SearchSnippet, ErrorReport>;
 ```
 
+`SearchSnippet.text` 是 `source_span` 对应源码的原样切片，这是 protocol 对该字段的约定。client 收不到源码文件，只有在文本与区间严格对应时，才能把 `highlights` 准确换算到片段中的位置。抽取后的纯文本去掉了标记并解码了实体，不满足这一点，所以只用来匹配，不用来显示。
+
 1. 只对当前页的命中调用 FTS5 的 `highlight()`，按 `body`、`headings`、`title`、`meta` 的顺序取第一个有命中的字段。
 2. 去掉标记得到命中在字段文本中的字节区间，再用 `text_segments` 映射到源码。
-3. 片段取第一个命中所在的块，最多 120 个标量，命中之前最多保留 30 个。截断位置不拆开 UTF-8 字符，省略号由 client 决定是否添加。
-4. `highlights` 列出片段内的全部命中。命中跨过强调标记等语法时，按源码连续部分拆成多个区间。落在 `linear = 0` 的段时，区间为整段。
-5. `source_span` 为片段文本覆盖的源码区间。
+3. 从 `documents.source` 截取片段。范围从第一个命中的起始行到结束行，最多 120 个标量，命中之前最多保留 30 个。起点不早于该行第一个文本段，因此不含列表符号、标题井号等行首标记；`meta` 命中则从键名开始。末尾去掉空白。
+4. `source_span` 为这段切片的区间，`text` 为切片本身，不解码、不去除行内标记，也不添加省略号。截断位置落在标量边界上，省略号和字素簇的处理由 client 完成。
+5. `highlights` 列出片段内的全部命中，超出片段的部分按片段边界截去，保留起点。命中跨过强调标记等语法时，按源码连续部分拆成多个区间。落在 `linear = 0` 的段时，区间为整段。
+
+例如源码 `见 **中文**检索 &amp; 排序` 中查询“中文检索”，片段 `text` 就是这一行原文，`highlights` 为“中文”与“检索”两个区间，中间的 `**` 不高亮。
 
 | 命中情况 | 片段 | `highlights` |
 | --- | --- | --- |
 | 正文或标题 | 命中附近的文本 | 命中文字 |
 | 只在 `meta` | 该键所在的原始行，例如 `owner: 张三` | 仅“张三” |
-| 只在 `path` | 第一个产生布局行的块的开头 | 空数组 |
+| 只在 `path` | 第一个产生布局行的块，从其首个文本段到该行末尾 | 空数组 |
 | 只在 `path`，且文档没有布局行 | 空串，区间为 `1:1` 到 `1:1` | 空数组 |
 
 client 打开命中时传入第一个 `highlights` 区间，没有高亮时不传位置，从头打开。
@@ -220,9 +238,25 @@ pub(crate) enum TargetPath {
     Rejected(ResolvedTarget),       // core type: Invalid, OutsideWorkspace, Internal
 }
 
+/// A link whose texts no longer depend on the `DocModel`.
+pub(crate) struct LinkSource {
+    /// Text of `DocLink.target`, including any fragment.
+    pub raw_target: String,
+    /// Text after `#`, before percent decoding.
+    pub anchor: Option<String>,
+    pub syntax: LinkSyntax,
+    pub source_span: SourceSpan,
+}
+
+/// Must be called with the `source_map` of the model that owns `link`.
+pub(crate) fn materialize_link(
+    source_map: &SourceMap,
+    link: &DocLink,
+) -> Result<LinkSource, SourceError>;
+
 pub(crate) fn resolve_target(
     source: &DocumentPath,
-    link: &DocLink,
+    link: &LinkSource,
 ) -> TargetPath;
 
 pub(crate) trait TargetEvidence {
@@ -234,10 +268,14 @@ pub(crate) trait TargetEvidence {
 
 pub(crate) fn classify_link(
     source: &DocumentPath,
-    link: &DocLink,
+    link: &LinkSource,
     evidence: &dyn TargetEvidence,
 ) -> DocumentLink;
 ```
+
+render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文本。`materialize_link` 用 render 的 `link_target_text` 解码转义与实体，并把区间换算为行列。它在两处调用：index 在 `extract` 中，此时仍持有模型；view 在投影可见链接时，使用本次请求的模型。索引线程此后只处理 `LinkSource`，不依赖模型的生命周期。
+
+`SourceError` 只会来自内部缺陷。发生时写错误日志，该处按没有链接处理，其余链接和文档照常显示与索引。
 
 `resolve_target` 只处理文本，不访问文件：
 
@@ -295,7 +333,7 @@ LIMIT :limit + 1 OFFSET :offset;
 - 文档不在清单中时返回 `document.not_found`。已在清单中但尚未索引时返回空列表，client 通过 `index.status` 的 `state` 与 `coverage` 判断结果是否完整。
 - 两者都返回 `total`。
 
-跳转到反链时，client 用 `Backlink.source` 和 `source_span` 请求 View，定位到引用所在行。
+跳转到反链时，client 用 `Backlink.source` 和 `source_span` 请求 View，定位到引用所在行。来源文档可能已经改动，核对方法见[定位的可靠程度](view.md#43-各类跳转)。
 
 ## 6 中文检索验证方案
 
