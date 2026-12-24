@@ -1,1 +1,50 @@
-//! Workspace discovery, locking, initialization, configuration and scanning (SV-02, SV-04, SV-14).
+//! Workspace discovery, locking, initialization, configuration and scanning.
+//!
+//! SV-14 adds the watcher, periodic scans and reloading of the configuration.
+
+mod anchor;
+#[cfg(test)]
+mod boundary_tests;
+mod catalog;
+mod changes;
+mod config;
+mod fs;
+mod git_rules;
+mod init;
+mod leftovers;
+mod lock;
+mod meta;
+mod open;
+mod path;
+mod read;
+#[cfg(all(test, unix))]
+mod replacement_tests;
+mod root;
+mod rules;
+mod scan;
+#[cfg(test)]
+mod scan_tests;
+mod server_file;
+mod service;
+mod state;
+#[cfg(test)]
+pub(crate) mod testing;
+#[cfg(test)]
+mod tests;
+
+use crate::dispatch::CommandBody;
+
+pub(crate) use anchor::Anchor;
+pub(crate) use catalog::Listing;
+pub(crate) use config::ConfigStore;
+pub(crate) use lock::WorkspaceLock;
+pub(crate) use open::{Host, OpenedWorkspace, initialize, open};
+pub(crate) use server_file::{ServerFile, ServerState};
+pub(crate) use service::{SharedState, service, start};
+
+/// Compares the whole workspace with the published state again.
+pub(crate) struct Reconcile;
+
+impl CommandBody for Reconcile {
+    const NAME: &'static str = "workspace.reconcile";
+}

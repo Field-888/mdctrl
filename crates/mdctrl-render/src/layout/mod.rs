@@ -1,8 +1,12 @@
 //! Terminal layout for one width.
 
+mod builder;
+mod diagnostic;
 mod media;
 mod model;
 mod source_index;
+mod text;
+mod width;
 
 use crate::doc_model::{BlockId, DocModel};
 use crate::source::SourceError;
@@ -39,25 +43,5 @@ pub fn layout(
     width: u32,
     media: &MediaMetrics,
 ) -> Result<DocLayout, LayoutError> {
-    if width == 0 {
-        return Err(LayoutError::ZeroWidth);
-    }
-    // Placeholder (FD-10): only documents without blocks are laid out, so `media` has no effect.
-    // Any block is rejected so that no content is lost silently.
-    let _ = media;
-    let footnote_blocks = doc_model.footnotes.iter().flat_map(|note| &note.blocks);
-    if let Some(block) = doc_model.blocks.iter().chain(footnote_blocks).next() {
-        return Err(LayoutError::InvalidBlockTree { block: block.id });
-    }
-    Ok(DocLayout {
-        width,
-        lines: Vec::new(),
-        total_lines: 0,
-        diagnostics: Vec::new(),
-        source_index: SourceIndex {
-            line_starts: Vec::new(),
-            line_spans: Vec::new(),
-            span_lines: vec![None; doc_model.source_map.line_count() as usize],
-        },
-    })
+    builder::build(doc_model, width, media)
 }

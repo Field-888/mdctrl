@@ -1,6 +1,6 @@
 # MVP1 server 阶段设计
 
-> 文档状态：评审中 · 最后复核：2026-12-23
+> 文档状态：评审中 · 最后复核：2026-12-24
 
 > 在 MVP1 中实现 embedded server 的工作区、文档、视图、历史与索引，为“找—读—跳转”提供数据和状态。
 
@@ -167,12 +167,12 @@ crates/mdctrl-server/src/
 
 基础依赖按模块分批引入，复用 workspace 统一管理的版本和 feature。`libsimple` 先在 SV-09 的独立工程中验证，记录干净环境构建、离线运行、召回、构建耗时与二进制增量。验证失败时按[回退方案](search-links.md#64-回退)评估 `trigram` 与短查询扫描。
 
-下表记录 server 的选型。新增依赖及公共配置变更仍按 [AGENTS.md](../../../../AGENTS.md) 取得人工确认。版本与许可证于 2026-12-20 查自 crates.io。[SV-09 本地初测](search-links.md#6-中文检索验证方案)在独立工程中完成，接入 workspace 时仍需在相同工具链和 release 配置下复测构建时间和二进制体积。
+下表记录 server 的选型。新增依赖及公共配置变更仍按 [AGENTS.md](../../../../AGENTS.md) 取得人工确认。版本与许可证于 2026-12-20 查自 crates.io。[SV-09](search-links.md#6-中文检索验证方案) 已在独立工程中通过，接入 workspace 时仍需在相同工具链和 release 配置下复测构建时间和二进制体积。
 
 | 依赖 | 用途与模块 | 建议版本与 features | 许可证 | 构建与平台 | 替代方案 | 引入顺序 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `rusqlite` | history 与 index 的 SQLite | `0.44`，`bundled` | MIT | 需要 C 编译器。静态编译 SQLite，避免系统库版本差异 | 系统 SQLite，无法保证 FTS5 | 基础依赖 |
-| `libsimple` | 中文分词，index | `0.10.3`，`default-features = false` | MIT | 构建脚本调用 `patch`、`cmake`、`make` 和 C++14 编译器，Windows 需要另备工具。要求 `rusqlite <=0.44` | FTS5 `trigram`，见第 7 节 | SV-09 通过且获人工批准后引入 |
+| `libsimple` | 中文分词，index | `0.10.3`，`default-features = false` | MIT | 构建脚本调用 `patch`、`cmake`、`make` 和 C++14 编译器，Windows 需要另备工具。要求 `rusqlite <=0.44`。运行时依赖 `libstdc++` 与 `libgcc_s` | FTS5 `trigram`，见第 7 节 | 已于 2026-12-24 批准，随 SV-10 引入 |
 | `notify` | 文件监听，workspace | `8.2` | CC0-1.0 | 纯 Rust 绑定系统接口。`9.0` 于 2026-12-19 发布，本阶段不采用 | 仅轮询 | 基础依赖 |
 | `ignore` | 扫描与忽略规则，workspace | `0.4` | Unlicense OR MIT | 纯 Rust | 自行实现 gitignore，成本高 | 基础依赖 |
 | `toml` | 读取配置，workspace | `1.2` | MIT OR Apache-2.0 | 纯 Rust | 无 | 基础依赖 |

@@ -288,3 +288,126 @@ impl PrimitiveRegistry {
         self.entries.values().cloned().collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::{Access, Execution, PrimitiveKind, Principal, ProtocolVersion};
+
+    fn descriptor(id: &str, kind: PrimitiveKind, access: Option<Access>) -> PrimitiveDescriptor {
+        PrimitiveDescriptor {
+            id: PrimitiveId::new(id).unwrap(),
+            kind,
+            access,
+            execution: Execution::Unary,
+            input: None,
+            output: None,
+            errors: Vec::new(),
+            events: Vec::new(),
+            policy: Policy {
+                principals: vec![Principal::User],
+                capabilities: Vec::new(),
+                approval: ApprovalPolicy::None,
+                ownership: OwnershipPolicy::None,
+            },
+            limits: Vec::new(),
+            since: ProtocolVersion::CURRENT,
+            deprecated: None,
+        }
+    }
+
+    fn service(id: &str) -> PrimitiveDescriptor {
+        descriptor(id, PrimitiveKind::Service, Some(Access::Read))
+    }
+
+    fn control(id: &str) -> PrimitiveDescriptor {
+        descriptor(id, PrimitiveKind::Control, None)
+    }
+
+    #[test]
+    fn descriptor_validation_enforces_namespace_access_and_policies() {
+        assert!(service("document.view").validate().is_ok());
+        assert!(control("runtime.ping").validate().is_ok());
+
+        let mut invalid = control("document.view");
+        assert!(invalid.validate().is_err());
+        invalid = service("runtime.ping");
+        assert!(invalid.validate().is_err());
+        invalid = service("document.view");
+        invalid.access = None;
+        assert!(invalid.validate().is_err());
+        invalid = control("runtime.ping");
+        invalid.access = Some(Access::Read);
+        assert!(invalid.validate().is_err());
+        invalid = control("runtime.ping");
+        invalid.execution = Execution::Job;
+        assert!(invalid.validate().is_err());
+        invalid = service("document.view");
+        invalid.policy.principals.clear();
+        assert!(invalid.validate().is_err());
+        invalid = service("document.view");
+        invalid
+            .policy
+            .capabilities
+            .push(CapabilityId::new("workspace.read").unwrap());
+        invalid
+            .policy
+            .capabilities
+            .push(CapabilityId::new("workspace.read").unwrap());
+        assert!(invalid.validate().is_err());
+        invalid = service("document.view");
+        invalid.errors.push(crate::base::error::INVALID_MESSAGE);
+        invalid.errors.push(crate::base::error::INVALID_MESSAGE);
+        assert!(invalid.validate().is_err());
+        invalid = service("document.view");
+        invalid
+            .events
+            .push(EventTopic::new("document.changed").unwrap());
+        invalid
+            .events
+            .push(EventTopic::new("document.changed").unwrap());
+        assert!(invalid.validate().is_err());
+        invalid = service("document.view");
+        invalid.limits.push(LimitKind::ViewLines);
+        invalid.limits.push(LimitKind::ViewLines);
+        assert!(invalid.validate().is_err());
+        invalid = service("document.view");
+        invalid.policy.principals.push(Principal::User);
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn registry_registers_orders_and_removes_descriptors() {
+        let mut registry = PrimitiveRegistry::new();
+        assert_eq!(registry.descriptors().count(), 0);
+        registry.register(service("document.view")).unwrap();
+        registry.register(service("document.list")).unwrap();
+        registry.register(control("runtime.ping")).unwrap();
+        let ids: Vec<_> = registry
+            .descriptors()
+            .map(|descriptor| descriptor.id.as_ref())
+            .collect();
+        assert_eq!(ids, ["document.list", "document.view", "runtime.ping"]);
+        assert_eq!(registry.catalog().len(), 3);
+        assert!(
+            registry
+                .get(&PrimitiveId::new("document.list").unwrap())
+                .is_some()
+        );
+        assert!(registry.register(service("document.list")).is_err());
+        let before = registry.catalog().len();
+        assert!(registry.register(service("runtime.ping")).is_err());
+        assert_eq!(registry.catalog().len(), before);
+        assert!(
+            registry
+                .unregister(&PrimitiveId::new("document.list").unwrap())
+                .is_some()
+        );
+        assert!(
+            registry
+                .unregister(&PrimitiveId::new("document.list").unwrap())
+                .is_none()
+        );
+        assert_eq!(registry.catalog().len(), 2);
+    }
+}

@@ -269,3 +269,154 @@ primitives! {
         limits: &[],
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::{Access, Execution, Principal, ProtocolVersion};
+    use crate::error::Validate;
+    use crate::ids::ErrorCode;
+
+    fn timestamp(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis).unwrap()
+    }
+
+    #[test]
+    fn workspace_payloads_round_trip_and_skip_absent_fields() {
+        let status = WorkspaceStatus {
+            workspace_id: WorkspaceId::new("w-1").unwrap(),
+            schema_version: WorkspaceSchemaVersion(1),
+            state: WorkspaceState::Ready,
+            display_name: "项目".to_owned(),
+            config_summary: ConfigSummary {
+                sections: vec!["workspace".to_owned(), "index".to_owned()],
+                warnings: vec![
+                    ConfigWarning {
+                        layer: ConfigLayerKind::Local,
+                        key_path: "future.key".to_owned(),
+                        kind: ConfigWarningKind::UnknownKey,
+                        message: None,
+                    },
+                    ConfigWarning {
+                        layer: ConfigLayerKind::Shared,
+                        key_path: String::new(),
+                        kind: ConfigWarningKind::ReloadFailed,
+                        message: Some("parse error".to_owned()),
+                    },
+                ],
+            },
+            scan_summary: ScanSummary {
+                state: ScanState::Incomplete,
+                complete: false,
+                documents: 3,
+                failed_regions: vec![ScanFailedRegion {
+                    path: DocumentPath::new("docs/private.md").unwrap(),
+                    reason: CoverageReason::PermissionDenied,
+                }],
+                updated_at: timestamp(5),
+            },
+            lock: Some(LockInfo {
+                pid: 42,
+                mode: LockMode::Embedded,
+                started_at: timestamp(1),
+                protocol_version: ProtocolVersion::CURRENT,
+            }),
+        };
+        let encoded = serde_json::to_string(&status).unwrap();
+        let decoded: WorkspaceStatus = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, status);
+        assert!(encoded.contains(r#""display_name":"项目""#));
+        let warning = serde_json::to_value(&status.config_summary.warnings[0]).unwrap();
+        assert!(!warning.as_object().unwrap().contains_key("message"));
+        let warning = serde_json::to_value(&status.config_summary.warnings[1]).unwrap();
+        assert_eq!(warning["message"], "parse error");
+
+        let no_lock = WorkspaceStatus {
+            lock: None,
+            ..status
+        };
+        let encoded = serde_json::to_string(&no_lock).unwrap();
+        assert!(!encoded.contains("\"lock\""));
+        assert_eq!(
+            serde_json::from_str::<WorkspaceStatus>(&encoded).unwrap(),
+            no_lock
+        );
+
+        let request = WorkspaceStatusRequest {};
+        assert_eq!(serde_json::to_string(&request).unwrap(), "{}");
+        assert!(request.validate().is_ok());
+    }
+
+    #[test]
+    fn workspace_events_and_constants_follow_contract() {
+        let config = WorkspaceConfigChangedEvent {
+            layer: ConfigLayerKind::Shared,
+            sections: vec!["index".to_owned()],
+            changed_paths: vec!["index.pinyin".to_owned()],
+            effective_at: timestamp(9),
+        };
+        let encoded = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkspaceConfigChangedEvent>(&encoded).unwrap(),
+            config
+        );
+
+        let scan = WorkspaceScanUpdatedEvent {
+            complete: true,
+            documents: 2,
+            failed_regions: Vec::new(),
+            updated_at: timestamp(10),
+        };
+        let encoded = serde_json::to_string(&scan).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkspaceScanUpdatedEvent>(&encoded).unwrap(),
+            scan
+        );
+
+        for code in [
+            errors::NOT_FOUND,
+            errors::NOT_INITIALIZED,
+            errors::LOCKED,
+            errors::CONFIG_INVALID,
+            errors::CONFIG_CONFLICT,
+            errors::CONFIG_FORBIDDEN,
+            errors::SCHEMA_UNSUPPORTED,
+            errors::SCHEMA_MIGRATION_FAILED,
+            errors::STATE_INVALID,
+            errors::NOT_WRITABLE,
+            errors::PATH_REJECTED,
+            errors::PERMISSION_DENIED,
+            errors::LIMIT_EXCEEDED,
+            errors::INTERNAL,
+        ] {
+            assert_eq!(ErrorCode::new(code.as_ref()).unwrap(), code);
+        }
+        assert_eq!(topics::CONFIG_CHANGED.as_ref(), "workspace.config_changed");
+        assert_eq!(topics::SCAN_UPDATED.as_ref(), "workspace.scan_updated");
+    }
+
+    #[test]
+    fn workspace_status_descriptor_is_read_only_and_complete() {
+        let descriptors = descriptors();
+        assert_eq!(descriptors.len(), 1);
+        let descriptor = descriptors[0];
+        assert_eq!(descriptor.id.as_ref(), "workspace.status");
+        assert_eq!(descriptor.kind, crate::base::PrimitiveKind::Service);
+        assert_eq!(descriptor.access, Some(Access::Read));
+        assert_eq!(descriptor.execution, Execution::Unary);
+        assert!(descriptor.input.is_none());
+        assert_eq!(
+            descriptor.output.as_ref().unwrap().as_ref(),
+            "WorkspaceStatus"
+        );
+        assert!(descriptor.validate().is_ok());
+        assert_eq!(descriptor.policy.principals, [Principal::User]);
+        assert!(descriptor.errors.contains(&errors::NOT_FOUND));
+        assert!(descriptor.errors.contains(&errors::LIMIT_EXCEEDED));
+        assert_eq!(
+            descriptor.events,
+            [topics::CONFIG_CHANGED, topics::SCAN_UPDATED]
+        );
+        assert!(descriptor.limits.is_empty());
+    }
+}

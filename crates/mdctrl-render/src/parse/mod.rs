@@ -1,6 +1,8 @@
 //! Markdown parsing.
 
+mod adapter;
 mod ast;
+mod diagnostic;
 mod options;
 
 use std::sync::Arc;
@@ -90,10 +92,6 @@ pub fn parse(source: Arc<str>, options: &ParseOptions) -> Result<ParseOutput, Pa
             limit,
         });
     }
-    SourceMap::new(source)?;
-    // Placeholder (FD-08): the comrak adapter is not connected.
-    Err(ParseError::ParserFailure {
-        message: "markdown parsing is not implemented".to_owned(),
-        span: None,
-    })
+    let source_map = Arc::new(SourceMap::new(Arc::clone(&source))?);
+    adapter::parse(source, source_map, options)
 }

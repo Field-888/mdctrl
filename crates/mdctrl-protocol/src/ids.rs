@@ -307,11 +307,31 @@ mod tests {
         for invalid in ["", ".a", "a.", "a..b", "A.b", "a b"] {
             assert!(PrimitiveId::new(invalid).is_err(), "{invalid}");
         }
+        assert_eq!(
+            EventTopic::new("index.updated").unwrap().as_ref(),
+            "index.updated"
+        );
+        assert!(EventTopic::new("index..updated").is_err());
         assert!(ErrorCode::new("internal").is_ok());
+        assert!(ErrorCode::new("history.node_not_found").is_ok());
         assert!(ErrorCode::new("other").is_err());
         assert!(ErrorCode::new("a.b.c").is_err());
+        assert!(ErrorCode::new("history.node-not-found").is_err());
         assert!(CapabilityId::new("workspace.read").is_ok());
+        for invalid in [
+            "workspace",
+            "workspace.read.extra",
+            "workspace.read-now",
+            "Workspace.read",
+        ] {
+            assert!(CapabilityId::new(invalid).is_err(), "{invalid}");
+        }
         assert!(StyleToken::new("future_token").is_ok());
         assert!(StyleToken::new("a\n").is_err());
+        assert!(StyleToken::new("").is_err());
+        assert!(BlockId::new("块-1").is_ok());
+        assert!(BlockId::new("").is_err());
+        assert!(serde_json::from_str::<CapabilityId>(r#""workspace.read""#).is_ok());
+        assert!(serde_json::from_str::<CapabilityId>(r#""workspace.read.extra""#).is_err());
     }
 }

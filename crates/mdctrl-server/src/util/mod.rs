@@ -1,7 +1,17 @@
 //! Small helpers without domain knowledge.
-//!
-//! SV-01 adds the injectable clock. SV-02 adds atomic file replacement.
 
+mod atomic;
+mod clock;
+mod hash;
 mod ids;
+#[cfg(test)]
+pub(crate) mod testing;
 
+#[cfg(test)]
+pub(crate) use atomic::create_with;
+pub(crate) use atomic::{Fallback, create_file, replace_file};
+#[cfg(test)]
+pub(crate) use clock::ManualClock;
+pub(crate) use clock::{Clock, SystemClock, to_timestamp};
+pub(crate) use hash::{fingerprint, sha256_hex};
 pub(crate) use ids::IdSource;

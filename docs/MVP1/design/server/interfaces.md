@@ -193,7 +193,7 @@ impl TransportHandle {
 }
 ```
 
-`start` 失败时由 transport 回收自己的资源，再由 `StartupGuard` 回收其余部分。`stop` 之后 client 端只会得到 `Disconnected`。
+`start` 失败时由 transport 回收自己的资源，再由装配中的 `ServerHandle` 在丢弃时回收其余部分。`stop` 之后 client 端只会得到 `Disconnected`。
 
 涉及时间的四种上限互不替代：
 
