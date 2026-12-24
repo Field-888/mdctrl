@@ -19,25 +19,83 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Creates `path`. Fails with [`io::ErrorKind::AlreadyExists`] and changes nothing if any entry
 /// with that name exists, also when it appears during the call.
+///
+/// The file appears with its whole content. On a file system without hard links it is empty for a
+/// moment, and stays empty when the process is interrupted then. It never has a part of the
+/// content.
 pub(crate) fn create_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    create_with(path, bytes, |from, to| fs::hard_link(from, to), &|| {})
+}
+
+/// [`create_file`] with a replaceable link operation. `step` is called whenever the names or
+/// contents on disk have changed, so that a test can look at the state of an interruption.
+fn create_with(
+    path: &Path,
+    bytes: &[u8],
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    step: &dyn Fn(),
+) -> io::Result<()> {
     let temporary = TemporaryFile::write(temporary_path(path)?, bytes)?;
-    match fs::hard_link(&temporary.0, path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
-        // Some file systems have no hard links.
-        Err(_) => create_directly(path, bytes)?,
+    step();
+    match link(&temporary.0, path) {
+        Ok(()) => {
+            step();
+            drop(temporary);
+        }
+        Err(error) if has_no_hard_links(&error) => place_reserved(temporary, path, step)?,
+        Err(error) => return Err(error),
     }
-    drop(temporary);
+    step();
     sync_directory(path);
     Ok(())
 }
 
-/// Not atomic for readers, but never overwrites. A partial file of this call is removed.
-fn create_directly(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    write_and_sync(file, bytes).inspect_err(|_| {
-        let _ = fs::remove_file(path);
-    })
+/// Recognizes a file system that cannot link. FAT reports a missing permission, and the right to
+/// create files in the directory was proven by the temporary file.
+fn has_no_hard_links(error: &io::Error) -> bool {
+    const NOT_SUPPORTED_ON_LINUX: i32 = 95;
+    const INVALID_FUNCTION_ON_WINDOWS: i32 = 1;
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported | io::ErrorKind::TooManyLinks
+    ) || match error.raw_os_error() {
+        Some(NOT_SUPPORTED_ON_LINUX) => cfg!(target_os = "linux"),
+        Some(INVALID_FUNCTION_ON_WINDOWS) => cfg!(windows),
+        _ => false,
+    }
+}
+
+/// Reserves the name with an empty file and then replaces that file with the complete one.
+///
+/// Another program that puts its own file there meanwhile keeps it. Only a write into the reserved
+/// file between the last check and the replacement would be lost.
+fn place_reserved(temporary: TemporaryFile, path: &Path, step: &dyn Fn()) -> io::Result<()> {
+    let reserved = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let reserved = reserved.metadata()?;
+    step();
+    if !is_untouched(path, &reserved)? {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(&temporary.0, path).inspect_err(|_| {
+        if is_untouched(path, &reserved).unwrap_or_default() {
+            let _ = fs::remove_file(path);
+        }
+    })?;
+    temporary.forget();
+    Ok(())
+}
+
+/// Returns whether `path` is still the empty file that was reserved.
+fn is_untouched(path: &Path, reserved: &fs::Metadata) -> io::Result<bool> {
+    let found = fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let is_same = {
+        use std::os::unix::fs::MetadataExt;
+        (found.dev(), found.ino()) == (reserved.dev(), reserved.ino())
+    };
+    #[cfg(not(unix))]
+    let is_same = found.created().ok() == reserved.created().ok();
+    Ok(is_same && found.is_file() && found.len() == 0)
 }
 
 fn write_and_sync(mut file: File, bytes: &[u8]) -> io::Result<()> {
@@ -124,13 +182,79 @@ mod tests {
         assert_eq!(fs::read(target.join("child")).unwrap(), b"x");
     }
 
+    fn without_links(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Whatever moment an interruption hits, the target is missing, complete, or empty where hard
+    /// links do not exist.
     #[test]
-    fn direct_creation_never_overwrites() {
+    fn an_interruption_never_leaves_a_part_of_the_content() {
+        for has_links in [true, false] {
+            let directory = TempDir::new();
+            let path = directory.path().join("a");
+            let states = std::cell::RefCell::new(Vec::new());
+            let look = || states.borrow_mut().push(fs::read(&path).ok());
+            let link = |from: &Path, to: &Path| {
+                if has_links {
+                    fs::hard_link(from, to)
+                } else {
+                    without_links(from, to)
+                }
+            };
+            create_with(&path, b"content", link, &look).unwrap();
+            let (missing, complete) = (None, Some(b"content".to_vec()));
+            let between = if has_links {
+                complete.clone()
+            } else {
+                Some(Vec::new())
+            };
+            assert_eq!(states.take(), [missing, between, complete]);
+            assert_eq!(directory.names(), ["a"]);
+        }
+    }
+
+    #[test]
+    fn creation_without_hard_links_never_overwrites() {
         let directory = TempDir::new();
         let path = directory.path().join("a");
-        create_directly(&path, b"one").unwrap();
-        assert!(create_directly(&path, b"two").is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"one");
+        fs::write(&path, b"mine").unwrap();
+        let error = create_with(&path, b"new", without_links, &|| {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+
+        // Another program writes into the reserved file, or puts its own file there.
+        for replaces in [false, true] {
+            fs::remove_file(&path).unwrap();
+            let intrude = || {
+                if fs::read(&path).is_ok_and(|content| content.is_empty()) {
+                    if replaces {
+                        fs::rename(directory.write("other", b"theirs"), &path).unwrap();
+                    } else {
+                        fs::write(&path, b"theirs").unwrap();
+                    }
+                }
+            };
+            let error = create_with(&path, b"new", without_links, &intrude).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&path).unwrap(), b"theirs");
+            assert_eq!(directory.names(), ["a"]);
+        }
+    }
+
+    #[test]
+    fn other_link_failures_are_reported_and_leave_nothing() {
+        let directory = TempDir::new();
+        let path = directory.path().join("a");
+        for kind in [
+            io::ErrorKind::StorageFull,
+            io::ErrorKind::ReadOnlyFilesystem,
+        ] {
+            let fail = |_: &Path, _: &Path| Err(kind.into());
+            let error = create_with(&path, b"new", fail, &|| {}).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(directory.names(), [""; 0]);
+        }
     }
 
     #[test]
