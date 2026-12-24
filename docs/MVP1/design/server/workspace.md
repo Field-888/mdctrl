@@ -401,8 +401,14 @@ pub(crate) struct ResolvedPath {
 
 impl WorkspaceHandle {
     pub(crate) fn resolve(&self, path: &DocumentPath) -> Result<ResolvedPath, ErrorReport>;
-    /// Runs the boundary check itself, before and after opening the file.
-    pub(crate) fn read(&self, path: &DocumentPath, clock: &dyn Clock) -> (ReadOutcome, Timestamp);
+    /// Runs the boundary check itself, before and after opening the file. `space` limits the memory
+    /// for the content.
+    pub(crate) fn read(
+        &self,
+        path: &DocumentPath,
+        space: u64,
+        clock: &dyn Clock,
+    ) -> (ReadOutcome, Timestamp);
 }
 ```
 
@@ -591,9 +597,9 @@ pub(crate) trait Fs: Send + Sync {
     fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>>;
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     fn create_dir(&self, path: &Path) -> io::Result<()>;
-    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn create_exclusive(&self, path: &Path, bytes: &[u8], fallback: Fallback) -> io::Result<()>;
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
-    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 }
 ```

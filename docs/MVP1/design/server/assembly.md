@@ -609,7 +609,7 @@ sequenceDiagram
 | --- | --- |
 | client 关闭或被丢弃 | transport 调用 `close_session`，该会话的请求与 Job 取消。server 不进入排空，自动任务继续，锁保留到 `shutdown` |
 | 没有先关闭 client 就调用 `shutdown` | transport 停止接入并发送 `runtime.session_closing`，会话随排空结束。之后再关闭 client 直接返回成功 |
-| 启动中途失败 | `StartupGuard` 逆序回收并释放锁，不产生 `ServerHandle` 与 `EmbeddedClient` |
+| 启动中途失败 | 每个资源一经建立就交给内部的 `ServerHandle`。丢弃它即执行同样的关闭流程，逆序回收并释放锁，调用方得不到 `ServerHandle` 与 `EmbeddedClient` |
 | CLI 提前返回或 panic | `ServerHandle::drop` 执行同样的关闭流程，锁按上表处理 |
 | 分派线程异常退出 | 调用方从通道断开得知。`shutdown` 等待其余线程停止，再按上表处理锁 |
 | 进程被终止 | 操作系统释放锁，下次启动按各库的恢复规则处理 |

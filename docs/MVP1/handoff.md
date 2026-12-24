@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | 复核 SV-01 的契约，然后做 SV-02，实现工作区锁与初始化 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01 至 SV-04 已实现，接着做 SV-05，实现观察与解析 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2，实现握手、请求表与取消 |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -35,18 +35,20 @@
 | FC-01、FC-02 | `protocol/src/runtime/`、`domain/`、`base/error.rs` | 实现 | `cli/src/tui_backend.rs`、`tui/src/backend.rs` |
 | FC-03、FC-04、FC-06 | `protocol/src/domain/view.rs`、`base/range.rs`、`domain/search.rs` | 类型已实现，尚无栅格化与跳转 | 消费方测试尚未覆盖 |
 | FC-05、FC-07 | 无 | 未实现，属 FD-10 与 clients 4、5 | 尚未覆盖 |
-| SC-01 | `server/src/assembly/start.rs`、`options.rs` | 签名 | `server/tests/public_api.rs`、`cli/tests/public_contract.rs` |
-| SC-02、SC-03 | 同上，目录在 `catalog.rs` | 签名，两种目录已实现 | 同上，`server/src/assembly/catalog.rs` |
-| SC-04、SX-08 | `server/src/assembly/shutdown.rs`、`transport/mod.rs` | 部分，只停止 transport，无线程与锁 | `shutdown.rs`、`transport/tests.rs` |
+| SC-01 | `server/src/assembly/start.rs`、`options.rs`，`workspace/` | 实现 | `server/tests/public_api.rs`、`cli/tests/public_contract.rs`、`server/src/workspace/tests.rs` |
+| SC-02、SC-03 | `server/src/assembly/start.rs`，目录在 `catalog.rs` | 部分，启动流程与两种目录已实现，公共入口仍返回 `internal`，见第 3 节 | `server/tests/public_api.rs`、`server/src/assembly/workspace_tests.rs`、`catalog.rs` |
+| SC-04、SX-08 | `server/src/assembly/shutdown.rs`、`transport/mod.rs` | 实现，包括线程、`server.json` 与工作区锁 | `server/src/assembly/tests.rs`、`workspace_tests.rs`、`transport/tests.rs` |
 | SC-05 | `server/src/transport/` | 部分，关闭与排空已实现，握手未实现 | `transport/tests.rs` |
 | SC-06、SC-07、SC-09 | `server/src/transport/embedded.rs` | 签名 | `transport/tests.rs`、`cli/tests/public_contract.rs` |
 | SC-08、SX-04 | `server/src/policy/mod.rs` | 实现，等待会话调用 | 同文件 |
 | SC-10 | `server/src/dispatch/error.rs` | 实现 | 同文件 |
-| SC-11～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
+| SC-11 | `server/src/workspace/service.rs` | 实现，历史与索引的警告随对应任务加入 | `server/src/assembly/workspace_tests.rs` |
+| SC-12 | `server/src/document/` | 部分，标题与标签见 SV-05 | 同上 |
+| SC-13～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore` |
-| SX-02 | `server/src/dispatch/core.rs`、`context.rs` | 入队、拒绝与回复守卫已实现，无分派线程 | 同上 |
-| SX-03 | 描述符目录在 `assembly/catalog.rs` | 部分，路由与 Bus 注册核对未实现 | `catalog.rs` 只覆盖目录 |
+| SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，等待会话调用 | 同上，`server/src/assembly/tests.rs` |
+| SX-03 | `server/src/assembly/catalog.rs`、`route.rs` | 实现 | `server/src/assembly/catalog.rs`、`tests.rs` |
 | SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 契约已定义，会话侧未实现 | `transport/tests.rs`，用记录器 |
 
 `Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，只用脚本化会话测试过。
@@ -55,7 +57,7 @@
 
 ## 3 临时实现
 
-代码中用 `Placeholder` 标出：
+除 `start_embedded` 外，代码中用 `Placeholder` 标出：
 
 | 位置 | 当前行为 | 替换任务 |
 | --- | --- | --- |
@@ -64,7 +66,7 @@
 | `render/src/parse/mod.rs` | 检查大小与源码后返回 `ParserFailure` | FD-08 |
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
 | `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
-| `server/src/assembly/start.rs` | `init_workspace` 与 `start_embedded` 返回 `internal`，不访问文件，不启动线程 | SV-02、SV-03 |
+| `server/src/assembly/start.rs` | 目录中的原语全部有实现之前，`start_embedded` 返回 `internal`，不访问文件，不启动线程 | `Full` 到 SV-16，`Inspect` 到 SV-10 |
 | `server/src/transport/embedded.rs` | `hello` 返回 `InvalidState`，其余请求返回 `runtime.handshake_required` | clients 2、3 |
 | `server/src/transport/endpoint.rs` | 没有订阅，事件全部丢弃 | clients 3 |
 | `tui/src/app.rs` | 除中断外返回 `TuiError::Terminal` | clients 5 |
@@ -81,7 +83,6 @@
 
 由各方向补充：
 
-- SV-03：`Route`、`ProtocolQuery`、`QueryOutput`，`CoreMessage` 的工作线程与关闭消息，以及路由核对。
 - clients 5：`TerminalIo` 目前只有进入、恢复与尺寸，输入与绘制方法随终端依赖一起加入。`ThemeName` 暂为 `Light` 与 `Dark`。
 - clients 4：server 不导出 `ErrorReport`，CLI 不能在函数签名中写出它，须在 `map_err` 中直接调用 `report_to_error_info`。
 
@@ -94,5 +95,8 @@
 | `serde` 1 | 协议类型序列化 | MIT OR Apache-2.0 |
 | `serde_json` 1 | JSON codec | MIT OR Apache-2.0 |
 | `thiserror` 2 | 库错误类型 | MIT OR Apache-2.0 |
+| `ignore` 0.4 | 扫描目录与匹配忽略规则 | Unlicense OR MIT |
+| `sha2` 0.11 | 内容指纹与 WorkspaceId | MIT OR Apache-2.0 |
+| `toml` 1.2 | 读取配置与 `meta.toml` | MIT OR Apache-2.0 |
 
 对二进制体积的影响尚未测量。其余已批准的依赖由使用它们的任务加入，见 [interfaces.md 第 8.2 节](interfaces.md#82-接口与依赖决策)。
