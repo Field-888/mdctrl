@@ -31,7 +31,9 @@ src/workspace/
   state.rs        分派线程上的扫描状态、差分与读取队列
   root.rs         根发现与标记读取
   lock.rs         WorkspaceLock
+  anchor.rs       根、.mdctrl/ 与锁文件的身份核对
   init.rs         初始化与补全
+  leftovers.rs    中断写入留下的临时文件
   meta.rs         meta.toml 的读写
   server_file.rs  server.json
   config.rs       配置层读取、热加载
@@ -39,7 +41,8 @@ src/workspace/
   path.rs         WorkspaceHandle、ResolvedPath、边界校验、缺失确认
   read.rs         受控读取
   link_target.rs  链接目标解析，供 view 与 index 共用（SV-06）
-  rules.rs        include、exclude、忽略规则、硬排除
+  rules.rs        include、exclude、硬排除与遍历过滤
+  git_rules.rs    Git 忽略规则的读取与匹配
   scan.rs         扫描线程上的枚举与缺失说明
   watch.rs        监听线程与提示合并（SV-14）
   catalog.rs      已发布清单与扫描摘要
@@ -212,9 +215,17 @@ core 目前还不能映射配置分区，会拒绝任何条目，包括模板中
 | 符号链接 | 默认跳过。开启 `follow_symlinks` 后，真实目标必须位于根内，且不在硬排除目录和嵌套根中。循环目录和不合要求的目标跳过，日志只记数量，不记名称 |
 | 隐藏文件 | 不特殊处理，由规则决定 |
 
-枚举使用 `ignore` 的单线程 `WalkBuilder`，关闭默认过滤后逐项开启。根位于 Git 仓库内时使用 `require_git(true)` 与 `parents(true)`，上级目录的规则只读到仓库根为止。不在仓库内时使用 `require_git(false)` 与 `parents(false)`，只看工作区内的 `.gitignore`。硬排除和嵌套根在 `filter_entry` 中判断，因此不会进入这些目录。
+枚举使用 `ignore` 的单线程 `WalkBuilder`，默认过滤全部关闭。硬排除、嵌套根和 Git 忽略都在 `filter_entry` 中判断，因此不会进入这些目录。
 
-`include` 与 `exclude` 的 glob 总是从根开始匹配，`!` 与 `#` 没有特殊含义，空 glob 或语法错误返回 `workspace.config_invalid`。`resolve` 判断“符合当前扫描规则”时运行同一个遍历，只进入通向目标的目录，因此清单中有的文件恰好就是能按路径打开的文件。
+Git 规则由 `git_rules.rs` 读取，语法仍交给 `ignore` 的 `Gitignore`。不使用遍历自带的读取，因为它会打开直到文件系统根的每一级 `.gitignore`，不限制大小，遇到管道会一直等待。读取范围和方式如下：
+
+- 根位于 Git 仓库内时，从仓库根读到当前目录；否则只读工作区内的规则文件。仓库以外的上级目录从不打开。
+- 只打开普通文件，每个最多读取 1 MiB 加 `init` 可追加的一行。作为符号链接的 `.gitignore` 与 Git 一样不生效。
+- 各级 `.gitignore` 由内到外匹配，都没有结论时再看 `.git/info/exclude`。嵌套仓库不继承外层仓库的规则。
+- worktree 与子模块的 `.git` 是文件，按其中的 `gitdir:` 和 `commondir` 找到共用的 `info/exclude`。
+- 编译结果按文件大小、修改时间与身份缓存，每次扫描开始时清空。
+
+`include` 与 `exclude` 的 glob 总是从根开始匹配，`!` 与 `#` 没有特殊含义，空 glob 或语法错误返回 `workspace.config_invalid`。`resolve` 判断“符合当前扫描规则”时运行同一个遍历，只进入通向目标的目录，因此清单中有的文件恰好就是能按路径打开的文件。读取前用同样的规则检查路径本身，不枚举目录，见 7.2 节。
 
 ### 5.2 枚举结果
 
@@ -253,7 +264,7 @@ pub(crate) struct Coverage {
 
 扫描线程每 256 项发送一批。无法转换成合法 `DocumentPath` 的文件名，例如非 UTF-8 或过长，跳过并记日志。目录枚举失败记为失败区域，原因为 `permission_denied` 或 `read_failed`，其他目录继续。
 
-`ignore` 会忽略打不开的规则文件和非 UTF-8 的规则行，因此枚举时另外检查每个目录的规则文件。打不开，或者注释以外的行不是 UTF-8 时，该目录记为 `rule_unavailable`，其中的文档照常列出。规则文件是管道或设备时不进入该目录，否则遍历会一直等待。影响整个工作区的规则无法求值时没有对应的目录，只置 `has_other_gap`，扫描同样为 `Incomplete`。
+规则文件打不开、超过大小上限，或者注释以外的行不是 UTF-8 时，该目录记为 `rule_unavailable`，能求值的规则仍然生效，其中的文档照常列出。规则文件是管道或设备时不打开它，也不进入该目录。影响整个工作区的规则无法求值时没有对应的目录，只置 `has_other_gap`，扫描同样为 `Incomplete`。
 
 枚举前后都检查根：标识与打开时相同，并且仍含 `.mdctrl/`。根被删除、替换，或挂载点变空时都不会被当作空工作区。
 
@@ -389,7 +400,7 @@ impl WorkspaceHandle {
 4. 实际文件名必须与请求逐字节一致。Windows 上 `docs/readme.md` 不能用来打开 `docs/README.md`，短文件名同样拒绝，避免同一文件产生两个文档身份。
 5. 必须符合当前扫描规则。
 
-第 1 到 3 步失败返回 `path.rejected`，第 4、5 步失败返回 `document.not_found`。错误中只出现可公开的相对路径。
+第 1 到 3 步失败，或文件有多个硬链接时返回 `path.rejected`，第 4、5 步失败返回 `document.not_found`。错误中只出现可公开的相对路径。
 
 文档读取与资源探测都要[核验文件身份和别名](../../../crates/mdctrl-server/workspace.md#实现验证)。按已打开的句柄检查文件身份和硬链接数，不能仅靠规范化路径判定。若存在多个硬链接，只有能确认全部别名均在允许范围内时才按各自路径处理。发现指向内部文件的别名或无法确认边界时返回 `path.rejected`，扫描跳过该项，资源探测不把它当作有效目标。
 
@@ -411,12 +422,18 @@ pub(crate) enum ReadOutcome {
     Unknown(CoverageReason),
     /// The opened file failed the identity or alias check.
     Rejected,
+    /// The rules leave the file out, so it is no document.
+    Excluded,
     /// The file kept changing while it was being read.
     Unstable,
 }
 ```
 
 读取时间在打开文件之前取得，因此之后的修改不会早于观察时间。打开前先确认目标是普通文件，避免在管道上等待。
+
+枚举与读取之间规则可能变化，所以打开前按当前规则再检查一次路径。被排除的文件不打开，得到 `Excluded` 并移出清单；规则文件无法打开时得到 `Unknown`。检查之后才发生的规则变化由下一次对账发现，SV-14 负责及时触发它。
+
+非 Unix 平台的标准库不提供硬链接数，因此无法证明文件没有别名，所有文档都会被跳过。MVP1 在 Ubuntu 24.04 上验收，其他平台需要先补充取得链接数的方法。
 
 1. 打开文件，从句柄取得元数据，完成第 7.1 节的身份复核后才读取内容。大小超过 8 MiB 时直接返回 `Unreadable`，原因为 `size_limit`。
 2. 读取全部字节，最多读上限加 1 字节，防止读取期间文件增长。

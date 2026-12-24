@@ -5,10 +5,9 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, Walk, WalkBuilder};
@@ -16,6 +15,7 @@ use mdctrl_core::{EffectiveConfig, ErrorReport, WorkspaceError};
 use mdctrl_protocol::{CoverageReason, DocumentPath};
 
 use super::fs::{Fs, FsKind, RealFs, probe};
+use super::git_rules::{GitRules, GitScope, RuleCache};
 use super::root::{LOCAL_DIR, SHARED_CONFIG, is_internal_name};
 
 /// Rules of one configuration.
@@ -25,6 +25,7 @@ pub(crate) struct ScanRules {
     exclude: Gitignore,
     include_ignored: bool,
     pub follow_symlinks: bool,
+    git_rules: Arc<RuleCache>,
 }
 
 /// Entry that the walk left out for a reason other than the rules.
@@ -34,21 +35,13 @@ pub(crate) enum Refused {
     Link,
     /// A directory that was not entered, because something about it could not be checked.
     Gap(PathBuf, CoverageReason),
+    /// A directory that was entered, although some of its Git rules are not known. The root stands
+    /// for the rules of the whole workspace.
+    Rules(PathBuf),
 }
 
 /// Refused entries, filled while the walk runs.
 pub(crate) type RefusedEntries = Arc<Mutex<Vec<Refused>>>;
-
-/// Whether the Git rules of a directory can be used.
-///
-/// The walk ignores rule files that it cannot open, so they are checked separately.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(super) enum GitRules {
-    Usable,
-    Unreadable,
-    /// A pipe or device. The walk would wait for it.
-    Blocking,
-}
 
 impl ScanRules {
     /// Compiles the rules. An invalid glob is a configuration error.
@@ -58,6 +51,7 @@ impl ScanRules {
             exclude: compile(root, &config.workspace.exclude, "workspace.exclude")?,
             include_ignored: config.index.include_ignored,
             follow_symlinks: config.workspace.follow_symlinks,
+            git_rules: Arc::default(),
         })
     }
 
@@ -87,9 +81,10 @@ impl ScanRules {
         only: Option<&BTreeSet<DocumentPath>>,
         refused: &RefusedEntries,
     ) -> Walk {
-        // Rules above the root belong to the workspace only if both are in the same repository.
-        let is_in_repository = root.ancestors().any(has_git);
-        let uses_git = self.uses_git() && self.git_rules_at_root(root) != GitRules::Blocking;
+        let scope = self.scope(root);
+        if scope.state() != GitRules::Usable {
+            lock(refused).push(Refused::Rules(root.to_path_buf()));
+        }
         let filter = Filter {
             root: root.to_path_buf(),
             only: only.map(|paths| {
@@ -101,67 +96,54 @@ impl ScanRules {
                 paths.flat_map(with_parents).collect()
             }),
             exclude: self.exclude.clone(),
-            uses_git,
+            scope: Mutex::new(scope),
             follow_symlinks: self.follow_symlinks,
             refused: Arc::clone(refused),
         };
         WalkBuilder::new(root)
+            // The filter applies the Git rules, so the walk opens no rule file.
             .standard_filters(false)
-            .git_ignore(uses_git)
-            .git_exclude(uses_git)
-            .require_git(is_in_repository)
-            .parents(uses_git && is_in_repository)
             .follow_links(self.follow_symlinks)
             .sort_by_file_name(Ord::cmp)
             .filter_entry(move |entry| filter.accepts(entry))
             .build()
     }
 
-    pub(super) fn uses_git(&self) -> bool {
-        !self.include_ignored
+    /// Decides about a single path as the walk does, without reading any directory.
+    ///
+    /// Links, nested workspaces and the names of the files are checked by the boundary check.
+    pub(super) fn lists(&self, root: &Path, path: &DocumentPath) -> Result<bool, CoverageReason> {
+        let file = root.join(path.as_str());
+        if !self.is_document(&file) {
+            return Ok(false);
+        }
+        let mut scope = self.scope(root);
+        let mut directory = root.to_path_buf();
+        let mut segments = path.segments().peekable();
+        while let Some(segment) = segments.next()
+            && segments.peek().is_some()
+        {
+            directory.push(segment);
+            if self.exclude.matched(&directory, true).is_ignore()
+                || scope.is_ignored(&directory, true)
+            {
+                return Ok(false);
+            }
+            if scope.enter(&directory) == GitRules::Blocking {
+                return Err(CoverageReason::RuleUnavailable);
+            }
+        }
+        Ok(!scope.is_ignored(&file, false))
     }
 
-    /// Checks the rule files that apply to the whole workspace.
-    pub(super) fn git_rules_at_root(&self, root: &Path) -> GitRules {
-        if !self.uses_git() {
-            return GitRules::Usable;
-        }
-        let height = root.ancestors().position(has_git).unwrap_or_default();
-        let directories = root.ancestors().take(height + 1);
-        directories.map(git_rules).max().unwrap_or(GitRules::Usable)
+    /// Reads all rule files again when they are needed next.
+    pub(super) fn forget_git_rules(&self) {
+        self.git_rules.clear();
     }
-}
 
-fn has_git(directory: &Path) -> bool {
-    directory.join(".git").symlink_metadata().is_ok()
-}
-
-pub(super) fn git_rules(directory: &Path) -> GitRules {
-    let check = |name: &str| {
-        let path = directory.join(name);
-        let content = match fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => return GitRules::Usable,
-            Ok(metadata) if !metadata.is_file() => return GitRules::Blocking,
-            Ok(_) => fs::read(&path),
-            Err(error) => Err(error),
-        };
-        // The walk also drops lines that are not UTF-8. In a comment that does no harm.
-        let is_lost = |line: &[u8]| !line.starts_with(b"#") && std::str::from_utf8(line).is_err();
-        match content {
-            Ok(bytes) if bytes.split(|byte| *byte == b'\n').any(is_lost) => GitRules::Unreadable,
-            Ok(_) => GitRules::Usable,
-            Err(error) if is_missing(&error) => GitRules::Usable,
-            Err(_) => GitRules::Unreadable,
-        }
-    };
-    check(".gitignore").max(check(".git/info/exclude"))
-}
-
-fn is_missing(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    )
+    fn scope(&self, root: &Path) -> GitScope {
+        GitScope::new(&self.git_rules, root, !self.include_ignored)
+    }
 }
 
 /// Reason of a gap in the coverage.
@@ -176,7 +158,7 @@ struct Filter {
     root: PathBuf,
     only: Option<BTreeSet<PathBuf>>,
     exclude: Gitignore,
-    uses_git: bool,
+    scope: Mutex<GitScope>,
     follow_symlinks: bool,
     refused: RefusedEntries,
 }
@@ -192,6 +174,10 @@ impl Filter {
         {
             return false;
         }
+        let is_directory = entry.file_type().is_some_and(|kind| kind.is_dir());
+        if lock(&self.scope).is_ignored(path, is_directory) {
+            return false;
+        }
         if entry.path_is_symlink() {
             // The reasons for links are reported only when the user asked to follow them.
             if !self.follow_symlinks {
@@ -202,7 +188,7 @@ impl Filter {
                 return false;
             }
         }
-        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+        if !is_directory {
             return true;
         }
         if self.exclude.matched(path, true).is_ignore() {
@@ -210,10 +196,14 @@ impl Filter {
         }
         let gap = match is_nested_root(&RealFs, path) {
             Ok(true) => return false,
-            Ok(false) if self.uses_git && git_rules(path) == GitRules::Blocking => {
-                CoverageReason::RuleUnavailable
-            }
-            Ok(false) => return true,
+            Ok(false) => match lock(&self.scope).enter(path) {
+                GitRules::Usable => return true,
+                GitRules::Unreadable => {
+                    self.refuse(Refused::Rules(path.to_path_buf()));
+                    return true;
+                }
+                GitRules::Blocking => CoverageReason::RuleUnavailable,
+            },
             Err(error) => gap_reason(&error),
         };
         self.refuse(Refused::Gap(path.to_path_buf(), gap));
@@ -221,9 +211,13 @@ impl Filter {
     }
 
     fn refuse(&self, entry: Refused) {
-        let mut refused = self.refused.lock().unwrap_or_else(PoisonError::into_inner);
-        refused.push(entry);
+        lock(&self.refused).push(entry);
     }
+}
+
+/// The protected values stay consistent even if a holder panicked.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Returns whether a directory below the root is a workspace of its own.

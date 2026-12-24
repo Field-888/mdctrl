@@ -47,6 +47,8 @@ pub(crate) enum ReadOutcome {
     Unknown(CoverageReason),
     /// The file must not be accessed under this path.
     Rejected,
+    /// The rules leave the file out, so it is no document.
+    Excluded,
     /// The file kept changing. Try again later.
     Unstable,
 }
@@ -73,6 +75,13 @@ impl WorkspaceHandle {
             Ok(resolved) => resolved,
             Err(refusal) => return self.explain(path, refusal),
         };
+        // The rules may have changed since the path was listed. Asked before the file is opened, so
+        // that the content of an ignored file is never read.
+        match self.rules.lists(&self.root, path) {
+            Ok(true) => {}
+            Ok(false) => return Ok(ReadOutcome::Excluded),
+            Err(reason) => return Ok(ReadOutcome::Unknown(reason)),
+        }
         let before_open = match self.fs.metadata(&resolved.real, false) {
             // Opening a pipe would block.
             Ok(metadata) if metadata.kind != FsKind::File => return Ok(ReadOutcome::Rejected),

@@ -8,6 +8,7 @@ mod boundary_tests;
 mod catalog;
 mod config;
 mod fs;
+mod git_rules;
 mod init;
 mod leftovers;
 mod lock;

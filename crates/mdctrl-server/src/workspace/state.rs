@@ -411,7 +411,7 @@ impl WorkspaceState {
             ReadOutcome::Missing if is_known => Observed::Deleted,
             // It came and went before anyone saw it.
             ReadOutcome::Missing => return,
-            ReadOutcome::Rejected => return self.forget(path),
+            ReadOutcome::Rejected | ReadOutcome::Excluded => return self.forget(path),
             ReadOutcome::Unstable => {
                 if self.unstable.is_empty() {
                     let at = self.clock.instant() + RETRY_PAUSE;

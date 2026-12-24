@@ -372,6 +372,31 @@ fn documents_that_the_walk_did_not_meet_are_explained() {
 
 // Reading.
 
+/// Requests, scans and background reads agree about which files are documents.
+#[test]
+fn a_file_that_the_rules_leave_out_is_not_read() {
+    let directory = workspace();
+    directory.write(".gitignore", "ignored/\nb.md\n");
+    directory.write("rules/.gitignore", "/c.md\n");
+    for name in ["a.md", "b.md", "ignored/a.md", "rules/c.md", "a.txt"] {
+        directory.write(name, "text");
+    }
+    let workspace = handle(&directory);
+    readable(read(&workspace, "a.md"));
+    for name in ["b.md", "ignored/a.md", "rules/c.md", "a.txt"] {
+        assert_eq!(refusal(&workspace, name), "document.not_found", "{name}");
+        let outcome = read(&workspace, name);
+        assert!(!matches!(outcome, ReadOutcome::Readable(_)), "{name}");
+    }
+    // The rules are read again when they change.
+    directory.write(".gitignore", "a.md\n");
+    assert!(!matches!(
+        read(&workspace, "a.md"),
+        ReadOutcome::Readable(_)
+    ));
+    readable(read(&workspace, "b.md"));
+}
+
 #[test]
 fn fingerprints_cover_the_raw_bytes() {
     let directory = workspace();
@@ -644,6 +669,7 @@ mod unix {
         for workspace in [handle(&directory), following(&directory)] {
             assert_eq!(listed(&workspace), ["a.md"]);
             assert_eq!(read(&workspace, "alias.md"), ReadOutcome::Rejected);
+            assert_eq!(refusal(&workspace, "alias.md"), "path.rejected");
         }
     }
 
@@ -786,6 +812,137 @@ mod unix {
         let (found, coverage) = scan(&handle(&directory));
         assert_eq!(found, ["docs/a.md"]);
         assert_eq!(coverage.failed_regions.len(), 1);
+    }
+
+    fn make_pipe(path: &Path) {
+        let status = Command::new("mkfifo").arg(path).status().unwrap();
+        assert!(status.success());
+    }
+
+    /// Runs work that must not wait for a pipe. Releases the thread before the test fails.
+    fn without_blocking<T: Send + 'static>(
+        pipe: &Path,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(work()));
+        if let Ok(value) = result.recv_timeout(Duration::from_secs(5)) {
+            return value;
+        }
+        // Opening a pipe for both directions never waits, and ends the wait of the reader. The
+        // thread may open the pipe again, so nobody waits for its end.
+        let _ = fs::File::options().read(true).write(true).open(pipe);
+        panic!("the scan waited for {}", pipe.display());
+    }
+
+    fn handle_at(root: &Path) -> WorkspaceHandle {
+        let rules = ScanRules::new(root, &EffectiveConfig::default()).unwrap();
+        WorkspaceHandle::new(Arc::new(RealFs), anchor(root), rules)
+    }
+
+    #[test]
+    fn rule_files_above_the_repository_are_never_opened() {
+        for is_repository in [true, false] {
+            let outer = TempDir::new();
+            let pipe = outer.path().join(".gitignore");
+            make_pipe(&pipe);
+            outer.write("inner/.mdctrl/meta.toml", "");
+            outer.write("inner/.gitignore", "b.md\n");
+            outer.write("inner/a.md", "");
+            outer.write("inner/b.md", "");
+            if is_repository {
+                outer.write("inner/.git/HEAD", "ref: refs/heads/main\n");
+            }
+            let root = outer.path().join("inner");
+            let found = without_blocking(&pipe, move || listed(&handle_at(&root)));
+            assert_eq!(found, ["a.md"]);
+        }
+    }
+
+    #[test]
+    fn a_pipe_among_the_rules_of_a_repository_is_a_gap() {
+        for name in [".gitignore", ".git/info/exclude"] {
+            let outer = TempDir::new();
+            outer.write(".git/HEAD", "ref: refs/heads/main\n");
+            fs::create_dir(outer.path().join(".git/info")).unwrap();
+            let pipe = outer.path().join(name);
+            make_pipe(&pipe);
+            outer.write("inner/.mdctrl/meta.toml", "");
+            outer.write("inner/a.md", "");
+            let root = outer.path().join("inner");
+            let (found, coverage) = without_blocking(&pipe, move || scan(&handle_at(&root)));
+            assert_eq!(found, ["a.md"]);
+            assert!(coverage.has_other_gap, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_uses_the_rules_of_its_repository() {
+        let outer = TempDir::new();
+        outer.write("main/.git/info/exclude", "draft.md\n");
+        outer.write("main/.git/worktrees/tree/commondir", "../..\n");
+        // Git writes an absolute path, or a relative one with `worktree.useRelativePaths`.
+        let absolute = outer.path().join("main/.git/worktrees/tree");
+        for place in [absolute.to_str().unwrap(), "../main/.git/worktrees/tree"] {
+            outer.write("tree/.git", format!("gitdir: {place}\n"));
+            outer.write("tree/.mdctrl/meta.toml", "");
+            outer.write("tree/.gitignore", "*.tmp.md\n!keep.tmp.md\n");
+            for name in ["a.md", "b.tmp.md", "keep.tmp.md", "draft.md"] {
+                outer.write(&format!("tree/{name}"), "");
+            }
+            let found = listed(&handle_at(&outer.path().join("tree")));
+            assert_eq!(found, ["a.md", "keep.tmp.md"], "{place}");
+        }
+        let common = outer.path().join("main/.git/worktrees/tree/commondir");
+        fs::remove_file(&common).unwrap();
+        make_pipe(&common);
+        let root = outer.path().join("tree");
+        let (found, coverage) = without_blocking(&common, move || scan(&handle_at(&root)));
+        assert_eq!(found, ["a.md", "draft.md", "keep.tmp.md"]);
+        assert!(coverage.has_other_gap);
+    }
+
+    #[test]
+    fn a_nested_repository_has_its_own_rules() {
+        let directory = workspace();
+        directory.write(".git/HEAD", "ref: refs/heads/main\n");
+        directory.write(".gitignore", "x.md\n");
+        directory.write("sub/.git/info/exclude", "y.md\n");
+        for name in ["x.md", "y.md", "sub/x.md", "sub/y.md", "sub/deep/x.md"] {
+            directory.write(name, "");
+        }
+        let visible = ["sub/deep/x.md", "sub/x.md", "y.md"];
+        assert_eq!(listed(&handle(&directory)), visible);
+    }
+
+    #[test]
+    fn a_huge_rule_file_is_a_gap_and_not_read() {
+        let directory = workspace();
+        directory.write("a.md", "");
+        directory.write("docs/b.md", "");
+        let rules = directory.write("docs/.gitignore", "b.md\n");
+        // Sparse, so it needs no space on the disk.
+        let size = 3 * 1024 * 1024;
+        fs::File::options()
+            .write(true)
+            .open(rules)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let (found, coverage) = scan(&handle(&directory));
+        assert_eq!(found, ["a.md", "docs/b.md"]);
+        let reason = CoverageReason::RuleUnavailable;
+        assert_eq!(coverage.failed_regions, [(path("docs"), reason)].into());
+    }
+
+    #[test]
+    fn a_linked_git_ignore_has_no_effect_as_in_git() {
+        let outside = TempDir::new();
+        let target = outside.write("ignore", "a.md\n");
+        let directory = workspace();
+        directory.write("a.md", "");
+        symlink(target, directory.path().join(".gitignore")).unwrap();
+        assert_eq!(listed(&handle(&directory)), ["a.md"]);
     }
 
     #[test]

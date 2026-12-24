@@ -673,6 +673,41 @@ fn requests_for_a_scan_are_merged_while_one_is_running() {
     assert_eq!(fixture.state.borrow().last_scan_id(), 2);
 }
 
+// Failures while a scan runs.
+
+/// Handles messages until the given command was handled.
+fn run_until(fixture: &mut Fixture, name: &str) {
+    loop {
+        let message = fixture.inbox.recv_timeout(Duration::from_secs(20)).unwrap();
+        let is_last = matches!(
+            &message,
+            CoreMessage::Worker(WorkerMessage::Command(command)) if command.name() == name
+        );
+        fixture.runtime.handle(message);
+        if is_last {
+            return;
+        }
+    }
+}
+
+/// The rules change after the walk and before the document is read.
+#[test]
+fn a_document_that_is_ignored_before_its_read_is_not_listed() {
+    let gate = Arc::new(Gate::default());
+    gate.set(Some("mdctrl-io"));
+    let directory = TempDir::new();
+    init(&directory);
+    directory.write("a.md", "");
+    directory.write("b.md", "");
+    let mut fixture = Fixture::start_on(directory, gated(&gate));
+    run_until(&mut fixture, "workspace.scan_finished");
+    fixture.directory.write(".gitignore", ".mdctrl/\nb.md\n");
+    gate.set(None);
+    fixture.settle();
+    assert_eq!(fixture.names(), ["a.md"]);
+    assert!(fixture.list().scan_complete);
+}
+
 // Real startup.
 
 struct Prepared {

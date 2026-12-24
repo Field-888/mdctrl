@@ -74,6 +74,22 @@ impl WorkspaceHandle {
             Refusal::NotFound => not_found(),
             Refusal::Unknown(_) => unknown(),
         })?;
+        // The list leaves out files with further names. Reading refuses them, and so does this.
+        match self.fs.metadata(&resolved.real, false) {
+            Ok(found) if found.links == Some(1) => {}
+            Ok(_) => {
+                return Err(ErrorReport::new(WorkspaceError::PathRejected {
+                    path: Some(path.to_string()),
+                    reason: "the file has several names".to_owned(),
+                }));
+            }
+            Err(error) => {
+                return Err(match refusal(error) {
+                    Refusal::NotFound => not_found(),
+                    Refusal::Rejected(_) | Refusal::Unknown(_) => unknown(),
+                });
+            }
+        }
         // The walk compares names byte by byte, so another spelling that the file system accepts
         // does not become a second identity of the same document.
         match find_listed(self, &BTreeSet::from([path.clone()])) {

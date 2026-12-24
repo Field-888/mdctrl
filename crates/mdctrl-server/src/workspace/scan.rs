@@ -14,7 +14,7 @@ use mdctrl_protocol::{CoverageReason, DocumentPath};
 
 use super::fs::FsMetadata;
 use super::path::{Listings, Presence, WorkspaceHandle};
-use super::rules::{GitRules, Refused, RefusedEntries, gap_reason, git_rules};
+use super::rules::{Refused, RefusedEntries, gap_reason};
 use crate::dispatch::{CancelToken, CommandBody, WorkerInbox, WorkerMessage};
 use crate::logging::Log;
 
@@ -203,7 +203,7 @@ pub(crate) fn enumerate(
         coverage.is_root_lost = true;
         return Some(coverage);
     }
-    coverage.has_other_gap = workspace.rules.git_rules_at_root(&workspace.root) != GitRules::Usable;
+    workspace.rules.forget_git_rules();
     let refused = RefusedEntries::default();
     let mut batch = Vec::new();
     let mut skipped = 0_usize;
@@ -213,27 +213,16 @@ pub(crate) fn enumerate(
         .enumerate()
     {
         match entry {
-            Ok(entry) => {
-                if let Some(error) = entry.error() {
-                    note_error(workspace, error, true, &mut coverage);
+            Ok(entry) => match examine(workspace, &entry) {
+                Found::Document(entry) => batch.push(entry),
+                Found::Other => {}
+                Found::Skipped => skipped += 1,
+                Found::Failed(path, reason) => {
+                    coverage.failed_regions.insert(path, reason);
                 }
-                let has_rules = entry.depth() > 0
-                    && workspace.rules.uses_git()
-                    && entry.file_type().is_some_and(|kind| kind.is_dir());
-                if has_rules && git_rules(entry.path()) != GitRules::Usable {
-                    note_rules(workspace, Some(entry.path()), &mut coverage);
-                }
-                match examine(workspace, &entry) {
-                    Found::Document(entry) => batch.push(entry),
-                    Found::Other => {}
-                    Found::Skipped => skipped += 1,
-                    Found::Failed(path, reason) => {
-                        coverage.failed_regions.insert(path, reason);
-                    }
-                }
-            }
+            },
             Err(error) if is_loop(&error) => skipped += 1,
-            Err(error) => note_error(workspace, &error, false, &mut coverage),
+            Err(error) => note_error(workspace, &error, &mut coverage),
         }
         let is_due = batch.len() >= BATCH || (index + 1) % BATCH == 0;
         if is_due && !send(std::mem::take(&mut batch)) {
@@ -248,6 +237,13 @@ pub(crate) fn enumerate(
                     coverage.failed_regions.insert(path, reason);
                 }
             }
+            Refused::Rules(path) => match document_path(workspace, &path) {
+                Some(path) => {
+                    let reason = CoverageReason::RuleUnavailable;
+                    coverage.failed_regions.entry(path).or_insert(reason);
+                }
+                None => coverage.has_other_gap = true,
+            },
         }
     }
     if skipped > 0 {
@@ -287,7 +283,7 @@ pub(super) fn find_listed(
                 }
                 Found::Other | Found::Skipped => {}
             },
-            Err(error) => note_error(workspace, &error, false, &mut coverage),
+            Err(error) => note_error(workspace, &error, &mut coverage),
         }
     }
     let has_gap = refused
@@ -343,20 +339,15 @@ fn document_path(workspace: &WorkspaceHandle, path: &Path) -> Option<DocumentPat
     DocumentPath::new(segments?.join("/")).ok()
 }
 
-/// Records a failure of the walk, or a rule that cannot be evaluated.
-fn note_error(
-    workspace: &WorkspaceHandle,
-    error: &ignore::Error,
-    is_about_rules: bool,
-    coverage: &mut Coverage,
-) {
+/// Records a failure of the walk.
+fn note_error(workspace: &WorkspaceHandle, error: &ignore::Error, coverage: &mut Coverage) {
     // The path and the depth wrap the cause in no fixed order.
     let (mut path, mut cause) = (None, error);
     let error = loop {
         match cause {
             ignore::Error::Partial(errors) => {
                 for error in errors {
-                    note_error(workspace, error, is_about_rules, coverage);
+                    note_error(workspace, error, coverage);
                 }
                 return;
             }
@@ -368,15 +359,9 @@ fn note_error(
                 cause = err;
             }
             ignore::Error::Io(error) => break error,
-            // Git ignores invalid lines as well.
             _ => return,
         }
     };
-    if is_about_rules {
-        // The error names the rule file, but the directory has the gap.
-        note_rules(workspace, path.and_then(Path::parent), coverage);
-        return;
-    }
     match path {
         Some(path) if *path == *workspace.root => coverage.is_root_lost = true,
         // The entry vanished, or a link leads nowhere. Both leave no gap.
@@ -388,17 +373,6 @@ fn note_error(
             }
         }
         _ => coverage.has_other_gap = true,
-    }
-}
-
-/// Records that the rules of a directory are not completely known.
-fn note_rules(workspace: &WorkspaceHandle, directory: Option<&Path>, coverage: &mut Coverage) {
-    match directory.and_then(|directory| document_path(workspace, directory)) {
-        Some(directory) => {
-            let reason = CoverageReason::RuleUnavailable;
-            coverage.failed_regions.entry(directory).or_insert(reason);
-        }
-        None => coverage.has_other_gap = true,
     }
 }
 

@@ -1,0 +1,300 @@
+//! Git ignore rules of the workspace.
+//!
+//! The rules are read here and not by the walk of the `ignore` crate. The walk opens rule files in
+//! every directory up to the root of the file system, reads them without a limit, and waits when
+//! one of them is a pipe. Here only regular files of limited size are read, at most up to the root
+//! of the repository. The syntax itself is still that of the crate.
+
+use std::collections::HashMap;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ignore::Match;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use super::fs::FsMetadata;
+use super::init::{GIT_IGNORE, MAX_RULE_BYTES};
+use super::scan::FileStamp;
+
+const GIT_DIR: &str = ".git";
+const EXCLUDE_FILE: &str = "info/exclude";
+/// Files that lead to the shared directory of a worktree contain one path.
+const MAX_POINTER_BYTES: u64 = 64 * 1024;
+
+/// Whether the Git rules of a directory can be used.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum GitRules {
+    Usable,
+    /// Some rules are not known. The others still apply.
+    Unreadable,
+    /// A pipe or device, which must not be opened.
+    Blocking,
+}
+
+/// Compiled rules of one file.
+#[derive(Debug)]
+struct RuleFile {
+    matcher: Gitignore,
+    state: GitRules,
+}
+
+impl RuleFile {
+    fn empty(state: GitRules) -> Arc<Self> {
+        Arc::new(Self {
+            matcher: Gitignore::empty(),
+            state,
+        })
+    }
+}
+
+/// Rule files that were compiled since the last scan began.
+#[derive(Debug, Default)]
+pub(super) struct RuleCache(Mutex<HashMap<PathBuf, (FileStamp, Arc<RuleFile>)>>);
+
+/// Rules of one directory.
+struct Level {
+    directory: PathBuf,
+    ignore: Arc<RuleFile>,
+    exclude: Arc<RuleFile>,
+    is_repository: bool,
+}
+
+/// Rules on the way from the root of the repository to the current directory.
+pub(super) struct GitScope {
+    cache: Arc<RuleCache>,
+    /// Outermost directory first. Empty when Git rules are not used.
+    levels: Vec<Level>,
+    /// Whether the workspace is part of a repository. Rules then end at repository borders.
+    is_in_repository: bool,
+    is_used: bool,
+}
+
+impl RuleCache {
+    /// Forgets everything, so that a change without a new time or size counts for one scan at most.
+    pub(super) fn clear(&self) {
+        self.entries().clear();
+    }
+
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (FileStamp, Arc<RuleFile>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the rules in `path`, which are relative to `directory`.
+    fn load(&self, directory: &Path, path: &Path, metadata: io::Result<Metadata>) -> Arc<RuleFile> {
+        let metadata = match metadata {
+            Ok(metadata) if metadata.is_dir() => return RuleFile::empty(GitRules::Usable),
+            Ok(metadata) if !metadata.is_file() => return RuleFile::empty(GitRules::Blocking),
+            Ok(metadata) => FsMetadata::from(metadata),
+            Err(error) if is_missing(&error) => return RuleFile::empty(GitRules::Usable),
+            Err(_) => return RuleFile::empty(GitRules::Unreadable),
+        };
+        let stamp = FileStamp::from(&metadata);
+        if let Some((known, rules)) = self.entries().get(path)
+            && *known == stamp
+        {
+            return Arc::clone(rules);
+        }
+        let rules = match read_small(path, MAX_RULE_BYTES) {
+            Ok(bytes) => Arc::new(compile(directory, &bytes)),
+            Err(error) if is_missing(&error) => return RuleFile::empty(GitRules::Usable),
+            Err(_) => return RuleFile::empty(GitRules::Unreadable),
+        };
+        self.entries()
+            .insert(path.to_path_buf(), (stamp, Arc::clone(&rules)));
+        rules
+    }
+}
+
+impl GitScope {
+    /// Loads the rules that apply to the whole workspace. Without `is_used`, nothing is ignored.
+    pub(super) fn new(cache: &Arc<RuleCache>, root: &Path, is_used: bool) -> Self {
+        // Rules above the root belong to the workspace only if both are in the same repository.
+        let height = root.ancestors().position(has_git);
+        let mut scope = Self {
+            cache: Arc::clone(cache),
+            levels: Vec::new(),
+            is_in_repository: height.is_some(),
+            is_used,
+        };
+        if is_used {
+            let directories: Vec<_> = root
+                .ancestors()
+                .take(height.unwrap_or_default() + 1)
+                .collect();
+            for directory in directories.into_iter().rev() {
+                scope.add(directory);
+            }
+        }
+        scope
+    }
+
+    /// Worst state of all rules that are loaded.
+    pub(super) fn state(&self) -> GitRules {
+        let states = self
+            .levels
+            .iter()
+            .flat_map(|level| [level.ignore.state, level.exclude.state]);
+        states.max().unwrap_or(GitRules::Usable)
+    }
+
+    /// Adds the rules of a directory in the workspace and returns their state. Rules of directories
+    /// that do not lead there are dropped.
+    pub(super) fn enter(&mut self, directory: &Path) -> GitRules {
+        if !self.is_used {
+            return GitRules::Usable;
+        }
+        self.leave_for(directory);
+        self.add(directory)
+    }
+
+    /// Returns whether Git ignores an entry whose parent directory was entered.
+    pub(super) fn is_ignored(&mut self, path: &Path, is_directory: bool) -> bool {
+        self.leave_for(path);
+        let mut excluded = false;
+        let mut is_decided = false;
+        for level in self.levels.iter().rev() {
+            match level.ignore.matcher.matched(path, is_directory) {
+                Match::Ignore(_) => return true,
+                Match::Whitelist(_) => return false,
+                Match::None => {}
+            }
+            // Every `.gitignore` on the way has precedence over `info/exclude`.
+            let by_exclude = level.exclude.matcher.matched(path, is_directory);
+            if !is_decided && !by_exclude.is_none() {
+                (is_decided, excluded) = (true, by_exclude.is_ignore());
+            }
+            if self.is_in_repository && level.is_repository {
+                break;
+            }
+        }
+        excluded
+    }
+
+    fn leave_for(&mut self, path: &Path) {
+        while let Some(level) = self.levels.last()
+            && (path == level.directory || !path.starts_with(&level.directory))
+        {
+            self.levels.pop();
+        }
+    }
+
+    fn add(&mut self, directory: &Path) -> GitRules {
+        let path = directory.join(GIT_IGNORE);
+        let metadata = path.symlink_metadata();
+        // Git does not follow a symbolic link at this place.
+        let is_link = metadata.as_ref().is_ok_and(Metadata::is_symlink);
+        let ignore = if is_link {
+            RuleFile::empty(GitRules::Usable)
+        } else {
+            self.cache.load(directory, &path, metadata)
+        };
+        let is_repository = has_git(directory);
+        let exclude = match exclude_file(directory) {
+            Ok(Some(path)) => self.cache.load(directory, &path, fs::metadata(&path)),
+            Ok(None) => RuleFile::empty(GitRules::Usable),
+            Err(state) => RuleFile::empty(state),
+        };
+        let state = ignore.state.max(exclude.state);
+        self.levels.push(Level {
+            directory: directory.to_path_buf(),
+            ignore,
+            exclude,
+            is_repository,
+        });
+        state
+    }
+}
+
+/// Finds `info/exclude` of the repository in a directory.
+///
+/// In a worktree or submodule `.git` is a file that names the actual directory. A worktree shares
+/// the rules of its main repository.
+fn exclude_file(directory: &Path) -> Result<Option<PathBuf>, GitRules> {
+    let git = directory.join(GIT_DIR);
+    let git = match fs::metadata(&git) {
+        Ok(metadata) if metadata.is_dir() => git,
+        Ok(_) => {
+            let Some(place) = pointer(&git)? else {
+                return Ok(None);
+            };
+            // The path is relative to the directory with the file.
+            let Some(place) = place.strip_prefix("gitdir:") else {
+                return Ok(None);
+            };
+            let own = directory.join(place.trim_start());
+            match pointer(&own.join("commondir"))? {
+                Some(common) => own.join(common),
+                None => own,
+            }
+        }
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(_) => return Err(GitRules::Unreadable),
+    };
+    Ok(Some(git.join(EXCLUDE_FILE)))
+}
+
+/// Reads the first line of a small file. `None` when the file does not exist.
+fn pointer(path: &Path) -> Result<Option<String>, GitRules> {
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => return Err(GitRules::Blocking),
+        Ok(_) => {}
+        Err(error) if is_missing(&error) => return Ok(None),
+        Err(_) => return Err(GitRules::Unreadable),
+    }
+    let bytes = read_small(path, MAX_POINTER_BYTES).map_err(|_| GitRules::Unreadable)?;
+    let text = String::from_utf8(bytes).map_err(|_| GitRules::Unreadable)?;
+    Ok(text.lines().next().map(str::to_owned))
+}
+
+/// Reads a file that was a regular file a moment ago. Fails above `limit` bytes.
+fn read_small(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    if metadata.len() <= limit {
+        file.take(limit + 1).read_to_end(&mut bytes)?;
+        if u64::try_from(bytes.len()).is_ok_and(|length| length <= limit) {
+            return Ok(bytes);
+        }
+    }
+    Err(io::ErrorKind::FileTooLarge.into())
+}
+
+fn compile(directory: &Path, bytes: &[u8]) -> RuleFile {
+    let mut builder = GitignoreBuilder::new(directory);
+    let mut state = GitRules::Usable;
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    for line in bytes.split(|byte| *byte == b'\n') {
+        match std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line)) {
+            // Git skips lines that it cannot parse.
+            Ok(line) => {
+                let _ = builder.add_line(None, line);
+            }
+            Err(_) if line.starts_with(b"#") => {}
+            Err(_) => state = GitRules::Unreadable,
+        }
+    }
+    match builder.build() {
+        Ok(matcher) => RuleFile { matcher, state },
+        Err(_) => RuleFile {
+            matcher: Gitignore::empty(),
+            state: GitRules::Unreadable,
+        },
+    }
+}
+
+fn has_git(directory: &Path) -> bool {
+    directory.join(GIT_DIR).symlink_metadata().is_ok()
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
