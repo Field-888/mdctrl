@@ -902,7 +902,11 @@ impl Endpoint {
 
     pub(super) fn server_ended(&self) {
         let mut shared = self.lock();
-        if shared.session.state == SessionState::Closed {
+        // A server that drains ends as planned, and its handle closes the channel afterwards.
+        if matches!(
+            shared.session.state,
+            SessionState::Draining | SessionState::Closed
+        ) {
             return;
         }
         shared.session.state = SessionState::Closed;
