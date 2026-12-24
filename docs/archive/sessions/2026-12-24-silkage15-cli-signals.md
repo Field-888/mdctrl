@@ -21,7 +21,7 @@ branch: feat/1-clients
   - 首个信号置位中断标志，第二个信号立即以 130 退出。
 - `crates/mdctrl-cli/src/main.rs` 在构造 `CliIo` 前安装信号处理器，并把返回的
   标志写入 `CliIo.interrupt`；安装失败时向 stderr 输出诊断并返回退出码 1。
-- `crates/mdctrl-cli/src/lib.rs` 公开 `signal` 模块。
+- `crates/mdctrl-cli/src/lib.rs` 从 crate 根导出 `install_signals`，内部 `signal` 模块保持私有。
 - 同步更新 `docs/MVP1/design/clients/{README,cli,interfaces,tasks}.md` 中
   `signal-hook` 的确认状态与依赖说明。
 - 依赖树核实：`signal-hook v0.3.18` 为单节点，`mdctrl-cli` 与

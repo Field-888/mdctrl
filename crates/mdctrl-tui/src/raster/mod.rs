@@ -11,7 +11,7 @@ use mdctrl_protocol::runtime::ColorDepth;
 use mdctrl_protocol::{SourcePosition, SourceSpan};
 use unicode_segmentation::UnicodeSegmentation;
 
-pub use grid::{Cell, CellGrid};
+pub use grid::CellGrid;
 pub use width::{display_width, fit_width, grapheme_width, sanitize, truncate_to_width};
 
 use crate::pane::Rect;

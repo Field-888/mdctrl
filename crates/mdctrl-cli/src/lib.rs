@@ -5,8 +5,10 @@
 mod app;
 mod client;
 mod error;
-pub mod signal;
+mod signal;
 mod tui_backend;
+
+pub use signal::install_signals;
 
 use std::ffi::OsString;
 use std::io::{self, Write};

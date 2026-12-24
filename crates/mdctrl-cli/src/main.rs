@@ -3,10 +3,10 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use mdctrl_cli::{CliEnv, CliIo};
+use mdctrl_cli::{CliEnv, CliIo, install_signals};
 
 fn main() -> ExitCode {
-    let interrupt = match mdctrl_cli::signal::install_signals() {
+    let interrupt = match install_signals() {
         Ok(flag) => flag,
         Err(error) => {
             let _ = writeln!(io::stderr(), "failed to install signal handlers: {error}");
