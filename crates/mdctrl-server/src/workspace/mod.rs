@@ -35,12 +35,14 @@ mod tests;
 use crate::dispatch::CommandBody;
 
 pub(crate) use anchor::Anchor;
-pub(crate) use catalog::{Listing, PublishedDocument};
+pub(crate) use catalog::{Catalog, Listing, PublishedDocument};
 pub(crate) use config::ConfigStore;
 pub(crate) use lock::WorkspaceLock;
 pub(crate) use open::{Host, OpenedWorkspace, initialize, open};
+pub(crate) use read::{SourceBytes, UnreadableReason};
 pub(crate) use server_file::{ServerFile, ServerState};
 pub(crate) use service::{SharedState, service, start};
+pub(crate) use state::Demand;
 
 /// Compares the whole workspace with the published state again.
 pub(crate) struct Reconcile;

@@ -32,14 +32,11 @@ impl<T> From<T> for Answer<T> {
 }
 
 /// Plan for answering a query.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "views wait and run, SV-05 and SV-06")
-)]
 pub(crate) enum QueryOutput<T> {
     /// Answered from published state.
     Ready(Answer<T>),
     /// Runs on a query thread with captured immutable inputs.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by searches, SV-13"))]
     Run(QueryTask<T>),
     /// Parked until the document is stable and, if requested, its model is loaded.
     WaitForPath {
@@ -59,7 +56,6 @@ pub(crate) type Resume<T> = Box<dyn FnOnce(PathReady) -> Result<QueryTask<T>, Er
 #[derive(Clone, Debug)]
 pub(crate) struct PathReady {
     pub path: DocumentPath,
-    #[expect(dead_code, reason = "read by the document service, SV-05")]
     pub found: Found,
     /// The model is loaded, or there is none to wait for, for example after a deletion.
     pub is_model_settled: bool,
@@ -67,7 +63,6 @@ pub(crate) struct PathReady {
 
 /// What is known about a path.
 #[derive(Clone, Debug)]
-#[expect(dead_code, reason = "sent by the pipeline, SV-05")]
 pub(crate) enum Found {
     /// Published document. The model belongs to its version.
     Document {

@@ -717,6 +717,52 @@ fn a_client_does_not_wait_for_the_first_scan() {
     handle.shutdown().unwrap();
 }
 
+/// A client that opens a document before the scan has met it hears about it once.
+#[test]
+fn a_client_opens_a_document_during_the_first_scan() {
+    let gate = Arc::new(Gate::default());
+    gate.set(Some("mdctrl-scan"));
+    let prepared = Prepared::new(gated(&gate));
+    let options = prepared.options(StartupMode::Full);
+    let started = start_with(&prepared.host, &options, catalog(), build_services);
+    let (handle, mut client, _) = connect(started);
+    client
+        .subscribe(vec![EventScope::Document(path())], None)
+        .unwrap();
+    let reply = ask::<DocumentOutlinePrimitive>(&mut client, outline());
+    let outline = reply.into_data().unwrap();
+    assert_eq!(outline.nodes[0].title, "A");
+    let event = next_event(&mut client);
+    assert_eq!(
+        event.topic,
+        mdctrl_protocol::domain::document::topics::CHANGED
+    );
+    let changed: DocumentChangedEvent = codec::decode_value(&event.payload).unwrap();
+    assert_eq!(changed.reason, DocumentChangedReason::Created);
+    assert_eq!(changed.version, Some(outline.version.clone()));
+    let request = DocumentMetadataRequest { path: path() };
+    let reply = ask::<DocumentMetadataPrimitive>(&mut client, request);
+    let summary = reply.into_data().unwrap().summary;
+    assert_eq!(
+        (summary.title.as_deref(), summary.version),
+        (Some("A"), changed.version)
+    );
+
+    let missing = DocumentMetadataRequest {
+        path: DocumentPath::new("missing.md").unwrap(),
+    };
+    let reply = ask::<DocumentMetadataPrimitive>(&mut client, missing);
+    assert_eq!(code(&reply), "document.not_found");
+    gate.set(None);
+    wait_for_scan(&mut client);
+    let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
+    assert_eq!(names(&reply.into_data().unwrap()), ["a.md", "b.md"]);
+    // Nothing about `b.md`, and nothing more about `a.md`.
+    assert!(client.poll(Duration::from_millis(50)).unwrap().is_none());
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
 /// Waits until the first scan is complete.
 fn wait_for_scan(client: &mut EmbeddedClient) {
     wait_until(|| {

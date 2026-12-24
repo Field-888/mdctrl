@@ -3,36 +3,43 @@
 //! A scan has three parts. The walk reports what exists. Documents that it did not meet are looked
 //! up in directory listings, and only a listing without the name proves a deletion. New documents
 //! are read. The scan is complete when every new document has its first observation.
+//!
+//! Nothing is published here. Every finding goes to the [`Pipeline`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdctrl_core::{DocumentState, ErrorReport, ObservationSource};
 use mdctrl_protocol::domain::workspace::{ScanState, ScanSummary, topics};
 use mdctrl_protocol::{CoverageReason, DocumentPath, EventScope, Timestamp};
 
-use super::catalog::{Catalog, Listing, Observed, ScanProgress};
+use super::catalog::{Listing, PublishedDocument, ScanProgress};
 use super::path::WorkspaceHandle;
-use super::read::{MAX_DOCUMENT_BYTES, ReadOutcome};
+use super::read::{ReadOutcome, UnreadableReason};
 use super::rules::ScanRules;
 use super::scan::{
     Absence, Coverage, FileStamp, ScanBatch, ScanConfirmed, ScanEntry, ScanFinished, ScanTask,
 };
-use crate::assembly::{ServiceContext, ServiceLinks, StartupMode, WorkerPool, report_end};
-use crate::dispatch::{CancelToken, CommandBody};
+use crate::assembly::{
+    DocumentChanged, Pipeline, Priority, PriorityPool, READ_THREADS, ServiceContext, ServiceLinks,
+    StartupMode, WorkerPool, report_end,
+};
+use crate::dispatch::{CancelToken, CommandBody, Found};
 use crate::logging::Log;
+use crate::model::{Gap, MAX_DOCUMENT_BYTES, Observed, ParseDone, Seen};
 use crate::util::{Clock, to_timestamp};
 
 /// Longest time that a change waits before clients can see it in the list.
 const MERGE_WINDOW: Duration = Duration::from_millis(250);
 /// Pause before a file that kept changing is read again.
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// A file that another program holds for this long counts as not readable.
+const BUSY_LIMIT: Duration = Duration::from_secs(2);
 /// A file changed this shortly before it was read may have changed again with the same time.
 const COARSE_TIME_MS: i64 = 2_000;
 
 const SCAN_CAPACITY: usize = 4;
-const READ_THREADS: usize = 2;
 const MAX_READS: usize = 256;
 const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -50,9 +57,19 @@ impl CommandBody for RetryReads {
     const NAME: &'static str = "workspace.retry_reads";
 }
 
+/// A request waits for a document that is not published yet or whose model is not loaded.
+pub(crate) struct Demand {
+    pub path: DocumentPath,
+}
+
+impl CommandBody for Demand {
+    const NAME: &'static str = "workspace.demand";
+}
+
 /// Result of a document read.
 pub(super) struct ReadDone {
     pub path: DocumentPath,
+    pub generation: u64,
     pub outcome: ReadOutcome,
     pub read_at: Timestamp,
     /// The root is not the opened directory any more.
@@ -65,81 +82,127 @@ impl CommandBody for ReadDone {
 
 struct ReadTask {
     workspace: Arc<WorkspaceHandle>,
+    planned: PlannedRead,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PlannedRead {
     path: DocumentPath,
+    generation: u64,
     /// Bytes reserved for the content.
     space: u64,
+    priority: Priority,
 }
 
 /// Reads that are waiting or running, at most one per document.
 ///
 /// A read is running until its result was taken out of the queue of the dispatcher. So the limit
 /// also covers contents that wait there.
+///
+/// Reads that a request waits for go first and have a budget of their own.
 #[derive(Default)]
 struct ReadQueue {
-    waiting: BTreeMap<DocumentPath, u64>,
-    running: BTreeMap<DocumentPath, u64>,
-    /// Running reads whose results nobody wants.
-    unwanted: BTreeSet<DocumentPath>,
-    running_bytes: u64,
+    waiting: BTreeMap<DocumentPath, PlannedRead>,
+    /// Waiting reads that a request waits for.
+    urgent: BTreeSet<DocumentPath>,
+    running: BTreeMap<DocumentPath, PlannedRead>,
+    background_bytes: u64,
+    urgent_bytes: u64,
 }
 
 impl ReadQueue {
-    /// Plans a read of a file with a known size. If the file has grown, the read says so and is
-    /// planned again.
-    fn schedule(&mut self, path: DocumentPath, size: u64) {
+    /// Plans a read. A read that is waiting already takes it over and keeps its number. Otherwise
+    /// `next_generation` supplies one.
+    ///
+    /// If a file with a known size has grown, the read says so and is planned again.
+    fn schedule(
+        &mut self,
+        path: &DocumentPath,
+        size: u64,
+        priority: Priority,
+        next_generation: impl FnOnce() -> u64,
+    ) {
         // A larger file is refused after its metadata was read.
-        self.waiting.insert(path, size.min(MAX_DOCUMENT_BYTES));
+        let space = size.min(MAX_DOCUMENT_BYTES);
+        if let Some(waiting) = self.waiting.get_mut(path) {
+            waiting.space = space;
+            waiting.priority = waiting.priority.max(priority);
+        } else {
+            let planned = PlannedRead {
+                path: path.clone(),
+                generation: next_generation(),
+                space,
+                priority,
+            };
+            self.waiting.insert(path.clone(), planned);
+        }
+        if priority == Priority::Interactive {
+            self.urgent.insert(path.clone());
+        }
     }
 
-    /// Plans a read of a file whose size may have changed.
-    fn schedule_unknown(&mut self, path: DocumentPath) {
-        self.schedule(path, MAX_DOCUMENT_BYTES);
+    /// Makes a waiting read urgent.
+    fn promote(&mut self, path: &DocumentPath) {
+        if let Some(waiting) = self.waiting.get_mut(path) {
+            waiting.priority = Priority::Interactive;
+            self.urgent.insert(path.clone());
+        }
     }
 
     fn is_pending(&self, path: &DocumentPath) -> bool {
         self.waiting.contains_key(path) || self.running.contains_key(path)
     }
 
-    /// Drops every read.
-    fn discard_all(&mut self) {
-        self.waiting.clear();
-        self.unwanted.extend(self.running.keys().cloned());
-    }
-
-    /// Drops every read of a document.
+    /// Drops the read of a document that has not started.
     fn discard(&mut self, path: &DocumentPath) {
         self.waiting.remove(path);
-        if self.running.contains_key(path) {
-            self.unwanted.insert(path.clone());
-        }
+        self.urgent.remove(path);
+    }
+
+    fn discard_all(&mut self) {
+        self.waiting.clear();
+        self.urgent.clear();
     }
 
     /// Takes the next read that fits into the limits.
-    fn start_next(&mut self) -> Option<(DocumentPath, u64)> {
-        if self.running.len() >= MAX_READS {
-            return None;
-        }
-        let is_startable = |path: &DocumentPath, size: u64| {
-            !self.running.contains_key(path)
-                && (self.running.is_empty() || self.running_bytes + size <= MAX_READ_BYTES)
-        };
-        let (path, size) = self
-            .waiting
-            .iter()
-            .find(|(path, size)| is_startable(path, **size))
-            .map(|(path, size)| (path.clone(), *size))?;
-        self.waiting.remove(&path);
-        self.running.insert(path.clone(), size);
-        self.running_bytes += size;
-        Some((path, size))
+    fn start_next(&mut self, has_space: bool) -> Option<PlannedRead> {
+        let mut urgent = self.urgent.iter();
+        let next = urgent.find(|path| {
+            let waiting = self.waiting.get(*path);
+            waiting.is_some_and(|read| self.fits(read, self.urgent_bytes))
+        });
+        let is_allowed = has_space && self.running.len() < MAX_READS;
+        let next = next.or_else(|| {
+            let mut waiting = self.waiting.iter().filter(|_| is_allowed);
+            let found = waiting.find(|(_, read)| {
+                read.priority == Priority::Background && self.fits(read, self.background_bytes)
+            });
+            found.map(|(path, _)| path)
+        });
+        let path = next?.clone();
+        self.urgent.remove(&path);
+        let read = self.waiting.remove(&path)?;
+        *self.bytes(read.priority) += read.space;
+        self.running.insert(path, read.clone());
+        Some(read)
     }
 
-    /// Ends a read. Returns whether its result counts, that is, no newer read is waiting and the
-    /// document was not discarded.
-    fn finish(&mut self, path: &DocumentPath) -> bool {
-        self.running_bytes -= self.running.remove(path).unwrap_or_default();
-        let is_unwanted = self.unwanted.remove(path);
-        !is_unwanted && !self.waiting.contains_key(path)
+    fn fits(&self, read: &PlannedRead, used: u64) -> bool {
+        !self.running.contains_key(&read.path) && used + read.space <= MAX_READ_BYTES
+    }
+
+    fn bytes(&mut self, priority: Priority) -> &mut u64 {
+        match priority {
+            Priority::Interactive => &mut self.urgent_bytes,
+            Priority::Background => &mut self.background_bytes,
+        }
+    }
+
+    /// Ends a read and returns its space.
+    fn finish(&mut self, path: &DocumentPath) {
+        if let Some(read) = self.running.remove(path) {
+            *self.bytes(read.priority) -= read.space;
+        }
     }
 }
 
@@ -171,10 +234,13 @@ pub(crate) struct WorkspaceState {
     links: ServiceLinks,
     workspace: Arc<WorkspaceHandle>,
     scanner: WorkerPool<ScanTask>,
-    readers: WorkerPool<ReadTask>,
+    readers: PriorityPool<ReadTask>,
     reads: ReadQueue,
     unstable: BTreeSet<DocumentPath>,
-    catalog: Catalog,
+    /// Documents that another program holds, with the time when that was noticed.
+    busy: BTreeMap<DocumentPath, Instant>,
+    pipeline: Pipeline,
+    changed: Vec<DocumentChanged>,
     active: Option<ActiveScan>,
     /// Another scan that starts when the active one has ended.
     is_requested: bool,
@@ -211,22 +277,24 @@ impl WorkspaceState {
             StartupMode::Full => READ_THREADS,
             StartupMode::Inspect => 0,
         };
-        let readers = WorkerPool::start(
+        let readers = PriorityPool::start(
             &context.threads,
             "mdctrl-io",
             read_threads,
-            MAX_READS,
+            read_threads,
             &context.inbox,
             move |task: ReadTask, inbox| {
+                let PlannedRead { path, space, .. } = &task.planned;
                 let done = |outcome, read_at, is_root_lost| ReadDone {
-                    path: task.path.clone(),
+                    path: path.clone(),
+                    generation: task.planned.generation,
                     outcome,
                     read_at,
                     is_root_lost,
                 };
                 let work = || {
                     let workspace = &task.workspace;
-                    let (outcome, read_at) = workspace.read(&task.path, task.space, clock.as_ref());
+                    let (outcome, read_at) = workspace.read(path, *space, clock.as_ref());
                     let is_root_lost = matches!(outcome, ReadOutcome::Unknown(_))
                         && !workspace.is_root_available();
                     Some(done(outcome, read_at, is_root_lost))
@@ -249,7 +317,9 @@ impl WorkspaceState {
             readers,
             reads: ReadQueue::default(),
             unstable: BTreeSet::new(),
-            catalog: Catalog::new(host.clock.as_ref()),
+            busy: BTreeMap::new(),
+            pipeline: Pipeline::start(context)?,
+            changed: Vec::new(),
             active: None,
             is_requested: false,
             last_scan_id: 0,
@@ -259,12 +329,22 @@ impl WorkspaceState {
     }
 
     pub(crate) fn listing(&self) -> Result<Arc<Listing>, ErrorReport> {
-        self.catalog.listing()
+        self.pipeline.catalog.listing()
+    }
+
+    /// Published state of a document, including deleted ones.
+    pub(crate) fn document(&self, path: &DocumentPath) -> Option<&Arc<PublishedDocument>> {
+        self.pipeline.catalog.get(path)
+    }
+
+    /// Changes that subscribers have to know, in the order of their publication.
+    pub(super) fn take_changed(&mut self) -> Vec<DocumentChanged> {
+        std::mem::take(&mut self.changed)
     }
 
     /// Scan summary for `workspace.status`.
     pub(crate) fn summary(&self) -> ScanSummary {
-        self.catalog.summary().clone()
+        self.pipeline.catalog.summary().clone()
     }
 
     /// Requests a scan. Requests that arrive while one is running are merged into one more scan.
@@ -312,20 +392,22 @@ impl WorkspaceState {
             return;
         }
         for ScanEntry { path, stamp } in batch.entries {
-            let must_read = match self.catalog.get(&path) {
+            let must_read = match self.pipeline.catalog.get(&path) {
                 // A deleted document that is back counts as new.
                 None => true,
                 Some(published) => {
                     published.document.state() != DocumentState::Present
                         || published.stamp != Some(stamp)
+                        // Another content was read since. These facts are about the older one.
+                        || self.pipeline.is_coming(&path)
                         || is_recent(&stamp, &published.observed_at)
                 }
             };
-            if !self.catalog.has(&path) {
+            if !self.pipeline.catalog.has(&path) {
                 scan.first_reads.insert(path.clone());
             }
             if must_read {
-                self.reads.schedule(path.clone(), stamp.size);
+                schedule(&mut self.reads, &mut self.pipeline, &path, stamp.size);
             }
             scan.seen.insert(path);
         }
@@ -350,13 +432,13 @@ impl WorkspaceState {
         }
         let mut unproven = Vec::new();
         let mut unseen = Vec::new();
-        for path in self.catalog.existing() {
-            if scan.seen.contains(path) {
+        for path in self.pipeline.existing() {
+            if scan.seen.contains(&path) {
                 // The walk met it, perhaps before a failure.
-            } else if coverage.is_aborted || is_uncovered(path, &coverage) {
-                unproven.push(path.clone());
+            } else if coverage.is_aborted || is_uncovered(&path, &coverage) {
+                unproven.push(path);
             } else {
-                unseen.push(path.clone());
+                unseen.push(path);
             }
         }
         scan.coverage = Some(coverage);
@@ -372,9 +454,8 @@ impl WorkspaceState {
         }
         let now = self.clock.now();
         for path in unproven {
-            self.conclude(&path, Observed::Unknown, &now, source);
+            self.conclude(&path, Gap::Unknown, &now, source);
         }
-        self.start_reads();
         self.settle();
     }
 
@@ -398,14 +479,13 @@ impl WorkspaceState {
         let now = self.clock.now();
         for (path, absence) in confirmed.results {
             match absence {
-                Absence::Deleted => self.conclude(&path, Observed::Deleted, &now, source),
-                Absence::Unknown => self.conclude(&path, Observed::Unknown, &now, source),
-                Absence::Listed => self.reads.schedule_unknown(path),
+                Absence::Deleted => self.conclude(&path, Gap::Deleted, &now, source),
+                Absence::Unknown => self.conclude(&path, Gap::Unknown, &now, source),
+                Absence::Listed => self.read(&path),
                 // The rules leave it out now. That is not a deletion.
-                Absence::Unlisted => self.forget(&path),
+                Absence::Unlisted => self.forget(&path, Found::Missing),
             }
         }
-        self.start_reads();
         self.settle();
     }
 
@@ -416,6 +496,8 @@ impl WorkspaceState {
     fn lose_root(&mut self) {
         self.reads.discard_all();
         self.unstable.clear();
+        self.busy.clear();
+        self.pipeline.abandon_all();
         let source = match &mut self.active {
             Some(scan) => {
                 scan.is_root_lost = true;
@@ -427,21 +509,44 @@ impl WorkspaceState {
             None => ObservationSource::Reconcile,
         };
         let now = self.clock.now();
-        let known: Vec<_> = self.catalog.existing().cloned().collect();
-        for path in known {
-            self.catalog
-                .publish(&path, Observed::Unknown, now.clone(), source);
+        for path in self.pipeline.existing() {
+            self.accept(&path, Observed::Gap(Gap::Unknown), now.clone(), source);
         }
     }
 
-    /// Publishes what the scan found out about a document that it did not meet.
+    fn accept(
+        &mut self,
+        path: &DocumentPath,
+        observed: Observed,
+        at: Timestamp,
+        source: ObservationSource,
+    ) {
+        let seen = Seen {
+            observed,
+            at,
+            source,
+        };
+        self.pipeline.accept(path, seen);
+    }
+
+    /// Plans a read of a file whose size may have changed.
+    fn read(&mut self, path: &DocumentPath) {
+        schedule(
+            &mut self.reads,
+            &mut self.pipeline,
+            path,
+            MAX_DOCUMENT_BYTES,
+        );
+    }
+
+    /// Accepts what the scan found out about a document that it did not meet.
     ///
     /// A read at the same time may have seen something newer, or may be about to report something
     /// older. The order is not known, so the document is read once more.
     fn conclude(
         &mut self,
         path: &DocumentPath,
-        observed: Observed,
+        gap: Gap,
         now: &Timestamp,
         source: ObservationSource,
     ) {
@@ -450,101 +555,155 @@ impl WorkspaceState {
             .as_ref()
             .is_some_and(|scan| scan.read_meanwhile.contains(path));
         if was_read || self.reads.is_pending(path) {
-            self.reads.schedule_unknown(path.clone());
+            self.read(path);
         } else {
-            self.catalog.publish(path, observed, now.clone(), source);
+            self.accept(path, Observed::Gap(gap), now.clone(), source);
         }
     }
 
     /// Removes a document that exists but does not belong to the workspace.
-    fn forget(&mut self, path: &DocumentPath) {
+    fn forget(&mut self, path: &DocumentPath, found: Found) {
         self.reads.discard(path);
         self.unstable.remove(path);
-        self.catalog.remove(path);
+        self.busy.remove(path);
+        self.pipeline.forget(path, found);
+    }
+
+    /// Loads a document for a request that waits for it.
+    pub(super) fn demand(&mut self, path: &DocumentPath) {
+        self.pipeline.demand(path);
+        self.reads.promote(path);
+        self.readers.promote(|task| task.planned.path == *path);
+        self.settle();
+    }
+
+    pub(super) fn on_parsed(&mut self, done: ParseDone) {
+        self.pipeline.parse_finished(done);
+        self.settle();
     }
 
     pub(super) fn on_read(&mut self, done: ReadDone) {
-        self.readers.pump();
         let ReadDone {
             path,
+            generation,
             outcome,
             read_at,
             is_root_lost,
         } = done;
-        let is_wanted = self.reads.finish(&path);
-        if is_wanted && is_root_lost {
-            self.lose_root();
-            // Only a scan can report the state, and only a scan notices when the root is back.
-            if self.active.is_none() {
-                self.scan();
-            }
-        } else if is_wanted && outcome == ReadOutcome::Larger {
-            // Still without an observation, so a scan goes on waiting for it.
-            self.reads.schedule_unknown(path);
-        } else if is_wanted {
-            self.observe(&path, outcome, read_at);
-            if let Some(scan) = &mut self.active {
-                scan.first_reads.remove(&path);
-                scan.read_meanwhile.insert(path);
+        self.reads.finish(&path);
+        // A newer read is planned, or the document was discarded.
+        if self.pipeline.is_current(&path, generation) {
+            if is_root_lost {
+                self.lose_root();
+                // Only a scan can report the state, and only a scan notices when the root is back.
+                if self.active.is_none() {
+                    self.scan();
+                }
+            } else if outcome == ReadOutcome::Larger {
+                // Still without an observation, so a scan goes on waiting for it.
+                self.read(&path);
+            } else {
+                self.pipeline.end_read(&path);
+                self.observe(&path, outcome, read_at);
+                if let Some(scan) = &mut self.active {
+                    scan.read_meanwhile.insert(path);
+                }
             }
         }
-        self.start_reads();
         self.settle();
     }
 
     fn observe(&mut self, path: &DocumentPath, outcome: ReadOutcome, read_at: Timestamp) {
-        let is_known = self.catalog.has(path);
+        let busy_since = self.busy.remove(path);
+        let gap = |gap| Observed::Gap(gap);
         let observed = match outcome {
-            ReadOutcome::Readable(bytes) => Observed::Present(bytes),
-            ReadOutcome::Unreadable(reason) => Observed::Unreadable(reason),
-            ReadOutcome::Unknown(_) => Observed::Unknown,
-            ReadOutcome::Missing if is_known => Observed::Deleted,
-            // It came and went before anyone saw it.
-            ReadOutcome::Missing => return,
+            ReadOutcome::Readable(content) => Observed::Content(content),
+            ReadOutcome::Unreadable(reason) => gap(Gap::Unreadable(reason)),
+            // Asked for by a request only. A name that may not exist does not become a document.
+            ReadOutcome::Unknown(_) if !self.is_member(path) => {
+                return self.pipeline.settle_without_document(path, Found::Unknown);
+            }
+            ReadOutcome::Unknown(_) => gap(Gap::Unknown),
+            ReadOutcome::Missing => gap(Gap::Deleted),
             // The caller reads it again.
             ReadOutcome::Larger => return,
-            ReadOutcome::Rejected | ReadOutcome::Excluded => return self.forget(path),
-            ReadOutcome::Unstable => {
+            ReadOutcome::Rejected => return self.forget(path, Found::Rejected),
+            ReadOutcome::Excluded => return self.forget(path, Found::Missing),
+            ReadOutcome::Unstable | ReadOutcome::Busy => {
+                let now = self.clock.instant();
                 if self.unstable.is_empty() {
-                    let at = self.clock.instant() + RETRY_PAUSE;
-                    self.links.timers.set(at, RetryReads);
+                    self.links.timers.set(now + RETRY_PAUSE, RetryReads);
                 }
                 self.unstable.insert(path.clone());
-                if is_known {
-                    return;
+                let mut is_unreadable = false;
+                if outcome == ReadOutcome::Busy {
+                    let since = busy_since.unwrap_or(now);
+                    self.busy.insert(path.clone(), since);
+                    is_unreadable = now.duration_since(since) >= BUSY_LIMIT;
                 }
-                // The document is listed, so a file that never rests does not hold up the scan.
-                Observed::Unknown
+                if is_unreadable {
+                    gap(Gap::Unreadable(UnreadableReason::PermissionDenied))
+                } else if self.pipeline.catalog.has(path) {
+                    return;
+                } else {
+                    // The document is listed, so a file that never rests does not hold up the scan.
+                    gap(Gap::Unknown)
+                }
             }
         };
         let source = match &self.active {
             Some(scan) => scan.source,
             None => ObservationSource::Reconcile,
         };
-        self.catalog.publish(path, observed, read_at, source);
+        self.accept(path, observed, read_at, source);
+    }
+
+    /// Returns whether the document is published, about to be, or was found by the scan.
+    fn is_member(&self, path: &DocumentPath) -> bool {
+        let is_seen = |scan: &ActiveScan| scan.seen.contains(path);
+        self.pipeline.is_known(path) || self.active.as_ref().is_some_and(is_seen)
     }
 
     pub(super) fn retry_reads(&mut self) {
         for path in std::mem::take(&mut self.unstable) {
-            if self.catalog.has(&path) {
-                self.reads.schedule_unknown(path);
+            if self.pipeline.is_known(&path) {
+                self.read(&path);
             }
+        }
+        self.settle();
+    }
+
+    fn start_reads(&mut self) {
+        while let Some(planned) = self.reads.start_next(self.pipeline.has_space()) {
+            let priority = planned.priority;
+            let task = ReadTask {
+                workspace: Arc::clone(&self.workspace),
+                planned,
+            };
+            self.readers.submit(task, priority);
+        }
+    }
+
+    /// Does what the pipeline asked for.
+    fn attend(&mut self) {
+        let news = self.pipeline.take_news();
+        self.changed.extend(news.changed);
+        if let Some(scan) = &mut self.active {
+            for path in &news.settled {
+                scan.first_reads.remove(path);
+            }
+        }
+        for path in &news.needed {
+            self.read(path);
         }
         self.start_reads();
     }
 
-    fn start_reads(&mut self) {
-        while let Some((path, space)) = self.reads.start_next() {
-            self.readers.submit(ReadTask {
-                workspace: Arc::clone(&self.workspace),
-                path,
-                space,
-            });
-        }
-    }
-
     /// Ends the scan if nothing is left to do, and makes sure that changes become visible.
+    ///
+    /// Every handler that changes something ends with this.
     fn settle(&mut self) {
+        self.attend();
         let is_done = self.active.as_ref().is_some_and(|scan| {
             scan.coverage.is_some() && scan.is_confirmed && scan.first_reads.is_empty()
         });
@@ -557,7 +716,7 @@ impl WorkspaceState {
             } else {
                 ScanState::Ready
             };
-            self.catalog.set_progress(ScanProgress {
+            self.pipeline.catalog.set_progress(ScanProgress {
                 state,
                 failed_regions: coverage.failed_regions,
                 counted: (self.mode == StartupMode::Inspect).then_some(scan.counted),
@@ -566,7 +725,9 @@ impl WorkspaceState {
             if std::mem::take(&mut self.is_requested) {
                 self.scan();
             }
-        } else if self.catalog.is_changed() && !self.links.timers.is_set::<RefreshListing>() {
+        } else if self.pipeline.catalog.is_changed()
+            && !self.links.timers.is_set::<RefreshListing>()
+        {
             // Later changes do not move the end of the window.
             let at = self.clock.instant() + MERGE_WINDOW;
             self.links.timers.set(at, RefreshListing);
@@ -575,7 +736,8 @@ impl WorkspaceState {
 
     pub(super) fn refresh_listing(&mut self) {
         self.links.timers.clear::<RefreshListing>();
-        if let Some(event) = self.catalog.refresh(self.clock.as_ref(), &self.log) {
+        let catalog = &mut self.pipeline.catalog;
+        if let Some(event) = catalog.refresh(self.clock.as_ref(), &self.log) {
             let topic = topics::SCAN_UPDATED;
             self.links
                 .events
@@ -597,9 +759,25 @@ impl WorkspaceState {
     pub(crate) fn is_idle(&self) -> bool {
         let has_reads = !self.reads.running.is_empty() || !self.reads.waiting.is_empty();
         // Space that is not returned would hold up later reads.
-        assert!(has_reads || self.reads.running_bytes == 0);
-        self.active.is_none() && !has_reads
+        assert!(has_reads || (self.reads.background_bytes, self.reads.urgent_bytes) == (0, 0));
+        self.active.is_none() && !has_reads && self.pipeline.is_idle()
     }
+
+    #[cfg(test)]
+    pub(crate) fn running_reads(&self) -> usize {
+        self.reads.running.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pipeline(&self) -> &Pipeline {
+        &self.pipeline
+    }
+}
+
+/// Plans a read and registers its number. Takes both parts, because a scan is borrowed meanwhile.
+fn schedule(reads: &mut ReadQueue, pipeline: &mut Pipeline, path: &DocumentPath, size: u64) {
+    let priority = pipeline.priority(path);
+    reads.schedule(path, size, priority, || pipeline.begin_read(path));
 }
 
 /// Returns whether the scan could not examine the location of a path.
@@ -640,51 +818,75 @@ mod tests {
         DocumentPath::new(format!("{number:04}.md")).unwrap()
     }
 
+    fn plan(queue: &mut ReadQueue, number: u64, size: u64, priority: Priority) {
+        queue.schedule(&path(number), size, priority, || number);
+    }
+
     /// Reads that start at the same time never need more memory than allowed, whether the sizes
     /// are known, unknown or wrong.
     #[test]
     fn reads_in_progress_stay_inside_their_budget() {
-        for is_known in [true, false] {
-            let mut queue = ReadQueue::default();
-            for number in 0..100 {
-                if is_known {
-                    queue.schedule(path(number), 3 * 1024 * 1024);
-                } else {
-                    queue.schedule_unknown(path(number));
+        for size in [3 * 1024 * 1024, MAX_DOCUMENT_BYTES, u64::MAX] {
+            for priority in [Priority::Background, Priority::Interactive] {
+                let mut queue = ReadQueue::default();
+                for number in 0..100 {
+                    plan(&mut queue, number, size, priority);
                 }
-            }
-            let mut started = 0;
-            let mut running = std::collections::VecDeque::new();
-            loop {
-                while let Some(read) = queue.start_next() {
-                    started += 1;
-                    running.push_back(read);
+                let mut started = 0;
+                let mut running = std::collections::VecDeque::new();
+                loop {
+                    while let Some(read) = queue.start_next(true) {
+                        started += 1;
+                        running.push_back(read);
+                    }
+                    let reserved: u64 = running.iter().map(|read| read.space).sum();
+                    assert!(reserved <= MAX_READ_BYTES);
+                    assert_eq!(reserved, queue.background_bytes + queue.urgent_bytes);
+                    // The space is free again only after the result was taken.
+                    let Some(read) = running.pop_front() else {
+                        break;
+                    };
+                    queue.finish(&read.path);
                 }
-                let reserved: u64 = running.iter().map(|(_, space)| space).sum();
-                assert!(reserved <= MAX_READ_BYTES);
-                assert_eq!(reserved, queue.running_bytes);
-                // The space is free again only after the result was taken.
-                let Some((path, _)) = running.pop_front() else {
-                    break;
-                };
-                assert!(queue.finish(&path));
+                assert_eq!(started, 100);
+                assert_eq!((queue.background_bytes, queue.urgent_bytes), (0, 0));
             }
-            assert_eq!((started, queue.running_bytes), (100, 0));
         }
     }
 
     #[test]
     fn a_document_is_never_read_twice_at_the_same_time() {
         let mut queue = ReadQueue::default();
-        queue.schedule(path(1), 1);
-        assert_eq!(queue.start_next(), Some((path(1), 1)));
-        queue.schedule_unknown(path(1));
-        assert_eq!(queue.start_next(), None);
-        // A newer read is waiting, so this result does not count.
-        assert!(!queue.finish(&path(1)));
-        assert_eq!(queue.start_next(), Some((path(1), MAX_DOCUMENT_BYTES)));
+        plan(&mut queue, 1, 1, Priority::Background);
+        assert_eq!(queue.start_next(true).unwrap().space, 1);
+        queue.schedule(&path(1), 5, Priority::Background, || 7);
+        // Merged with the read that waits already.
+        queue.schedule(&path(1), 6, Priority::Background, || panic!("a new number"));
+        assert_eq!(queue.start_next(true), None);
+        queue.finish(&path(1));
+        let next = queue.start_next(true).unwrap();
+        assert_eq!((next.generation, next.space), (7, 6));
+        queue.schedule(&path(1), 5, Priority::Background, || 8);
         queue.discard_all();
-        assert!(!queue.finish(&path(1)));
-        assert!(queue.running.is_empty() && queue.unwanted.is_empty());
+        queue.finish(&path(1));
+        assert_eq!(queue.start_next(true), None);
+        assert!(queue.running.is_empty());
+    }
+
+    #[test]
+    fn requested_documents_are_read_first() {
+        let mut queue = ReadQueue::default();
+        for number in 0..5 {
+            plan(&mut queue, number, 1, Priority::Background);
+        }
+        queue.promote(&path(3));
+        queue.promote(&path(9));
+        plan(&mut queue, 4, 1, Priority::Interactive);
+        let mut next = |has_space| queue.start_next(has_space).map(|read| read.path);
+        assert_eq!(next(false), Some(path(3)));
+        assert_eq!(next(false), Some(path(4)));
+        // The parser is behind, so nothing else is read.
+        assert_eq!(next(false), None);
+        assert_eq!(next(true), Some(path(0)));
     }
 }

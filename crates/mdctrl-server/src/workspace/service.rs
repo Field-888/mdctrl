@@ -4,16 +4,17 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use mdctrl_core::{ConfigLayerKind, ConfigWarningKind, ErrorReport};
+use mdctrl_core::{BusError, ConfigLayerKind, ConfigWarningKind, ErrorReport};
 use mdctrl_protocol::domain::workspace::{self as wire, WorkspaceStatus, WorkspaceStatusPrimitive};
 
 use super::Reconcile;
 use super::config::ActiveConfig;
 use super::open::wire_state;
 use super::scan::{ScanBatch, ScanConfirmed, ScanFinished};
-use super::state::{ReadDone, RefreshListing, RetryReads, WorkspaceState};
-use crate::assembly::{ServiceContext, ServiceSpec};
-use crate::dispatch::{QueryOutput, redact_key_path};
+use super::state::{Demand, ReadDone, RefreshListing, RetryReads, WorkspaceState};
+use crate::assembly::{RegistrationScope, ServiceContext, ServiceSpec};
+use crate::dispatch::{CommandBody, QueryOutput, redact_key_path};
+use crate::model::ParseDone;
 
 /// Workspace state shared by the services on the dispatcher thread.
 pub(crate) type SharedState = Rc<RefCell<WorkspaceState>>;
@@ -39,43 +40,47 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
             };
             Ok(QueryOutput::Ready(status.into()))
         })?;
-        let on = |state: &SharedState| Rc::clone(state);
-        let shared = on(&state);
-        scope.command(move |_: Reconcile| {
-            shared.borrow_mut().scan();
-            Ok(())
+        handle(scope, &state, |state, _: Reconcile| state.scan())?;
+        handle(scope, &state, |state, batch: ScanBatch| {
+            state.on_batch(batch);
         })?;
-        let shared = on(&state);
-        scope.command(move |batch: ScanBatch| {
-            shared.borrow_mut().on_batch(batch);
-            Ok(())
+        handle(scope, &state, |state, finished: ScanFinished| {
+            state.on_finished(finished);
         })?;
-        let shared = on(&state);
-        scope.command(move |finished: ScanFinished| {
-            shared.borrow_mut().on_finished(finished);
-            Ok(())
+        handle(scope, &state, |state, confirmed: ScanConfirmed| {
+            state.on_confirmed(confirmed);
         })?;
-        let shared = on(&state);
-        scope.command(move |confirmed: ScanConfirmed| {
-            shared.borrow_mut().on_confirmed(confirmed);
-            Ok(())
+        handle(scope, &state, |state, done: ReadDone| state.on_read(done))?;
+        handle(scope, &state, |state, done: ParseDone| {
+            state.on_parsed(done);
         })?;
-        let shared = on(&state);
-        scope.command(move |done: ReadDone| {
-            shared.borrow_mut().on_read(done);
-            Ok(())
+        handle(scope, &state, |state, demand: Demand| {
+            state.demand(&demand.path);
         })?;
-        let shared = on(&state);
-        scope.command(move |_: RetryReads| {
-            shared.borrow_mut().retry_reads();
-            Ok(())
-        })?;
-        scope.command(move |_: RefreshListing| {
-            state.borrow_mut().refresh_listing();
-            Ok(())
+        handle(scope, &state, |state, _: RetryReads| state.retry_reads())?;
+        handle(scope, &state, |state, _: RefreshListing| {
+            state.refresh_listing();
         })
     })
     .query::<WorkspaceStatusPrimitive>()
+}
+
+/// Registers a command that changes the state, and publishes the changes that it leads to.
+fn handle<T: CommandBody>(
+    scope: &mut RegistrationScope<'_, '_>,
+    state: &SharedState,
+    action: impl Fn(&mut WorkspaceState, T) + 'static,
+) -> Result<(), BusError> {
+    let state = Rc::clone(state);
+    let publisher = scope.publisher();
+    scope.command(move |command: T| {
+        let mut state = state.borrow_mut();
+        action(&mut state, command);
+        for changed in state.take_changed() {
+            publisher.publish(changed);
+        }
+        Ok(())
+    })
 }
 
 fn config_summary(config: &ActiveConfig) -> wire::ConfigSummary {

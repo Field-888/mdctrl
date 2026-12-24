@@ -6,16 +6,23 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mdctrl_core::{Document, DocumentObservation, DocumentState, ErrorReport, ObservationSource};
+use mdctrl_core::{
+    Document, DocumentMetadata, DocumentObservation, DocumentState, ErrorReport, HistoryNodeKind,
+};
+use mdctrl_protocol::domain::common::HistoryState;
+use mdctrl_protocol::domain::document::DocumentChangedReason;
 use mdctrl_protocol::domain::workspace::{
     ScanFailedRegion, ScanState, ScanSummary, WorkspaceScanUpdatedEvent,
 };
-use mdctrl_protocol::{CoverageReason, DocumentPath, DocumentRevision, DocumentVersion, Timestamp};
+use mdctrl_protocol::{
+    CoverageReason, DocumentFingerprint, DocumentPath, DocumentRevision, DocumentVersion, Timestamp,
+};
 
-use super::read::{SourceBytes, UnreadableReason};
+use super::read::UnreadableReason;
 use super::scan::FileStamp;
 use crate::dispatch::internal;
 use crate::logging::Log;
+use crate::model::{Candidate, Change, Gap, Observed, ParseFailure, Seen};
 use crate::util::Clock;
 
 /// Last observation of a document.
@@ -26,15 +33,159 @@ pub(crate) struct PublishedDocument {
     /// File facts of the last successful read.
     pub stamp: Option<FileStamp>,
     pub unreadable: Option<UnreadableReason>,
+    /// Whether the last readable content has a model.
+    pub parse: Result<(), ParseFailure>,
+    pub history: HistoryState,
+    /// Last state other than `Unknown`, which history does not record.
+    last_known: Option<DocumentState>,
 }
 
-/// New state of a document.
-pub(crate) enum Observed {
-    Present(SourceBytes),
-    Unreadable(UnreadableReason),
-    /// The state cannot be determined. Earlier content stays known.
-    Unknown,
-    Deleted,
+impl PublishedDocument {
+    /// Makes the observation that a change leads to, and the document as it will be published.
+    ///
+    /// Everything that clients see of a content comes from the same [`Candidate`].
+    fn after(
+        base: Option<&Self>,
+        path: &DocumentPath,
+        candidate: Candidate,
+        next_revision: impl FnOnce() -> DocumentRevision,
+    ) -> (DocumentObservation, Self) {
+        let mut observation = DocumentObservation {
+            path: path.clone(),
+            state: DocumentState::Present,
+            version: None,
+            size: None,
+            modified_at: None,
+            metadata: None,
+            observed_at: candidate.at.clone(),
+            source: candidate.source,
+        };
+        let mut stamp = base.and_then(|base| base.stamp);
+        let mut unreadable = None;
+        let mut parse = base.map_or(Ok(()), |base| base.parse);
+        let content = match candidate.change {
+            Change::Content(content, parsed) => {
+                let version = DocumentVersion {
+                    fingerprint: parsed.fingerprint,
+                    revision: next_revision(),
+                };
+                parse = parsed.model.map(|_| ());
+                Some((content, Some(version), parsed.metadata))
+            }
+            Change::Restored(content, _) => {
+                let document = base.map(|base| &base.document);
+                let version = document.and_then(Document::version).cloned();
+                let metadata = document.map(Document::metadata).cloned();
+                Some((content, version, metadata.unwrap_or_default()))
+            }
+            Change::Gap(gap) => {
+                observation.state = gap.state();
+                if let Gap::Unreadable(reason) = gap {
+                    unreadable = Some(reason);
+                }
+                None
+            }
+        };
+        if let Some((content, version, metadata)) = content {
+            observation.version = version;
+            observation.size = Some(content.size);
+            observation.modified_at = content.modified_at;
+            observation.metadata = Some(metadata);
+            stamp = Some(content.stamp);
+        }
+        let document = match base {
+            Some(base) => {
+                let mut document = base.document.clone();
+                document.observe(&observation);
+                document
+            }
+            None => Document::from_observation(&observation),
+        };
+        let last_known = match observation.state {
+            DocumentState::Unknown => base.and_then(|base| base.last_known),
+            state => Some(state),
+        };
+        let document = Self {
+            document,
+            observed_at: candidate.at,
+            stamp,
+            unreadable,
+            parse,
+            history: HistoryState::Lagged,
+            last_known,
+        };
+        (observation, document)
+    }
+
+    /// Notes that the same state was seen again. The file can have another time nevertheless.
+    pub(crate) fn touch(&mut self, seen: &Seen) {
+        self.observed_at = seen.at.clone();
+        match &seen.observed {
+            Observed::Content(content) => {
+                self.stamp = Some(content.stamp);
+                if self.document.modified_at() != content.modified_at.as_ref() {
+                    let document = &self.document;
+                    let observation = DocumentObservation {
+                        path: document.path().clone(),
+                        state: DocumentState::Present,
+                        version: document.version().cloned(),
+                        size: Some(content.size),
+                        modified_at: content.modified_at.clone(),
+                        metadata: Some(DocumentMetadata::clone(document.metadata())),
+                        observed_at: seen.at.clone(),
+                        source: seen.source,
+                    };
+                    self.document.observe(&observation);
+                }
+            }
+            Observed::Gap(Gap::Unreadable(reason)) => self.unreadable = Some(*reason),
+            Observed::Gap(_) => {}
+        }
+    }
+
+    /// Returns whether this was the last readable content.
+    pub(crate) fn has_content(&self, fingerprint: &DocumentFingerprint) -> bool {
+        let version = self.document.version();
+        version.is_some_and(|version| version.fingerprint == *fingerprint)
+    }
+
+    /// Reason to tell subscribers about the document, if there is one.
+    ///
+    /// `recorded` is what history made of the observation. It decides only when this server has not
+    /// seen the document before.
+    pub(crate) fn reason(
+        &self,
+        base: Option<&Self>,
+        recorded: Option<HistoryNodeKind>,
+    ) -> Option<DocumentChangedReason> {
+        let state = self.document.state();
+        let Some(last) = base.and_then(|base| base.last_known) else {
+            return recorded.map(|kind| match kind {
+                HistoryNodeKind::Created => DocumentChangedReason::Created,
+                HistoryNodeKind::Modified => DocumentChangedReason::Modified,
+                HistoryNodeKind::Deleted => DocumentChangedReason::Deleted,
+                HistoryNodeKind::Unreadable => DocumentChangedReason::Unreadable,
+                HistoryNodeKind::Restored => DocumentChangedReason::Restored,
+                HistoryNodeKind::Merged => DocumentChangedReason::Merged,
+            });
+        };
+        match state {
+            DocumentState::Unknown => None,
+            DocumentState::Present if last != DocumentState::Present => {
+                Some(DocumentChangedReason::Restored)
+            }
+            DocumentState::Present => {
+                let version = self.document.version();
+                let is_same = version
+                    .zip(base)
+                    .is_some_and(|(version, base)| base.has_content(&version.fingerprint));
+                (!is_same).then_some(DocumentChangedReason::Modified)
+            }
+            state if state == last => None,
+            DocumentState::Unreadable => Some(DocumentChangedReason::Unreadable),
+            DocumentState::Deleted => Some(DocumentChangedReason::Deleted),
+        }
+    }
 }
 
 /// State of the scan as shown to clients.
@@ -106,8 +257,8 @@ impl Catalog {
     }
 
     /// Current state of a document, including deleted ones.
-    pub(crate) fn get(&self, path: &DocumentPath) -> Option<&PublishedDocument> {
-        self.documents.get(path).map(Arc::as_ref)
+    pub(crate) fn get(&self, path: &DocumentPath) -> Option<&Arc<PublishedDocument>> {
+        self.documents.get(path)
     }
 
     /// Returns whether a document is known and not deleted.
@@ -128,75 +279,45 @@ impl Catalog {
         self.is_changed
     }
 
-    /// Records an observation.
+    /// Makes an observation and the document that it leads to. Nothing is published yet.
     ///
-    /// Until SV-05 adds parsing an observation has no metadata, so documents have no title, tags
-    /// or life cycle.
-    pub(crate) fn publish(
+    /// A new content gets the next revision, which is never used twice in one server lifetime.
+    pub(crate) fn prepare(
         &mut self,
         path: &DocumentPath,
-        observed: Observed,
-        observed_at: Timestamp,
-        source: ObservationSource,
-    ) {
-        let previous = self.documents.get(path);
-        let mut observation = DocumentObservation {
-            path: path.clone(),
-            state: DocumentState::Unknown,
-            version: None,
-            size: None,
-            modified_at: None,
-            metadata: None,
-            observed_at: observed_at.clone(),
-            source,
-        };
-        let mut stamp = previous.and_then(|published| published.stamp);
-        let mut unreadable = None;
-        match observed {
-            Observed::Present(bytes) => {
-                let known = previous
-                    .and_then(|published| published.document.version())
-                    .filter(|version| version.fingerprint == bytes.fingerprint);
-                let version = known.cloned().unwrap_or_else(|| {
-                    self.last_revision += 1;
-                    DocumentVersion {
-                        fingerprint: bytes.fingerprint,
-                        revision: DocumentRevision(self.last_revision),
-                    }
-                });
-                observation.state = DocumentState::Present;
-                observation.version = Some(version);
-                observation.size = Some(bytes.size);
-                observation.modified_at = bytes.modified_at;
-                stamp = Some(bytes.stamp);
-            }
-            Observed::Unreadable(reason) => {
-                observation.state = DocumentState::Unreadable;
-                unreadable = Some(reason);
-            }
-            Observed::Unknown => {}
-            Observed::Deleted => observation.state = DocumentState::Deleted,
+        candidate: Candidate,
+    ) -> (DocumentObservation, PublishedDocument) {
+        let base = self.documents.get(path).map(Arc::as_ref);
+        PublishedDocument::after(base, path, candidate, || {
+            self.last_revision += 1;
+            DocumentRevision(self.last_revision)
+        })
+    }
+
+    /// Replaces what clients see of a document.
+    pub(crate) fn publish(&mut self, published: PublishedDocument) -> Arc<PublishedDocument> {
+        let published = Arc::new(published);
+        let path = published.document.path().clone();
+        let previous = self.documents.get(&path);
+        self.is_changed |= previous.map(|found| &found.document) != Some(&published.document);
+        self.documents.insert(path, Arc::clone(&published));
+        published
+    }
+
+    /// Notes that the published state was seen again.
+    pub(crate) fn touch(&mut self, path: &DocumentPath, seen: &Seen) {
+        if let Some(found) = self.documents.get(path) {
+            let mut published = PublishedDocument::clone(found);
+            published.touch(seen);
+            self.publish(published);
         }
-        let previous = self
-            .documents
-            .get(path)
-            .map(|published| &published.document);
-        let document = match previous {
-            Some(previous) => {
-                let mut document = previous.clone();
-                document.observe(&observation);
-                document
-            }
-            None => Document::from_observation(&observation),
-        };
-        self.is_changed |= previous != Some(&document);
-        let published = PublishedDocument {
-            document,
-            observed_at,
-            stamp,
-            unreadable,
-        };
-        self.documents.insert(path.clone(), Arc::new(published));
+    }
+
+    /// Notes whether the last readable content has a model.
+    pub(crate) fn set_parse(&mut self, path: &DocumentPath, parse: Result<(), ParseFailure>) {
+        if let Some(found) = self.documents.get_mut(path) {
+            Arc::make_mut(found).parse = parse;
+        }
     }
 
     /// Forgets a document that exists but is no longer part of the workspace.
@@ -286,32 +407,36 @@ fn next_update(clock: &dyn Clock, last: &Timestamp) -> Option<Timestamp> {
 mod tests {
     use std::time::Duration;
 
-    use mdctrl_protocol::{ByteSize, DocumentFingerprint};
+    use mdctrl_core::ObservationSource;
+    use mdctrl_protocol::ByteSize;
 
     use super::*;
-    use crate::util::{ManualClock, fingerprint};
+    use crate::model::ParsedDocument;
+    use crate::util::ManualClock;
+    use crate::workspace::testing::source;
 
     fn path(text: &str) -> DocumentPath {
         DocumentPath::new(text).unwrap()
     }
 
-    fn source(text: &str) -> SourceBytes {
-        SourceBytes {
-            text: text.into(),
-            fingerprint: DocumentFingerprint::new(fingerprint(text.as_bytes())).unwrap(),
-            size: ByteSize(text.len() as u64),
-            modified_at: None,
-            stamp: FileStamp {
-                size: text.len() as u64,
-                modified: None,
-                identity: None,
-            },
-        }
+    fn publish(catalog: &mut Catalog, name: &str, change: Change) {
+        let candidate = Candidate {
+            change,
+            at: Timestamp::from_unix_millis(5).unwrap(),
+            source: ObservationSource::InitialScan,
+        };
+        let (_, published) = catalog.prepare(&path(name), candidate);
+        catalog.publish(published);
     }
 
-    fn publish(catalog: &mut Catalog, name: &str, observed: Observed) {
-        let at = Timestamp::from_unix_millis(5).unwrap();
-        catalog.publish(&path(name), observed, at, ObservationSource::InitialScan);
+    fn content(text: &str) -> Change {
+        let source = source(text);
+        let parsed = ParsedDocument::new(source.fingerprint.clone(), Err(ParseFailure::Limit));
+        Change::Content(source, parsed)
+    }
+
+    fn unknown() -> Change {
+        Change::Gap(Gap::Unknown)
     }
 
     fn millis(catalog: &Catalog) -> i64 {
@@ -319,31 +444,23 @@ mod tests {
     }
 
     #[test]
-    fn revisions_count_contents_and_survive_gaps() {
+    fn gaps_keep_what_is_known_about_the_content() {
         let mut catalog = Catalog::new(&ManualClock::new(0));
-        let revision = |catalog: &Catalog, name: &str| {
-            let document = &catalog.get(&path(name)).unwrap().document;
-            document.version().unwrap().revision.0
-        };
-        publish(&mut catalog, "a.md", Observed::Present(source("one")));
-        publish(&mut catalog, "b.md", Observed::Present(source("one")));
-        publish(&mut catalog, "a.md", Observed::Present(source("one")));
-        assert_eq!(
-            (revision(&catalog, "a.md"), revision(&catalog, "b.md")),
-            (1, 2)
-        );
+        publish(&mut catalog, "a.md", content("one"));
         for gap in [
-            Observed::Unknown,
-            Observed::Unreadable(UnreadableReason::SizeLimit),
-            Observed::Deleted,
+            Gap::Unknown,
+            Gap::Unreadable(UnreadableReason::SizeLimit),
+            Gap::Deleted,
         ] {
-            publish(&mut catalog, "a.md", gap);
-            let document = &catalog.get(&path("a.md")).unwrap().document;
+            publish(&mut catalog, "a.md", Change::Gap(gap));
+            let published = catalog.get(&path("a.md")).unwrap();
+            let document = &published.document;
+            assert_eq!(document.state(), gap.state());
             assert_eq!(document.size(), Some(ByteSize(3)));
-            assert_eq!(revision(&catalog, "a.md"), 1);
+            assert_eq!(document.version().unwrap().revision.0, 1);
+            assert_eq!(published.parse, Err(ParseFailure::Limit));
+            assert!(published.stamp.is_some());
         }
-        publish(&mut catalog, "a.md", Observed::Present(source("two")));
-        assert_eq!(revision(&catalog, "a.md"), 3);
     }
 
     #[test]
@@ -352,16 +469,16 @@ mod tests {
         let mut catalog = Catalog::new(&clock);
         let mut times = vec![millis(&catalog)];
         for round in 0..3 {
-            publish(&mut catalog, &format!("{round}.md"), Observed::Unknown);
+            publish(&mut catalog, &format!("{round}.md"), unknown());
             catalog.refresh(&clock, &Log::default()).unwrap();
             times.push(millis(&catalog));
         }
         clock.set_wall(-3_600_000);
-        publish(&mut catalog, "back.md", Observed::Unknown);
+        publish(&mut catalog, "back.md", unknown());
         catalog.refresh(&clock, &Log::default()).unwrap();
         times.push(millis(&catalog));
         clock.set_wall(5_000);
-        publish(&mut catalog, "forward.md", Observed::Unknown);
+        publish(&mut catalog, "forward.md", unknown());
         catalog.refresh(&clock, &Log::default()).unwrap();
         times.push(millis(&catalog));
         assert_eq!(times, [1_000, 1_001, 1_002, 1_003, 1_004, 5_000]);
@@ -381,33 +498,33 @@ mod tests {
             }
             event.map(|event| event.documents)
         };
-        publish(&mut catalog, "a.md", Observed::Present(source("one")));
+        publish(&mut catalog, "a.md", content("one"));
         assert_eq!(refresh(&mut catalog), Some(1));
 
         // Another content changes the listing without an event.
         let before = catalog.listing().unwrap();
-        publish(&mut catalog, "a.md", Observed::Present(source("three")));
+        publish(&mut catalog, "a.md", content("three"));
         assert_eq!(refresh(&mut catalog), None);
         let after = catalog.listing().unwrap();
         assert!(after.summary.updated_at.as_str() > before.summary.updated_at.as_str());
         assert_eq!(after.documents[0].document.size(), Some(ByteSize(5)));
 
-        publish(&mut catalog, "a.md", Observed::Unknown);
+        publish(&mut catalog, "a.md", unknown());
         assert_eq!(refresh(&mut catalog), Some(1));
         publish(
             &mut catalog,
             "a.md",
-            Observed::Unreadable(UnreadableReason::InvalidUtf8),
+            Change::Gap(Gap::Unreadable(UnreadableReason::InvalidUtf8)),
         );
         assert_eq!(refresh(&mut catalog), Some(1));
 
         // A rename keeps the number of documents.
-        publish(&mut catalog, "a.md", Observed::Deleted);
-        publish(&mut catalog, "b.md", Observed::Present(source("three")));
+        publish(&mut catalog, "a.md", Change::Gap(Gap::Deleted));
+        publish(&mut catalog, "b.md", content("three"));
         assert_eq!(refresh(&mut catalog), Some(1));
 
         // Nothing is left of a document that came and went.
-        publish(&mut catalog, "c.md", Observed::Unknown);
+        publish(&mut catalog, "c.md", unknown());
         catalog.remove(&path("c.md"));
         assert_eq!(refresh(&mut catalog), None);
 
@@ -427,12 +544,12 @@ mod tests {
         let clock = ManualClock::new(LAST - 1);
         let (log, messages) = Log::recording();
         let mut catalog = Catalog::new(&clock);
-        publish(&mut catalog, "a.md", Observed::Unknown);
+        publish(&mut catalog, "a.md", unknown());
         assert!(catalog.refresh(&clock, &log).is_some());
         assert_eq!(millis(&catalog), LAST);
         let listing = catalog.listing().unwrap();
         for name in ["b.md", "c.md"] {
-            publish(&mut catalog, name, Observed::Unknown);
+            publish(&mut catalog, name, unknown());
             assert!(catalog.refresh(&clock, &log).is_none());
             let report = catalog.listing().unwrap_err();
             assert_eq!(report.primary().code().as_ref(), "internal");

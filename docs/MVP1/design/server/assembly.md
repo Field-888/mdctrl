@@ -323,7 +323,7 @@ pub(crate) type Resume<T> =
 
 - `Ready` 用于 `document.list`、`document.metadata`、`workspace.status` 和 `index.status`。
 - `Run` 用于检索、查找与链接图。
-- `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。流水线用 `PathReady { path, is_model_settled }` 通知分派线程。文档已删除或解析失败、不会再有模型时，`is_model_settled` 同样为 `true`，否则等待模型的请求只能等到超时。
+- `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。流水线用 [`PathReady`](document-model.md#72-请求处理) 通知分派线程，其中含路径、查找结果与 `is_model_settled`。文档已删除或解析失败、不会再有模型时，`is_model_settled` 同样为 `true`，否则等待模型的请求只能等到超时。
 
 `QueryContext` 提供截止时间、取消标记和 SQLite 中断句柄的登记位置，索引连接由 `IndexHandle` 借出。任务在开始前、布局前后和每条 SQL 之间检查两者。正在执行的 SQL 由分派线程的定时器通过 SQLite 中断句柄打断。到期返回 `runtime.timeout`，取消返回 `runtime.cancelled`。
 
@@ -334,10 +334,12 @@ pub(crate) type Resume<T> =
 | 内部命令 | 发起时机 | 处理 |
 | --- | --- | --- |
 | `workspace.reconcile` | 监听溢出、轮询到期、忽略规则或配置变化 | 合并为一次待执行的对账 |
-| `history.observe` | 解析完成并复核通过 | 把观察交给历史线程 |
+| `workspace.demand` | 请求等待尚未发布的文档或已淘汰的模型 | 提升该路径的读取与解析，必要时安排读取 |
 | `history.observe_view` | `document.view` 成功 | 更新最近观察，按路径合并 |
 | `history.replay_lagged` | 历史库不可用、补记队列非空或需要对账时，按[重试规则](history.md#5-滞后与补记)定时触发 | 请求历史线程补记 |
 | `index.enqueue` | 文档发布、扫描结束、配置变化 | 把路径并入脏集合 |
+
+观察不经过 `FollowUpQueue`：队列溢出时会丢弃命令，而观察不能丢失。流水线在发布前直接调用历史端的 `observe`。
 
 ### 5.4 ServerCore
 
@@ -421,9 +423,9 @@ Job 命令在执行前检查截止时间：已经到期就返回 `runtime.timeou
 
 | `ServiceId` | 所在模块 | 查询 | 命令 | 对外事件 |
 | --- | --- | --- | --- | --- |
-| `workspace` | workspace | `workspace.status` | `workspace.reconcile` | `workspace.config_changed`、`workspace.scan_updated` |
+| `workspace` | workspace | `workspace.status` | `workspace.reconcile`、`workspace.demand` | `workspace.config_changed`、`workspace.scan_updated` |
 | `document` | document | `document.list`、`document.metadata`、`document.outline`、`document.view`、`document.links`、`document.backlinks` | — | `document.changed` |
-| `history` | history | — | `history.observe`、`history.observe_view`、`history.replay_lagged` | `history.changed` |
+| `history` | history | — | `history.observe_view`、`history.replay_lagged` | `history.changed` |
 | `index` | index | `index.status` | `index.update`、`index.rebuild`、`index.enqueue` | `index.updated`、`index.failed` |
 | `search` | index | `search.query`、`search.find` | — | — |
 

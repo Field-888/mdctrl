@@ -9,16 +9,23 @@ use crate::{document, workspace};
 
 /// Service primitives with a complete implementation. The server starts only when this covers the
 /// whole catalog of the requested mode.
-///
-/// `document.list` works, but it is missing here until SV-05 supplies titles and tags.
-pub(super) const IMPLEMENTED: &[&str] = &["workspace.status"];
+pub(super) const IMPLEMENTED: &[&str] = &[
+    "workspace.status",
+    "document.list",
+    "document.metadata",
+    "document.outline",
+];
 
 /// Builds the services in registration order.
 pub(super) fn build_services(context: ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> {
     let state = workspace::start(&context)?;
     let mut services = vec![workspace::service(&context, &state)];
     if context.mode == StartupMode::Full {
-        services.push(document::service(&state, LIMITS.max_results));
+        services.push(document::service(
+            &state,
+            &context.links,
+            LIMITS.max_results,
+        ));
     }
     Ok(services)
 }

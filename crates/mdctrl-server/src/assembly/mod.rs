@@ -2,6 +2,7 @@
 
 mod catalog;
 mod options;
+mod pipeline;
 mod route;
 mod runtime;
 mod services;
@@ -17,12 +18,13 @@ mod tests;
 #[cfg(test)]
 mod workspace_tests;
 
-pub(crate) use catalog::ServiceSpec;
 #[cfg(test)]
 pub(crate) use catalog::build_catalog;
+pub(crate) use catalog::{RegistrationScope, ServiceSpec};
 pub use options::{InitItem, InitOptions, InitReport, ServerOptions, StartupMode};
+pub(crate) use pipeline::{DocumentChanged, Pipeline};
 pub(crate) use runtime::ServiceLinks;
 pub use shutdown::ServerHandle;
 pub(crate) use start::ServiceContext;
 pub use start::{init_workspace, start_embedded};
-pub(crate) use threads::{WorkerPool, report_end};
+pub(crate) use threads::{Priority, PriorityPool, READ_THREADS, Threads, WorkerPool, report_end};

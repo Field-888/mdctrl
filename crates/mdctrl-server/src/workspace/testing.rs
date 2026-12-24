@@ -4,8 +4,28 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mdctrl_protocol::{ByteSize, DocumentFingerprint};
+
 pub(crate) use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
-use crate::util::Fallback;
+use super::read::SourceBytes;
+use super::scan::FileStamp;
+use crate::util::{Fallback, fingerprint};
+
+/// Content of a file with this text.
+pub(crate) fn source(text: &str) -> SourceBytes {
+    let size = u64::try_from(text.len()).unwrap();
+    SourceBytes {
+        text: text.into(),
+        fingerprint: DocumentFingerprint::new(fingerprint(text.as_bytes())).unwrap(),
+        size: ByteSize(size),
+        modified_at: None,
+        stamp: FileStamp {
+            size,
+            modified: None,
+            identity: None,
+        },
+    }
+}
 
 /// Kind of a file system operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

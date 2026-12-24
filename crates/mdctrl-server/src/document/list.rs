@@ -1,33 +1,16 @@
 //! `document.list`: pages of the published listing.
 
-use std::rc::Rc;
-
 use mdctrl_core::{ErrorReport, WorkspaceError, validate_document_path};
-use mdctrl_protocol::domain::document::{
-    DocumentListPrimitive, DocumentListReply, DocumentListRequest,
-};
+use mdctrl_protocol::domain::document::{DocumentListReply, DocumentListRequest};
 use mdctrl_protocol::validate::validate_path_prefix;
 use mdctrl_protocol::{LimitKind, PageInfo};
 
 use super::project;
-use crate::assembly::ServiceSpec;
-use crate::dispatch::{QueryOutput, ServerError};
-use crate::workspace::{Listing, SharedState};
+use crate::dispatch::ServerError;
+use crate::workspace::Listing;
 
-/// Describes the document service.
-pub(crate) fn service(state: &SharedState, max_results: u32) -> ServiceSpec {
-    let state = Rc::clone(state);
-    ServiceSpec::new("document", move |scope| {
-        scope.query::<DocumentListPrimitive>(move |query| {
-            let listing = state.borrow().listing()?;
-            let reply = page(&listing, &query.payload, max_results)?;
-            Ok(QueryOutput::Ready(reply.into()))
-        })
-    })
-    .query::<DocumentListPrimitive>()
-}
-
-fn page(
+/// Cuts one page out of a listing.
+pub(super) fn page(
     listing: &Listing,
     request: &DocumentListRequest,
     max_results: u32,

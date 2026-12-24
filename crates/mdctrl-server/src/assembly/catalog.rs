@@ -121,7 +121,6 @@ impl RegistrationScope<'_, '_> {
     }
 
     /// Subscribes to an event of any service.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by the pipeline, SV-05"))]
     pub(crate) fn event<E: BusEvent + 'static>(
         &mut self,
         topic: &str,
@@ -132,7 +131,6 @@ impl RegistrationScope<'_, '_> {
     }
 
     /// Returns a handle that publishes events after the current command succeeded.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by the pipeline, SV-05"))]
     pub(crate) fn publisher(&self) -> EventPublisher {
         self.registrar.publisher()
     }

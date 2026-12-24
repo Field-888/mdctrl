@@ -28,17 +28,19 @@ use super::root::{
 use super::server_file::{self, ServerFile, ServerState};
 use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::logging::Log;
+use crate::model::{Parse, parse_document};
 use crate::util::{Clock, SystemClock};
 
 const HISTORY_DIR: &str = ".mdctrl/history";
 
-/// Access to everything outside the process, replaced in tests.
+/// Access to everything outside the process, and the parser. Replaced in tests.
 #[derive(Clone)]
 pub(crate) struct Host {
     pub fs: Arc<dyn Fs>,
     pub clock: Arc<dyn Clock>,
     pub assemble_config: AssembleConfig,
     pub log: Log,
+    pub parse: Parse,
 }
 
 impl Default for Host {
@@ -48,6 +50,7 @@ impl Default for Host {
             clock: Arc::new(SystemClock),
             assemble_config: mdctrl_core::assemble_config,
             log: Log::default(),
+            parse: Arc::new(parse_document),
         }
     }
 }

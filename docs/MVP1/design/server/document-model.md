@@ -33,7 +33,7 @@ src/model/
 src/document/
   mod.rs
   service.rs      document 服务与六个查询
-  waiters.rs      等待路径稳定的请求
+  list.rs         清单分页
   project.rs      Document 到协议 DTO 的投影
 src/assembly/
   pipeline.rs     读取、解析、历史、发布的串接
@@ -57,27 +57,26 @@ src/assembly/
 ## 3 核心类型
 
 ```rust
+pub(crate) enum Gap { Unreadable(UnreadableReason), Unknown, Deleted }
+
+pub(crate) enum Observed { Content(SourceBytes), Gap(Gap) }
+
+/// Finding of a read or a scan.
+pub(crate) struct Seen { observed: Observed, at: Timestamp, source: ObservationSource }
+
 pub(crate) struct PathSlot {
     /// Only the latest scheduled read can replace the target.
     pending_read: Option<u64>,
-    /// Latest accepted read.
+    /// Latest accepted finding: a content without a model, or a complete candidate that waits
+    /// until the observation before is published.
     target: Option<Target>,
     running: Option<ParseRun>,
     /// Sent to history and awaiting its result. Never withdrawn.
     committing: Option<Committing>,
-    /// Parsed while another observation is committing.
-    parsed: Option<ParsedTarget>,
-}
-
-pub(crate) enum Target {
-    Content(SourceBytes),
-    /// Unreadable, missing or unknown. Needs no parsing.
-    State(StateObservation),
-}
-
-pub(crate) struct ParseRun {
-    run_id: u64,
-    fingerprint: DocumentFingerprint,
+    /// A request waits for the document.
+    is_wanted: bool,
+    /// The document left the workspace while history was working on it.
+    is_forgotten: bool,
 }
 
 pub(crate) struct ParsedDocument {
@@ -86,23 +85,23 @@ pub(crate) struct ParsedDocument {
     pub fingerprint: DocumentFingerprint,
 }
 
-pub(crate) enum SlotAction {
+pub(crate) enum Step {
     None,
-    /// Same content: refresh observation time only.
-    Touch { observed_at: Timestamp },
-    StartParse { source: SourceBytes, priority: Priority },
-    Commit(DocumentObservation),
-    Publish { observation: DocumentObservation, history: HistoryState },
-}
-
-impl PathSlot {
-    pub(crate) fn begin_read(&mut self, generation: u64);
-    pub(crate) fn accept_read(&mut self, generation: u64, base: &Baseline, target: Target, priority: Priority) -> SlotAction;
-    pub(crate) fn parse_finished(&mut self, run_id: u64, parsed: ParsedDocument) -> SlotAction;
-    pub(crate) fn history_finished(&mut self, ack: HistoryAck) -> Vec<SlotAction>;
-    pub(crate) fn is_stable(&self, base: &Baseline) -> bool;
+    /// Same state: refresh the observation time only.
+    Touch(Seen),
+    Parse(SourceBytes),
+    /// Another content is being parsed. Take the job back if it has not started.
+    Supersede { run_id: u64 },
+    /// Make the observation and hand it to history.
+    Commit(Candidate),
+    /// Parsed only because the model was evicted.
+    Loaded(Seen, ParsedDocument),
+    /// There is no such document, and there was none before.
+    Absent,
 }
 ```
+
+每次调用返回下一步 `Step`，由 `pipeline.rs` 执行。执行结果再交回 `PathSlot`，直到返回 `None`。
 
 `PathSlot` 只在路径有未完成工作时存在。路径稳定且没有待返回的有效读取时才移除槽。每条路径最多有一个正在运行的解析和一个待解析目标。
 
@@ -122,7 +121,7 @@ sequenceDiagram
   D->>P: 内容不同，提交解析
   P-->>D: DocModel 与元数据
   Note over D: ② 复核仍为当前目标，分配修订号，形成观察，安装模型
-  D->>H: 同一份观察
+  D->>H: 同一份观察与编号
   H-->>D: synced 或 lagged
   Note over D: ③ 更新清单
   D->>X: document.changed
@@ -130,7 +129,7 @@ sequenceDiagram
 
 **① 接受读取结果。** 分派线程为每次实际调度的读取分配本次启动内唯一、递增的 `generation`，在入队前通过 `begin_read` 登记为该路径的 `pending_read`。初扫、对账、监听、交互请求和索引补取共用这一规则。合并到已有读取的请求沿用原代次。
 
-结果返回时先按路径查找已有的槽。槽已移除、代次不匹配或路径已被新规则排除时丢弃结果，不重建槽、不改目标、不更新观察时间。缺失确认、错误和 `Unstable` 也经过同一检查。只有当前代次能清除 `pending_read`，其中 `Unstable` 安排重试。初扫等待的是路径的首次发布，读取被替代时由新代次接续。有效结果改写当前目标后，再决定动作：
+结果返回时先按路径查找已有的槽。槽已移除、代次不匹配或路径已被新规则排除时丢弃结果，不重建槽、不改目标、不更新观察时间。缺失确认、错误和 `Unstable` 也经过同一检查。只有当前代次能清除 `pending_read`，其中 `Unstable` 安排重试。初扫等待的是路径的首次发布，读取被替代时由新代次接续。扫描的差分与缺失确认同样包含已读取、尚未发布的文档，否则解析期间删除的文件之后仍会发布。有效结果改写当前目标后，再决定动作：
 
 | 读取结果 | 动作 |
 | --- | --- |
@@ -142,7 +141,7 @@ sequenceDiagram
 | 不可读、缺失或未知，且与当前状态不同 | 直接形成状态观察 |
 | 与当前状态相同的状态结果 | 只更新观察时间 |
 
-**② 复核并形成观察。** 解析结果带有 `run_id` 和指纹，两者都与当前目标一致才采用，否则丢弃并启动待解析目标。通过后分配修订号，生成一份 `DocumentObservation`，把模型放入缓存，再发送 `history.observe`。
+**② 复核并形成观察。** 解析结果带有 `run_id` 和指纹，两者都与当前目标一致才采用，否则丢弃并启动待解析目标。通过后分配修订号，生成一份 `DocumentObservation`，把模型放入缓存，再交给历史端。历史端可以立即返回结果，也可以稍后带编号返回，编号不符的结果不采用。
 
 从这一刻起观察不再撤销，并成为新的比较基准。此后读到的新内容可以先解析，但要等它发布后才能进入 ②。这保证历史提交过的内容一定会发布，顺序也一致。
 
@@ -215,6 +214,7 @@ impl ParsePool {
 - 线程数为可用并行度减 1，限制在 1 到 4。先取交互队列；多于一个线程时，后台任务最多占用线程数减 1。
 - 用户请求的文档进入交互队列，已在后台排队的会被提升。初扫、对账和索引补取使用后台队列。
 - 一个任务依次执行 `parse`、`build_doc_model` 和元数据转换。元数据直接取自 `DocModel.metadata`，其中标题、标签和生命周期已由 render 调用 core 规则处理，server 只做字段搬运。
+- 等待解析的内容达到 64 篇或 64 MiB 时，暂停后台读取。用户请求的读取不受此限制。
 - 运行中的解析不能中断，耗时由[限制](#62-解析限制)约束。
 - 单次解析用 `catch_unwind` 包裹，panic 转为 `ParseFailure::Internal`。
 
@@ -271,7 +271,7 @@ impl ModelCache {
 | 原语 | 数据来源 | 是否等待 |
 | --- | --- | --- |
 | `document.list` | [已发布列表](workspace.md#8-已发布清单与状态)，最多滞后 250 ms | 不等待 |
-| `document.metadata` | 已发布观察 | 已有观察时不等待 |
+| `document.metadata` | 已发布观察。`Unreadable` 与 `Unknown` 的文档返回当前状态和最后可读的元数据 | 已有观察且状态不是 `Deleted` 时不等待。否则读取一次，仍不存在时返回 `document.not_found` |
 | `document.outline` | 已发布版本的 DocModel | 等待路径稳定且模型可用 |
 | `document.view` | 已发布版本的 DocModel 与布局 | 同上 |
 | `document.links`、`document.backlinks` | 索引快照 | 不等待，见[链接图](search-links.md#5-链接图) |
@@ -280,23 +280,28 @@ impl ModelCache {
 
 ### 7.2 请求处理
 
+等待的请求由分派线程的等待表保存，见 [assembly 第 5.2 节](assembly.md#52-查询不等待)。路径有结果时，流水线发出 `PathReady`：
+
 ```rust
-pub(crate) struct PathWaiter {
+pub(crate) struct PathReady {
     pub path: DocumentPath,
-    pub deadline: Instant,
-    pub expected: Option<DocumentVersion>,
-    pub need_model: bool,
-    pub resume: Box<dyn FnOnce(PathReady) -> WaiterOutcome>,
+    pub found: Found,
+    /// Whether the published state is the last accepted one, so that no other model will come.
+    pub is_model_settled: bool,
 }
 
-pub(crate) struct PathReady {
-    pub document: Arc<PublishedDocument>,
-    pub model: Option<Arc<DocModel>>,
-    pub snapshot: Arc<WorkspaceSnapshot>,
+pub(crate) enum Found {
+    Document { document: Arc<PublishedDocument>, model: Option<Arc<DocModel>> },
+    /// No document was ever seen there.
+    Missing,
+    Unknown,
+    Rejected,
 }
 ```
 
-以上为接入文档流水线后的形状。SV-03 的分派循环已实现登记、唤醒、截止与取消，此时 `PathReady` 只含 `path` 与 `is_model_settled`，由 SV-05、SV-06 加入文档、模型和快照。
+查询处理器不修改状态。需要读取或模型时，它把内部命令 `workspace.demand` 放入 `FollowUpQueue`，由该命令提升优先级、安排读取，路径已经稳定时立即发出 `PathReady`。队列溢出时该命令可能被丢弃，请求按截止时间超时，由 client 重试。清单快照 `WorkspaceSnapshot` 由 SV-06 加入。
+
+没有文档时，`Missing` 返回 `document.not_found`，`Unknown` 返回 `document.state_unknown`，`Rejected` 返回 `path.rejected`。请求中的未知路径读到 `Unknown` 时不建立清单条目。
 
 `document.view` 的流程：
 

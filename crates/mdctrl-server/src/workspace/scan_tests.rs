@@ -15,11 +15,12 @@ use super::anchor::Anchor;
 use super::boundary_tests::git;
 use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::path::{Listings, Presence, WorkspaceHandle};
-use super::read::{MAX_DOCUMENT_BYTES, ReadOutcome, SourceBytes, UnreadableReason};
+use super::read::{ReadOutcome, SourceBytes, UnreadableReason};
 use super::rules::ScanRules;
 use super::scan::{Absence, Coverage, ScanEntry, confirm, enumerate, find_listed};
 use crate::dispatch::{CancelToken, report_to_error_info};
 use crate::logging::Log;
+use crate::model::MAX_DOCUMENT_BYTES;
 use crate::util::testing::TempDir;
 use crate::util::{Fallback, ManualClock, SystemClock};
 

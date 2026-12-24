@@ -474,7 +474,7 @@ pub(crate) enum ReadOutcome {
 | 文件不存在 | 执行缺失确认，得到 `Missing` 或继续按其他结果处理 |
 | 没有读取权限 | `Unreadable`，原因为 `permission_denied` |
 | 父目录无法访问 | `Unknown` |
-| Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Unstable`。累计 2 s 后返回 `Unreadable` 的规则随 SV-05 的防抖实现 |
+| Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Busy`，500 ms 后重试。从首次发现冲突起累计 2 s 仍冲突时，按 `Unreadable` 发布，原因为 `permission_denied`，并继续重试 |
 | 其他 I/O 错误 | `Unknown`，原因为 `read_failed` |
 
 后台读取合计不超过 64 MiB。已知大小的文件按枚举时的大小预留，重试等大小未知的读取按 8 MiB 预留。预留从开始读取一直保持到分派线程取走结果，因此排在队列中的内容也计算在内。转换为共享字符串时会短暂多占一份内容，每个 `mdctrl-io` 线程最多 8 MiB，不计入上限。
@@ -483,7 +483,7 @@ pub(crate) enum ReadOutcome {
 
 ## 8 已发布清单与状态
 
-以下为完成 SV-05 后的结构。SV-04 只实现 `document`、`observed_at`、`stamp` 与不可读原因，清单为按路径排序的数组，替换时复制一次引用；历史、解析状态、`WorkspaceSnapshot` 与 `Arc::make_mut` 随 SV-05 加入。在此之前 `document.list` 中的标题、标签和生命周期为空。
+以下为完成 SV-06 后的结构。当前 `Listing` 为按路径排序的数组，替换时复制一次引用。`WorkspaceSnapshot` 与 `Arc::make_mut` 目前没有使用者，随 SV-06 加入。
 
 ```rust
 pub(crate) struct Catalog {
@@ -507,8 +507,11 @@ pub(crate) struct PublishedDocument {
     pub document: Document,
     pub observed_at: Timestamp,
     pub stamp: Option<FileStamp>,
+    pub unreadable: Option<UnreadableReason>,
     pub history: HistoryState,
-    pub parse: ParseState,      // Parsed, or Failed with a reason
+    pub parse: Result<(), ParseFailure>,
+    /// Last state other than `Unknown`. Decides whether a change is announced.
+    pub last_known: Option<DocumentState>,
 }
 
 pub(crate) struct WorkspaceSnapshot {

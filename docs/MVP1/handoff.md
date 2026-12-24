@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-04 已实现，SV-03、SV-04 的用例已用真实 transport 执行。下一项是 SV-05，实现观察与解析 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-05 已实现。历史端目前是不保存记录的替身，监听提示的防抖尚无调用方。下一项是 SV-06，实现 View 装配与定位 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -43,8 +43,9 @@
 | SC-08、SX-04 | `server/src/policy/mod.rs` | 实现，已由会话调用 | 同文件，`server/src/assembly/session_tests.rs` |
 | SC-10 | `server/src/dispatch/error.rs` | 实现 | 同文件 |
 | SC-11 | `server/src/workspace/service.rs` | 实现，历史与索引的警告随对应任务加入 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
-| SC-12 | `server/src/document/` | 部分，标题与标签见 SV-05 | 同上 |
-| SC-13～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
+| SC-12 | `server/src/document/` | 实现 | 同上 |
+| SC-13 | `server/src/document/`、`model/`、`assembly/pipeline.rs` | 部分，`document.metadata`、`document.outline` 与 `document.changed` 已实现，`document.view` 见 SV-06 | 同上，`server/src/assembly/pipeline_tests.rs` |
+| SC-14～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
 | SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，已由会话调用 | 同上，`server/src/assembly/tests.rs` |
@@ -57,7 +58,7 @@
 
 ## 3 临时实现
 
-除 `start_embedded` 外，代码中用 `Placeholder` 标出：
+除 `start_embedded` 与 `NoHistory` 外，代码中用 `Placeholder` 标出：
 
 | 位置 | 当前行为 | 替换任务 |
 | --- | --- | --- |
@@ -66,6 +67,7 @@
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
 | `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
 | `server/src/assembly/start.rs` | 目录中的原语全部有实现之前，`start_embedded` 返回 `internal`，不访问文件，不启动线程 | `Full` 到 SV-16，`Inspect` 到 SV-10 |
+| `server/src/history/mod.rs` | `NoHistory` 不保存记录，把首次发布的文档都视为新文档 | SV-07 |
 | `tui/src/app.rs` | 除中断外返回 `TuiError::Terminal` | clients 5 |
 | `cli/src/lib.rs` | 五个命令按未知参数处理，退出码为 1 | clients 4、8 |
 
