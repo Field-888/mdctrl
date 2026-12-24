@@ -124,3 +124,67 @@ primitives! {
         const { &[JOB_NOT_FOUND] },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::{Access, PrimitiveKind, Principal, ProtocolVersion};
+    use crate::registry::{ApprovalPolicy, OwnershipPolicy};
+
+    #[test]
+    fn control_descriptors_follow_runtime_contract() {
+        let mut ids: Vec<_> = descriptors()
+            .iter()
+            .map(|descriptor| descriptor.id.to_string())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                "runtime.cancel",
+                "runtime.catalog",
+                "runtime.hello",
+                "runtime.job.cancel",
+                "runtime.job.status",
+                "runtime.ping",
+                "runtime.status",
+                "runtime.subscribe",
+                "runtime.unsubscribe",
+            ]
+        );
+
+        for descriptor in descriptors() {
+            assert_eq!(descriptor.kind, PrimitiveKind::Control);
+            assert_eq!(descriptor.access, None::<Access>);
+            assert_ne!(descriptor.execution, Execution::Job);
+            assert!(descriptor.validate().is_ok());
+            assert!(descriptor.id.is_control());
+            assert_eq!(descriptor.since, ProtocolVersion::CURRENT);
+            assert_eq!(descriptor.policy.principals, [Principal::User]);
+            assert!(descriptor.policy.capabilities.is_empty());
+            assert_eq!(descriptor.policy.approval, ApprovalPolicy::None);
+            assert_eq!(descriptor.policy.ownership, OwnershipPolicy::None);
+        }
+
+        for descriptor in descriptors() {
+            let expected = if descriptor.id.as_ref() == "runtime.subscribe" {
+                Execution::Subscription
+            } else {
+                Execution::Unary
+            };
+            assert_eq!(descriptor.execution, expected);
+        }
+        let ping = descriptors()
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "runtime.ping")
+            .unwrap();
+        assert!(ping.input.is_none());
+        assert_eq!(ping.output.as_ref().unwrap().as_ref(), "Pong");
+        let hello = descriptors()
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "runtime.hello")
+            .unwrap();
+        assert_eq!(hello.input.as_ref().unwrap().as_ref(), "Hello");
+        assert_eq!(hello.output.as_ref().unwrap().as_ref(), "Welcome");
+    }
+}

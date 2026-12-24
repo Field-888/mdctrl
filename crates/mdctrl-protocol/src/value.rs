@@ -189,9 +189,12 @@ mod tests {
         assert!(Value::integer(limit + 1).is_err());
         assert!(Value::float(f64::NAN).is_err());
         assert!(Value::Integer(limit + 1).validate().is_err());
+        assert!(Value::Float(f64::NAN).validate().is_err());
+        assert!(Value::Float(f64::INFINITY).validate().is_err());
         assert!(serde_json::to_string(&Value::Float(f64::INFINITY)).is_err());
         assert!(serde_json::from_str::<Value>("9007199254740992").is_err());
         assert!(serde_json::from_str::<Value>("[1, {\"a\": -9007199254740991}]").is_ok());
+        assert!(serde_json::from_str::<Value>("{\"a\": [1e999]}").is_err());
     }
 
     #[test]

@@ -58,7 +58,12 @@ fn check(value: &str) -> Result<(), ValidationError> {
     }
     let bytes = value.as_bytes();
     let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    if has_drive || value.starts_with('/') || value.starts_with("\\\\") {
+    if has_drive || value.contains('\\') {
+        return Err(ValidationError::invalid(
+            "document path must be relative to the workspace",
+        ));
+    }
+    if value.starts_with('/') {
         return Err(ValidationError::invalid(
             "document path must be relative to the workspace",
         ));
@@ -139,6 +144,17 @@ mod tests {
     }
 
     #[test]
+    fn preserves_non_nul_control_characters_for_k06() {
+        let raw = "docs/a\u{1b}b\u{07}c\u{7f}d\u{9b}e\u{202e}f\u{2066}g\rh\ni\u{2028}j\tk👨‍👩‍👧‍👦.md";
+        let path = DocumentPath::new(raw).unwrap();
+        let encoded = serde_json::to_string(&path).unwrap();
+        let decoded: DocumentPath = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, path);
+        assert_eq!(decoded.as_str(), raw);
+        assert!(DocumentPath::new("a\u{0}b").is_err());
+    }
+
+    #[test]
     fn rejects_paths_outside_the_workspace() {
         for invalid in [
             "",
@@ -150,6 +166,10 @@ mod tests {
             "C:/a",
             "c:a",
             "\\\\host\\a",
+            "..\\private\\a.md",
+            "\\abs\\a.md",
+            "a\\..\\b",
+            "a\\b",
             "a\0b",
             ".git/config",
             "a/.MDCTRL/x",
@@ -161,6 +181,17 @@ mod tests {
             Err(ValidationError::LimitExceeded {
                 kind: LimitKind::PathBytes
             })
+        );
+        assert!(DocumentPath::new("a".repeat(MAX_PATH_BYTES)).is_ok());
+        assert!(
+            serde_json::from_str::<DocumentPath>(r#""a/../b""#).is_err(),
+            "serde must use the same lexical validation"
+        );
+        assert_eq!(
+            serde_json::from_str::<DocumentPath>(r#""docs/指南.md""#)
+                .unwrap()
+                .as_str(),
+            "docs/指南.md"
         );
     }
 }

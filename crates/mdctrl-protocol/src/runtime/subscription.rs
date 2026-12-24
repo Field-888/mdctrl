@@ -55,3 +55,68 @@ always_valid!(
     Unsubscribed,
     ResyncRequired,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::SubscriptionId;
+
+    #[test]
+    fn subscribe_distinguishes_absent_and_empty_topic_filters() {
+        let absent = Subscribe {
+            scopes: vec![EventScope::Session, EventScope::Workspace],
+            topics: None,
+        };
+        let encoded = serde_json::to_string(&absent).unwrap();
+        assert!(!encoded.contains("topics"));
+        assert_eq!(serde_json::from_str::<Subscribe>(&encoded).unwrap(), absent);
+
+        let empty = Subscribe {
+            topics: Some(Vec::new()),
+            ..absent
+        };
+        let encoded = serde_json::to_string(&empty).unwrap();
+        assert!(encoded.contains(r#""topics":[]"#));
+        assert_eq!(serde_json::from_str::<Subscribe>(&encoded).unwrap(), empty);
+    }
+
+    #[test]
+    fn subscription_replies_keep_array_shapes() {
+        let subscribed = Subscribed {
+            subscription_id: SubscriptionId::new("sub-1").unwrap(),
+            scopes: vec![EventScope::Session],
+            topics: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&subscribed).unwrap();
+        assert!(encoded.contains(r#""topics":[]"#));
+        assert_eq!(
+            serde_json::from_str::<Subscribed>(&encoded).unwrap(),
+            subscribed
+        );
+
+        let resync = ResyncRequired {
+            scopes: vec![EventScope::Session, EventScope::Workspace],
+        };
+        assert_eq!(
+            serde_json::from_str::<ResyncRequired>(&serde_json::to_string(&resync).unwrap())
+                .unwrap(),
+            resync
+        );
+        let unsubscribe = Unsubscribe {
+            subscription_id: SubscriptionId::new("sub-1").unwrap(),
+        };
+        assert_eq!(
+            serde_json::from_str::<Unsubscribe>(&serde_json::to_string(&unsubscribe).unwrap())
+                .unwrap(),
+            unsubscribe
+        );
+        let unsubscribed = Unsubscribed {
+            subscription_id: SubscriptionId::new("sub-1").unwrap(),
+        };
+        assert_eq!(
+            serde_json::from_str::<Unsubscribed>(&serde_json::to_string(&unsubscribed).unwrap())
+                .unwrap(),
+            unsubscribed
+        );
+    }
+}

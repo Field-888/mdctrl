@@ -10,7 +10,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mdctrl_core::{ConfigAssembly, ConfigLayer, ConfigOverrides, EffectiveConfig, ErrorReport};
+use mdctrl_core::{
+    ConfigAssembly, ConfigLayer, ConfigLayerKind, ConfigOverrides, ConfigWarningKind,
+    EffectiveConfig, ErrorReport,
+};
 use mdctrl_protocol::domain::workspace::WorkspaceState;
 use mdctrl_protocol::{ErrorInfo, Value};
 
@@ -648,8 +651,8 @@ fn invalid_configuration_stops_the_start_and_names_its_layer() {
         ("mdctrl.toml", large.as_bytes(), "shared"),
         (".mdctrl/config/local.toml", b"a = 1\na = 2", "local"),
         ("mdctrl.toml", b"[index]\nx = 9223372036854775807", "shared"),
-        // Rejected by core until FD-04 maps values to sections.
-        ("mdctrl.toml", b"[workspace]\nexclude = ['a']", "shared"),
+        // The syntax is valid, but core rejects the type.
+        ("mdctrl.toml", b"[workspace]\nexclude = 1", "shared"),
     ];
     for (name, content, layer) in cases {
         let directory = TempDir::new();
@@ -685,18 +688,27 @@ fn a_syntax_error_names_its_line() {
 
 #[test]
 fn unknown_sections_reach_core_even_if_they_are_empty() {
-    for (text, is_accepted) in [
-        ("[workspace]\n", true),
-        ("# nothing\n", true),
-        ("[workspac]\n", false),
-        ("[workspace]\n[unknown]\n", false),
-        ("[workspace.unknown]\n", false),
+    for (text, unknown) in [
+        ("[workspace]\n", None),
+        ("# nothing\n", None),
+        ("[workspac]\n", Some("workspac")),
+        ("[workspace]\n[unknown]\n", Some("unknown")),
+        ("[workspace.unknown]\n", Some("workspace.unknown")),
     ] {
         let directory = TempDir::new();
         init(directory.path()).unwrap();
         directory.write("mdctrl.toml", text);
-        let started = start(directory.path(), StartupMode::Full);
-        assert_eq!(started.is_ok(), is_accepted, "{text}");
+        let (_lock, opened) = start(directory.path(), StartupMode::Full).unwrap();
+        let warnings = &opened.config.active().warnings;
+        let found: Vec<_> = warnings
+            .iter()
+            .map(|warning| (warning.layer, warning.key_path.as_str(), warning.kind))
+            .collect();
+        let expected: Vec<_> = unknown
+            .map(|path| (ConfigLayerKind::Shared, path, ConfigWarningKind::UnknownKey))
+            .into_iter()
+            .collect();
+        assert_eq!(found, expected, "{text}");
     }
 }
 

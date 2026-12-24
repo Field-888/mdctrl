@@ -1,8 +1,12 @@
 //! Semantic document model.
 
+mod anchor;
+mod builder;
+mod diagnostic;
+mod metadata;
 mod model;
 
-use crate::parse::{NodeKind, ParseOutput};
+use crate::parse::ParseOutput;
 use crate::source::SourceError;
 
 pub use model::{
@@ -48,38 +52,5 @@ pub enum DocModelError {
 
 /// Builds the semantic model of a parsed document.
 pub fn build_doc_model(output: ParseOutput) -> Result<DocModel, DocModelError> {
-    let ParseOutput {
-        source_map,
-        ast,
-        diagnostics,
-    } = output;
-    let root = ast
-        .nodes
-        .get(ast.root as usize)
-        .filter(|node| node.kind == NodeKind::Document)
-        .ok_or(DocModelError::InvalidAstNode { node: ast.root })?;
-    // Placeholder (FD-09): only documents without content are converted. Any other node is
-    // rejected so that no content is lost silently.
-    if let Some(node) = root.children.first() {
-        return Err(DocModelError::InvalidAstNode { node: *node });
-    }
-    Ok(DocModel {
-        source_map,
-        blocks: Vec::new(),
-        footnotes: Vec::new(),
-        metadata: DocMetadata::default(),
-        outline: Vec::new(),
-        links: Vec::new(),
-        media: Vec::new(),
-        diagnostics: diagnostics
-            .into_iter()
-            .map(|diagnostic| DocDiagnostic {
-                code: diagnostic.code,
-                severity: diagnostic.severity,
-                message: diagnostic.message,
-                span: diagnostic.span,
-                related: Vec::new(),
-            })
-            .collect(),
-    })
+    builder::build(output)
 }

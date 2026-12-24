@@ -87,13 +87,17 @@ fn project_line(line: &LayoutLine, anchor: Option<&AnchorId>) -> RenderLine {
         }
     };
     let spans = line.spans.iter().map(|span| {
-        let is_title = matches!(span.style.token, StyleToken::Heading(_));
+        // Generated prefixes/decorations stay unanchored, but every content
+        // span of a heading line belongs to the heading anchor, even when its
+        // style token is not `Heading` (for example inline HTML).
+        let is_heading_content =
+            matches!(span.style.token, StyleToken::Heading(_)) || span.source_span.is_some();
         RenderSpan {
             text: span.text.clone(),
             display_width: span.display_width,
             style: span.style.into(),
             link: span.link,
-            anchor: anchor.filter(|_| is_title).cloned(),
+            anchor: anchor.filter(|_| is_heading_content).cloned(),
             source_span: span.source_span,
         }
     });
