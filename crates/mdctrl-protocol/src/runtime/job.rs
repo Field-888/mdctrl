@@ -84,3 +84,63 @@ pub struct JobInfo {
 
 always_valid!(Accepted, JobStatusRequest, JobCancelRequest, JobProgress);
 validate_fields!(JobInfo { result });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Validate;
+
+    #[test]
+    fn job_states_follow_wire_names_and_terminal_rules() {
+        let cases = [
+            (JobState::Queued, "queued", false),
+            (JobState::Running, "running", false),
+            (JobState::Cancelling, "cancelling", false),
+            (JobState::Succeeded, "succeeded", true),
+            (JobState::Failed, "failed", true),
+            (JobState::Cancelled, "cancelled", true),
+        ];
+        for (state, wire, terminal) in cases {
+            assert_eq!(
+                serde_json::to_string(&state).unwrap(),
+                format!("\"{wire}\"")
+            );
+            assert_eq!(state.is_terminal(), terminal);
+            assert_eq!(
+                serde_json::from_str::<JobState>(&format!("\"{wire}\"")).unwrap(),
+                state
+            );
+        }
+        assert!(serde_json::from_str::<JobState>("\"future\"").is_err());
+    }
+
+    #[test]
+    fn job_payloads_skip_optional_fields_and_validate_results() {
+        let progress = JobProgress {
+            done: 1,
+            total: None,
+            message: None,
+        };
+        let value = serde_json::to_value(&progress).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(!object.contains_key("total"));
+        assert!(!object.contains_key("message"));
+
+        let info = JobInfo {
+            job_id: JobId::new("job-1").unwrap(),
+            primitive: PrimitiveId::new("index.update").unwrap(),
+            state: JobState::Succeeded,
+            progress,
+            result: Some(Value::Integer(1 << 53)),
+        };
+        assert!(info.validate().is_err());
+
+        let valid = JobInfo {
+            result: Some(Value::Bool(true)),
+            ..info
+        };
+        assert!(valid.validate().is_ok());
+        let encoded = serde_json::to_string(&valid).unwrap();
+        assert_eq!(serde_json::from_str::<JobInfo>(&encoded).unwrap(), valid);
+    }
+}

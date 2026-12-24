@@ -77,3 +77,75 @@ always_valid!(
     CancelResult,
 );
 validate_fields!(Catalog { primitives });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Validate;
+    use crate::registry::Primitive;
+    use crate::runtime::PingPrimitive;
+
+    #[test]
+    fn empty_requests_serialize_as_empty_objects() {
+        assert_eq!(serde_json::to_string(&PingRequest {}).unwrap(), "{}");
+        assert_eq!(serde_json::to_string(&StatusRequest {}).unwrap(), "{}");
+        assert_eq!(serde_json::to_string(&CatalogRequest {}).unwrap(), "{}");
+    }
+
+    #[test]
+    fn catalog_validates_every_descriptor() {
+        let mut descriptor = PingPrimitive::descriptor().clone();
+        let mut catalog = Catalog {
+            primitives: vec![descriptor.clone()],
+            server_capabilities: Vec::new(),
+        };
+        assert!(catalog.validate().is_ok());
+
+        descriptor.errors.push(descriptor.errors[0].clone());
+        catalog.primitives = vec![descriptor];
+        assert!(catalog.validate().is_err());
+    }
+
+    #[test]
+    fn control_replies_round_trip() {
+        let cancel = CancelRequest {
+            request_id: crate::ids::RequestId::new("r-1").unwrap(),
+        };
+        let encoded = serde_json::to_string(&cancel).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CancelRequest>(&encoded).unwrap(),
+            cancel
+        );
+        let status = ServerStatus {
+            protocol_version: ProtocolVersion::CURRENT,
+            server: ServerInfo {
+                name: "mdctrl-server".to_owned(),
+                version: "0.1.0".to_owned(),
+            },
+            uptime_ms: DurationMs(5),
+            session_count: 1,
+            limits: RuntimeLimits {
+                max_message_bytes: crate::base::ByteSize(1024),
+                max_inflight_requests: 1,
+                max_event_queue: 1,
+                max_results: 1,
+                max_view_lines: 1,
+            },
+            server_capabilities: Vec::new(),
+        };
+        let encoded = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ServerStatus>(&encoded).unwrap(),
+            status
+        );
+        let result = CancelResult {
+            request_id: cancel.request_id,
+        };
+        assert_eq!(result.request_id.as_ref(), "r-1");
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CancelResult>(&encoded).unwrap(),
+            result
+        );
+    }
+}
