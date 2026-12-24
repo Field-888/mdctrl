@@ -124,10 +124,16 @@ fn targets_are_resolved_by_their_text_alone() {
     }
     let wiki = resolve_target(&source, &link_of("b", LinkSyntax::Wiki));
     assert_eq!(wiki, TargetPath::Workspace(path("docs/guide/b")));
-    for address in ["www.example.org", "me@example.org"] {
+    for address in [
+        "www.example.org",
+        "www.example.org:8080/x",
+        "me@example.org",
+    ] {
         let found = resolve_target(&source, &link_of(address, LinkSyntax::Autolink));
         assert_eq!(found, TargetPath::External, "{address}");
     }
+    let script = resolve_target(&source, &link_of("javascript:x", LinkSyntax::Autolink));
+    assert_eq!(script, TargetPath::Rejected(Invalid));
 }
 
 #[test]
@@ -245,6 +251,23 @@ fn the_texts_of_a_link_do_not_need_the_model() {
     use LinkKind::{External, Resource, Unresolved};
     let expected = [Unresolved; 4].into_iter().chain([Resource, External]);
     assert!(kinds.eq(expected));
+}
+
+/// S-20. A backslash belongs to the address there, unlike in other links.
+#[test]
+fn addresses_keep_their_backslashes() {
+    let text = "<https://example.org/a\\_b?x&amp;y\\> https://example.org/c\\_d [e](f\\_g.md)\n";
+    let model = model(text);
+    let targets = model.links.iter().map(|link| {
+        let link = materialize_link(&model.source_map, link).unwrap();
+        link.raw_target
+    });
+    let expected = [
+        "https://example.org/a\\_b?x&y\\",
+        "https://example.org/c\\_d",
+        "f_g.md",
+    ];
+    assert_eq!(targets.collect::<Vec<_>>(), expected);
 }
 
 /// S-20, a link of a defective model.

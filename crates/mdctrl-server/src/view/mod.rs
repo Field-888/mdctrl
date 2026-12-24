@@ -61,7 +61,6 @@ impl ViewAssembler {
             locate,
             links,
         } = inputs;
-        let path = document.document.path();
         let key = DocLayoutKey {
             doc_model_key: model_key(&version.fingerprint),
             width: viewport.width,
@@ -73,15 +72,14 @@ impl ViewAssembler {
         context.check()?;
         viewport.start_line = viewport::start_line(&layout, &model.source_map, viewport, locate);
         let rendered = render_view(ViewInput {
-            document: path.clone(),
+            document: document.document.path().clone(),
             version,
             viewport,
             doc_model: &model,
             layout: &layout,
         })
         .map_err(internal)?;
-        let evidence = links::Evidence::new(path, &model, &links, &self.models);
-        let links = links::visible(&rendered, &evidence, &self.log, context)?;
+        let links = links::visible(&rendered, &model, &links, &self.models, &self.log, context)?;
         let shows_start =
             viewport.start_line == 0 && (viewport.height > 0 || layout.total_lines == 0);
         let conflict = shows_start.then(|| diagnostics::tag_conflict(&model));

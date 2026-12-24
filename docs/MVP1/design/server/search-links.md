@@ -275,7 +275,7 @@ pub(crate) fn classify_link(
 ) -> DocumentLink;
 ```
 
-render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文本。`materialize_link` 用 render 的 `link_target_text` 解码转义与实体，并把区间换算为行列。它在两处调用：index 在 `extract` 中，此时仍持有模型；view 在投影可见链接时，使用本次请求的模型。索引线程此后只处理 `LinkSource`，不依赖模型的生命周期。
+render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文本。`materialize_link` 用 render 的 `link_target_text` 解码转义与实体，并把区间换算为行列。自动链接只解码实体，其中的反斜杠是地址的一部分。它在两处调用：index 在 `extract` 中，此时仍持有模型；view 在投影可见链接时，使用本次请求的模型。索引线程此后只处理 `LinkSource`，不依赖模型的生命周期。
 
 `SourceError` 只会来自内部缺陷。发生时写错误日志，该处按没有链接处理，其余链接和文档照常显示与索引。
 
@@ -285,7 +285,7 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 | --- | --- |
 | `http:`、`https:`、`mailto:`，或以 `//` 开头 | `External`，不访问网络 |
 | 其他 scheme，如 `javascript:`、`file:`、`data:` | `Invalid` |
-| 没有 scheme 的自动链接，如 `www.example.org`、`me@example.org` | `External` |
+| 以 `www.` 开头的自动链接（可带端口），以及没有 scheme 的自动链接，如 `me@example.org` | `External` |
 | 只有 `#anchor`，或目标为空 | `SameDocument` |
 | 路径以 `/`、`.` 或 `..` 结尾 | `Directory`，按断链处理 |
 | 经过归一化后位于 `.mdctrl/` 或 `.git/` 内 | `Internal` |

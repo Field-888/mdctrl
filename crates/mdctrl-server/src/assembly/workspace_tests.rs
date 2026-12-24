@@ -613,7 +613,7 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    fn pass(&self) {
+    pub(super) fn pass(&self) {
         let thread = std::thread::current();
         let is_held = |closed: &mut Option<&str>| {
             closed.is_some_and(|name| thread.name().is_some_and(|found| found.starts_with(name)))

@@ -300,6 +300,16 @@ pub(super) fn find_listed(
     workspace: &WorkspaceHandle,
     paths: &BTreeSet<DocumentPath>,
 ) -> Option<BTreeSet<DocumentPath>> {
+    let (listed, is_covered) = walk_to(workspace, paths);
+    (is_covered || listed.is_superset(paths)).then_some(listed)
+}
+
+/// Returns those of the paths that belong to the document list, and whether that proves that the
+/// others do not.
+pub(super) fn walk_to(
+    workspace: &WorkspaceHandle,
+    paths: &BTreeSet<DocumentPath>,
+) -> (BTreeSet<DocumentPath>, bool) {
     let refused = RefusedEntries::default();
     let mut listed = BTreeSet::new();
     let mut coverage = Coverage::default();
@@ -322,8 +332,7 @@ pub(super) fn find_listed(
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .any(|refused| matches!(refused, Refused::Gap(..)));
-    let is_covered = coverage == Coverage::default() && !has_gap;
-    (is_covered || listed.is_superset(paths)).then_some(listed)
+    (listed, coverage == Coverage::default() && !has_gap)
 }
 
 enum Found {

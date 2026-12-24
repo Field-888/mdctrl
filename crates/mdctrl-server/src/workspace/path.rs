@@ -13,7 +13,7 @@ use mdctrl_protocol::{CoverageReason, DocumentPath};
 use super::anchor::Anchor;
 use super::fs::{Fs, FsEntry, FsKind, current_metadata};
 use super::rules::{ScanRules, gap_reason, is_nested_root, leads_inside};
-use super::scan::find_listed;
+use super::scan::{find_listed, walk_to};
 
 /// Access to the files of an opened workspace.
 #[derive(Clone)]
@@ -62,6 +62,13 @@ impl WorkspaceHandle {
     }
 
     /// Checks a path from a request. Only a path of the document list passes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "every request reads its document, which checks more"
+        )
+    )]
     pub(crate) fn resolve(&self, path: &DocumentPath) -> Result<ResolvedPath, ErrorReport> {
         let resolved = self.resolve_here(path);
         // Asked at the end, because nothing that was found in another directory counts.
@@ -111,9 +118,21 @@ impl WorkspaceHandle {
         }
     }
 
-    /// Returns whether a path leads to a document, also when no scan has met it yet.
-    pub(crate) fn has_document(&self, path: &DocumentPath) -> bool {
-        self.rules.is_document(&self.root.join(path.as_str())) && self.resolve(path).is_ok()
+    /// Returns those of the paths that lead to documents, also when no scan has met them yet.
+    pub(crate) fn existing_documents(
+        &self,
+        paths: &BTreeSet<DocumentPath>,
+    ) -> BTreeSet<DocumentPath> {
+        if paths.is_empty() {
+            return BTreeSet::new();
+        }
+        let (listed, _) = walk_to(self, paths);
+        // Asked at the end, because nothing that was found in another directory counts.
+        if self.is_root_available() {
+            listed
+        } else {
+            BTreeSet::new()
+        }
     }
 
     /// Returns whether a path leads to a file that may be accessed. The file is not opened.

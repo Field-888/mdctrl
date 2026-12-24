@@ -314,6 +314,28 @@ fn a_link_far_inside_a_paragraph_is_found() {
     assert!(found.contains("目标"), "{found:?}");
 }
 
+/// Render gives every line of such a block the range of the whole block.
+#[test]
+fn a_position_in_a_long_diagram_leads_near_its_line() {
+    let nodes: String = (0..80)
+        .map(|node| format!("node{node:02} --> x\n"))
+        .collect();
+    for (open, close) in [("```mermaid", "```"), ("$$", "$$")] {
+        let model = model(&format!("before\n\n{open}\n{nodes}{close}\n\nafter\n"));
+        for width in [120, 40] {
+            let layout = layout(&model, width, &placeholder_metrics(&model)).unwrap();
+            for node in 0..80 {
+                let locate = Locate::Span(span((node + 4, 1), (node + 4, 7)));
+                let requested = viewport(0, 12, width);
+                let start = start_line(&layout, &model.source_map, requested, Some(locate));
+                let shown = (start..start + 12).map(|line| text_of(&model, width, line));
+                let text = format!("node{node:02}");
+                assert!(shown.into_iter().any(|line| line.contains(&text)), "{text}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_viewport_moves_only_when_it_has_to() {
     let text: String = (1..=50).map(|line| format!("- {line}\n")).collect();

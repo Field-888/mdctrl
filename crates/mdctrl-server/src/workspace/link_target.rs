@@ -5,7 +5,7 @@
 use mdctrl_core::{DocumentLink, ErrorReport, LinkResolution, ResolvedTarget};
 use mdctrl_protocol::{AnchorId, DocumentPath, SourceSpan};
 use mdctrl_render::source::text::link_target_text;
-use mdctrl_render::{DocLink, LinkSyntax, SourceMap};
+use mdctrl_render::{ByteSpan, DocLink, LinkSyntax, SourceError, SourceMap};
 
 use super::root::is_internal_name;
 use crate::dispatch::internal;
@@ -52,7 +52,10 @@ pub(crate) fn materialize_link(
     source_map: &SourceMap,
     link: &DocLink,
 ) -> Result<LinkSource, ErrorReport> {
-    let text = |span| link_target_text(source_map, span).map(|found| found.text);
+    let text = |span| match link.syntax {
+        LinkSyntax::Autolink => address_text(source_map, span),
+        _ => link_target_text(source_map, span).map(|found| found.text),
+    };
     let anchor = link.anchor.map(text).transpose().map_err(internal)?;
     let start = source_map.position(link.source_span.start());
     let end = source_map.position(link.source_span.end());
@@ -65,6 +68,26 @@ pub(crate) fn materialize_link(
     })
 }
 
+/// Decodes the entities of an address. A backslash is an ordinary character there.
+fn address_text(source_map: &SourceMap, span: ByteSpan) -> Result<String, SourceError> {
+    let raw = source_map.slice(span)?;
+    let mut text = String::with_capacity(raw.len());
+    let mut start = span.start();
+    // No entity contains a backslash, so the parts can be decoded one by one.
+    for (index, part) in raw.split('\\').enumerate() {
+        if index > 0 {
+            text.push('\\');
+            start += 1;
+        }
+        let size = part.len();
+        let size = u32::try_from(size).map_err(|_| SourceError::TooLarge { size })?;
+        let part = ByteSpan::new(start, start + size)?;
+        text.push_str(&link_target_text(source_map, part)?.text);
+        start += size;
+    }
+    Ok(text)
+}
+
 /// Resolves the text of a target relative to the document that contains the link.
 pub(crate) fn resolve_target(source: &DocumentPath, link: &LinkSource) -> TargetPath {
     let target = link.raw_target.as_str();
@@ -72,6 +95,13 @@ pub(crate) fn resolve_target(source: &DocumentPath, link: &LinkSource) -> Target
     let path = target.split_once('#').map_or(target, |(path, _)| path);
     if path.is_empty() {
         return TargetPath::SameDocument;
+    }
+    // Asked first, because `www.example.org:8080` looks like an address with a scheme.
+    let is_web_name = path
+        .get(..4)
+        .is_some_and(|start| start.eq_ignore_ascii_case("www."));
+    if link.syntax == LinkSyntax::Autolink && is_web_name {
+        return TargetPath::External;
     }
     match scheme(path) {
         Some(scheme) => {
@@ -82,7 +112,7 @@ pub(crate) fn resolve_target(source: &DocumentPath, link: &LinkSource) -> Target
                 TargetPath::Rejected(ResolvedTarget::Invalid)
             };
         }
-        // Bare addresses such as `www.example.org` and `me@example.org` have no scheme.
+        // A mail address such as `me@example.org` has none.
         None if link.syntax == LinkSyntax::Autolink || path.starts_with("//") => {
             return TargetPath::External;
         }

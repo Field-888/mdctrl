@@ -38,7 +38,9 @@ use crate::dispatch::CommandBody;
 pub(crate) use anchor::Anchor;
 pub(crate) use catalog::{Catalog, Listing, PublishedDocument, WorkspaceSnapshot};
 pub(crate) use config::ConfigStore;
-pub(crate) use link_target::{TargetEvidence, classify_link, materialize_link};
+pub(crate) use link_target::{
+    LinkSource, TargetEvidence, TargetPath, classify_link, materialize_link, resolve_target,
+};
 pub(crate) use lock::WorkspaceLock;
 pub(crate) use open::{Host, OpenedWorkspace, initialize, open};
 pub(crate) use path::WorkspaceHandle;

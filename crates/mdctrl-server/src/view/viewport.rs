@@ -2,7 +2,7 @@
 
 use mdctrl_core::ErrorReport;
 use mdctrl_protocol::{LimitKind, SourcePosition, SourceSpan, Viewport};
-use mdctrl_render::{DocLayout, SourceMap};
+use mdctrl_render::{DocLayout, LayoutLine, SourceMap};
 
 use crate::dispatch::ServerError;
 
@@ -76,8 +76,10 @@ fn target_line(layout: &DocLayout, source: &SourceMap, locate: Locate) -> Option
         });
         found.and_then(|line| u32::try_from(line).ok())
     };
+    let covers = |span: SourceSpan| span.start() <= start && start < span.end();
     let index = &layout.source_index;
-    find(&|span| span.start() <= start && start < span.end())
+    find(&covers)
+        .map(|line| line + lines_into_block(layout, line, start, covers))
         // Links and blocks start with marks that are not shown.
         .or_else(|| find(&|span| start <= span.start() && span.start() < end))
         .or_else(|| index.line_for_source(start))
@@ -93,4 +95,36 @@ fn target_line(layout: &DocLayout, source: &SourceMap, locate: Locate) -> Option
             after.min().map(|(_, line)| line)
         })
         .or_else(|| layout.total_lines.checked_sub(1))
+}
+
+/// Estimates how far below `first` a position is, when all lines of a block have the same range.
+///
+/// Render does so for formulas and diagrams. Lines that are wrapped make the result inexact, but
+/// it is closer to the target than the first line, which can be a whole screen away.
+fn lines_into_block(
+    layout: &DocLayout,
+    first: u32,
+    at: SourcePosition,
+    covers: impl Fn(SourceSpan) -> bool,
+) -> u32 {
+    let lines = usize::try_from(first)
+        .ok()
+        .and_then(|first| layout.lines.get(first..));
+    let lines = lines.unwrap_or_default();
+    let spans = lines.first().map(|line| &line.spans).into_iter().flatten();
+    let Some(range) = spans
+        .filter_map(|span| span.source_span)
+        .find(|span| covers(*span))
+    else {
+        return 0;
+    };
+    let shares = |line: &&LayoutLine| {
+        line.spans
+            .iter()
+            .any(|span| span.source_span == Some(range))
+    };
+    let shown = u64::try_from(lines.iter().take_while(shares).count()).unwrap_or(u64::MAX);
+    let height = u64::from(range.end().line() - range.start().line()) + 1;
+    let above = u64::from(at.line() - range.start().line());
+    u32::try_from(above.saturating_mul(shown) / height).unwrap_or(0)
 }

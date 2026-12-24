@@ -616,6 +616,50 @@ fn a_target_that_the_scan_has_not_met_is_looked_up() {
     assert_eq!(fixture.view("a.md").unwrap(), view);
 }
 
+/// Every walk to the targets ends with a look at the root, so their number is known.
+#[test]
+fn targets_that_the_scan_has_not_met_are_looked_up_together() {
+    let gate = Arc::new(Gate::default());
+    gate.set(Some("mdctrl-scan"));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (count, scan) = (Arc::clone(&reads), Arc::clone(&gate));
+    let directory = TempDir::new();
+    init(&directory);
+    let root = directory.path().to_path_buf();
+    let fs = HookedFs::shared(move |_, path: &Path| {
+        scan.pass();
+        if path == root {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    });
+    let links: String = (0..40)
+        .map(|name| format!("[{name}](docs/{name}.md) "))
+        .collect();
+    directory.write("one.md", "[0](docs/0.md)");
+    directory.write("all.md", format!("{links} [gone](docs/gone.md)"));
+    for name in 0..40 {
+        directory.write(&format!("docs/{name}.md"), "");
+    }
+    let mut fixture = Fixture::start_on(directory, fs);
+    let mut looks = |name: &str| {
+        reads.store(0, Ordering::Relaxed);
+        let view = fixture.view(name).unwrap();
+        (view, reads.load(Ordering::Relaxed))
+    };
+    let (_, expected) = looks("one.md");
+    let (view, found) = looks("all.md");
+    assert!(expected > 0);
+    assert_eq!(found, expected);
+    for name in 0..40 {
+        let name = format!("docs/{name}.md");
+        assert_eq!(leads_to(&view, &name), document(&name));
+    }
+    assert_eq!(leads_to(&view, "docs/gone.md"), UNRESOLVED);
+    gate.set(None);
+    fixture.settle();
+}
+
 /// W-22 for the targets of links.
 #[test]
 fn files_with_several_names_are_no_targets() {

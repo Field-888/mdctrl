@@ -1,10 +1,10 @@
 //! Links in the visible lines.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use mdctrl_core::{DocumentState, ErrorReport, LinkKind};
+use mdctrl_core::{DocumentLink, DocumentState, ErrorReport, LinkKind};
 use mdctrl_protocol::domain::common::LinkKind as WireLinkKind;
 use mdctrl_protocol::domain::view::ViewLink;
 use mdctrl_protocol::{AnchorId, DocumentPath};
@@ -14,7 +14,8 @@ use crate::dispatch::{QueryContext, describe_for_log};
 use crate::logging::Log;
 use crate::model::{ModelCache, model_key};
 use crate::workspace::{
-    TargetEvidence, WorkspaceHandle, WorkspaceSnapshot, classify_link, materialize_link,
+    LinkSource, TargetEvidence, TargetPath, WorkspaceHandle, WorkspaceSnapshot, classify_link,
+    materialize_link, resolve_target,
 };
 
 /// What the links of a view are compared with.
@@ -26,48 +27,29 @@ pub(crate) struct LinkContext {
 }
 
 /// Knowledge about link targets for one view. Looks up every file at most once.
-pub(super) struct Evidence<'a> {
+struct Evidence<'a> {
     source: &'a DocumentPath,
     model: &'a DocModel,
     context: &'a LinkContext,
     models: &'a ModelCache,
-    documents: RefCell<BTreeMap<DocumentPath, bool>>,
+    /// Documents that the scan has not met yet.
+    unmet: BTreeSet<DocumentPath>,
     files: RefCell<BTreeMap<DocumentPath, bool>>,
-}
-
-impl<'a> Evidence<'a> {
-    pub(super) fn new(
-        source: &'a DocumentPath,
-        model: &'a DocModel,
-        context: &'a LinkContext,
-        models: &'a ModelCache,
-    ) -> Self {
-        Self {
-            source,
-            model,
-            context,
-            models,
-            documents: RefCell::default(),
-            files: RefCell::default(),
-        }
-    }
 }
 
 impl TargetEvidence for Evidence<'_> {
     fn has_document(&self, path: &DocumentPath) -> bool {
-        let LinkContext {
-            snapshot,
-            workspace,
-        } = self.context;
-        // Only a complete scan proves that a document does not exist.
-        snapshot.get(path).is_some()
-            || (!snapshot.is_complete
-                && once(&self.documents, path, || workspace.has_document(path)))
+        self.context.snapshot.get(path).is_some() || self.unmet.contains(path)
     }
 
     /// A Markdown file that is not in the list cannot be opened, so it does not count either.
     fn has_resource(&self, path: &DocumentPath) -> bool {
-        !is_markdown(path) && once(&self.files, path, || self.context.workspace.has_file(path))
+        if is_markdown(path) {
+            return false;
+        }
+        let mut files = self.files.borrow_mut();
+        let look = || self.context.workspace.has_file(path);
+        *files.entry(path.clone()).or_insert_with(look)
     }
 
     fn has_anchor(&self, path: &DocumentPath, anchor: &AnchorId) -> Option<bool> {
@@ -85,15 +67,6 @@ impl TargetEvidence for Evidence<'_> {
     }
 }
 
-fn once(
-    known: &RefCell<BTreeMap<DocumentPath, bool>>,
-    path: &DocumentPath,
-    look: impl FnOnce() -> bool,
-) -> bool {
-    let mut known = known.borrow_mut();
-    *known.entry(path.clone()).or_insert_with(look)
-}
-
 pub(super) fn is_markdown(path: &DocumentPath) -> bool {
     let extension = path.file_name().rsplit_once('.');
     extension.is_some_and(|(_, extension)| {
@@ -103,43 +76,72 @@ pub(super) fn is_markdown(path: &DocumentPath) -> bool {
     })
 }
 
-/// Resolves the links of the visible lines. A link that cannot be resolved because of a defect is
+/// Resolves the links of the visible lines. A link that cannot be read because of a defect is
 /// left out, and its text stays.
 pub(super) fn visible(
     view: &RenderView,
-    evidence: &Evidence<'_>,
+    model: &DocModel,
+    links: &LinkContext,
+    models: &ModelCache,
     log: &Log,
     context: &QueryContext,
 ) -> Result<BTreeMap<LinkId, ViewLink>, ErrorReport> {
-    let mut found = BTreeMap::new();
     let spans = view.lines.iter().flat_map(|line| &line.spans);
-    for id in spans.filter_map(|span| span.link) {
-        if found.contains_key(&id) {
-            continue;
+    let ids: BTreeSet<_> = spans.filter_map(|span| span.link).collect();
+    let mut sources = Vec::with_capacity(ids.len());
+    for id in ids {
+        match read_link(model, id) {
+            Ok(source) => sources.push((id, source)),
+            Err(cause) => log.error(&format!("link {} of a view is left out: {cause}", id.0)),
         }
+    }
+    let evidence = Evidence {
+        source: &view.document,
+        model,
+        context: links,
+        models,
+        unmet: find_unmet(&view.document, &sources, links),
+        files: RefCell::default(),
+    };
+    let mut found = BTreeMap::new();
+    for (id, source) in sources {
         // Looking for a file can take long.
         context.check()?;
-        let link = resolve(id, evidence);
-        if let Err(cause) = &link {
-            log.error(&format!("link {} of a view is left out: {cause}", id.0));
-        }
-        found.insert(id, link.ok());
+        let link = classify_link(&view.document, &source, &evidence);
+        found.insert(id, project(link));
     }
-    let resolved = found.into_iter();
-    Ok(resolved
-        .filter_map(|(id, link)| Some((id, link?)))
-        .collect())
+    Ok(found)
 }
 
-fn resolve(id: LinkId, evidence: &Evidence<'_>) -> Result<ViewLink, String> {
-    let link = usize::try_from(id.0)
-        .ok()
-        .and_then(|index| evidence.model.links.get(index))
-        .ok_or("it does not exist")?;
-    let source = materialize_link(&evidence.model.source_map, link)
-        .map_err(|report| describe_for_log(&report))?;
-    let link = classify_link(evidence.source, &source, evidence);
-    Ok(ViewLink {
+fn read_link(model: &DocModel, id: LinkId) -> Result<LinkSource, String> {
+    let index = usize::try_from(id.0).ok();
+    let link = index.and_then(|index| model.links.get(index));
+    let link = link.ok_or("it does not exist")?;
+    materialize_link(&model.source_map, link).map_err(|report| describe_for_log(&report))
+}
+
+/// Looks for the targets that are not in the list while the scan is running. All of them share one
+/// walk, because a table of contents can have hundreds in the same directories.
+fn find_unmet(
+    source: &DocumentPath,
+    sources: &[(LinkId, LinkSource)],
+    links: &LinkContext,
+) -> BTreeSet<DocumentPath> {
+    // Only a complete scan proves that a document does not exist.
+    if links.snapshot.is_complete {
+        return BTreeSet::new();
+    }
+    let targets = sources.iter().filter_map(|(_, link)| {
+        let TargetPath::Workspace(path) = resolve_target(source, link) else {
+            return None;
+        };
+        links.snapshot.get(&path).is_none().then_some(path)
+    });
+    links.workspace.existing_documents(&targets.collect())
+}
+
+fn project(link: DocumentLink) -> ViewLink {
+    ViewLink {
         target: link.target,
         kind: match link.kind {
             LinkKind::Document => WireLinkKind::Document,
@@ -149,5 +151,5 @@ fn resolve(id: LinkId, evidence: &Evidence<'_>) -> Result<ViewLink, String> {
         },
         anchor: link.anchor,
         resolved_path: link.resolved_path,
-    })
+    }
 }
