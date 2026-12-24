@@ -272,6 +272,131 @@ mod tests {
         }
     }
 
+    /// Every error code of MVP1 and whether the protocol marks it as retryable.
+    const CODES: &[(ErrorCode, bool)] = &[
+        (base::INVALID_MESSAGE, false),
+        (base::VERSION_MISMATCH, false),
+        (base::UNSUPPORTED_PRIMITIVE, false),
+        (base::UNSUPPORTED_CAPABILITY, false),
+        (base::LIMIT_EXCEEDED, false),
+        (base::INTERNAL, false),
+        (runtime::HANDSHAKE_REQUIRED, false),
+        (runtime::HANDSHAKE_TIMEOUT, true),
+        (runtime::SESSION_CLOSED, true),
+        (runtime::CANCELLED, false),
+        (runtime::TIMEOUT, true),
+        (runtime::REQUEST_ID_CONFLICT, false),
+        (runtime::REQUEST_IN_PROGRESS, true),
+        (runtime::REQUEST_NOT_FOUND, false),
+        (runtime::JOB_NOT_FOUND, false),
+        (runtime::SUBSCRIPTION_NOT_FOUND, false),
+        (runtime::OVERLOADED, true),
+        (workspace::errors::NOT_FOUND, false),
+        (workspace::errors::NOT_INITIALIZED, false),
+        (workspace::errors::LOCKED, true),
+        (workspace::errors::CONFIG_INVALID, false),
+        (workspace::errors::CONFIG_CONFLICT, true),
+        (workspace::errors::CONFIG_FORBIDDEN, false),
+        (workspace::errors::SCHEMA_UNSUPPORTED, false),
+        (workspace::errors::SCHEMA_MIGRATION_FAILED, false),
+        (workspace::errors::STATE_INVALID, false),
+        (workspace::errors::NOT_WRITABLE, false),
+        (workspace::errors::PATH_REJECTED, false),
+        (workspace::errors::PERMISSION_DENIED, false),
+        (document::errors::NOT_FOUND, false),
+        (document::errors::UNREADABLE, false),
+        (document::errors::STATE_UNKNOWN, true),
+        (document::errors::VERSION_MISMATCH, false),
+        (index::errors::UNAVAILABLE, false),
+        (index::errors::BUSY, true),
+        (index::errors::FAILED, false),
+        (history::errors::NOT_FOUND, false),
+        (history::errors::NODE_NOT_FOUND, false),
+        (history::errors::PROVENANCE_NOT_FOUND, false),
+        (history::errors::UNAVAILABLE, true),
+    ];
+
+    /// Error with an arbitrary code, because no single type can produce all of them.
+    #[derive(Debug, thiserror::Error)]
+    #[error("cannot open {place}")]
+    struct Coded {
+        code: ErrorCode,
+        place: &'static str,
+        #[source]
+        source: std::io::Error,
+    }
+
+    impl Coded {
+        fn new(code: &ErrorCode, place: &'static str) -> Self {
+            Self {
+                code: code.clone(),
+                place,
+                source: std::io::Error::other("/home/user/secret.md"),
+            }
+        }
+    }
+
+    impl CoreError for Coded {
+        fn code(&self) -> ErrorCode {
+            self.code.clone()
+        }
+
+        fn details(&self) -> Option<Value> {
+            Some(Value::Object(
+                [("key".to_owned(), Value::Bool(true))].into(),
+            ))
+        }
+    }
+
+    #[test]
+    fn every_code_is_projected_as_the_protocol_defines() {
+        for place in ["/srv/private/a.md", r"C:\private\a.md", r"\\host\private"] {
+            for (index, (code, retryable)) in CODES.iter().enumerate() {
+                let (other, other_retryable) = &CODES[(index + 1) % CODES.len()];
+                let mut report = ErrorReport::new(Coded::new(code, place));
+                report.push(Coded::new(other, place));
+                let info = report_to_error_info(report);
+                assert_eq!((&info.code, info.retryable), (code, *retryable));
+                assert_eq!(info.message, "cannot open <path>");
+                let Some(Value::Object(details)) = &info.details else {
+                    panic!("{code} lost its details");
+                };
+                assert_eq!(details.get("key"), Some(&Value::Bool(true)));
+                let related = info.related().unwrap();
+                assert_eq!(related.len(), 1);
+                assert_eq!(
+                    (&related[0].code, related[0].retryable),
+                    (other, *other_retryable)
+                );
+                let text = format!("{info:?}");
+                assert!(!text.contains("private") && !text.contains("secret"));
+            }
+        }
+        assert!(!is_retryable(&ErrorCode::new("future.condition").unwrap()));
+    }
+
+    #[test]
+    fn the_code_table_covers_every_declared_error() {
+        let declared = [
+            mdctrl_protocol::runtime::descriptors(),
+            workspace::descriptors(),
+            document::descriptors(),
+            mdctrl_protocol::domain::search::descriptors(),
+            index::descriptors(),
+        ];
+        for descriptor in declared.into_iter().flatten() {
+            for code in &descriptor.errors {
+                assert!(
+                    CODES.iter().any(|(known, _)| known == code),
+                    "{} declares {code}",
+                    descriptor.id
+                );
+            }
+        }
+        let distinct: std::collections::BTreeSet<_> = CODES.iter().map(|(code, _)| code).collect();
+        assert_eq!(distinct.len(), CODES.len());
+    }
+
     #[test]
     fn projection_keeps_related_errors_and_hides_sources() {
         let mut report = ErrorReport::new(WorkspaceError::NotInitialized);
