@@ -1,14 +1,40 @@
 //! Startup sequence.
 
-use mdctrl_core::ErrorReport;
-use mdctrl_protocol::PrimitiveRegistry;
+use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
+use std::time::Instant;
 
-use super::catalog::build_catalog;
-use super::options::{InitOptions, InitReport, ServerOptions};
-use super::shutdown::{RunningServer, ServerHandle};
-use crate::dispatch::{ServerCore, internal};
+use mdctrl_core::{Bus, ErrorReport, Workspace};
+use mdctrl_protocol::domain::workspace::LockInfo;
+use mdctrl_protocol::runtime::RuntimeLimits;
+use mdctrl_protocol::{ByteSize, PrimitiveRegistry};
+
+use super::catalog::{
+    RouteTable, ServiceSpec, build_catalog, register_services, service_primitives,
+};
+use super::options::{InitOptions, InitReport, ServerOptions, StartupMode};
+use super::runtime::{QueryJob, Runtime, RuntimeState, ServiceLinks, drain};
+use super::services::{IMPLEMENTED, build_services};
+use super::shutdown::{RunningServer, SHUTDOWN_LIMIT, ServerHandle};
+use super::subscriptions::{EventOutlet, FOLLOW_UP_LIMIT, FollowUpQueue, PathSignals, TimerQueue};
+use super::threads::{
+    CORE_CAPACITY, DISPATCH_THREAD, QUERY_CAPACITY, QUERY_THREADS, Threads, WorkerPool,
+};
+use crate::dispatch::{CoreSetup, ServerCore, WorkerInbox, internal};
 use crate::transport::{self, EmbeddedClient};
-use crate::workspace::{Host, initialize};
+use crate::util::IdSource;
+use crate::workspace::{
+    ConfigStore, Host, OpenedWorkspace, Reconcile, ServerState, initialize, open,
+};
+
+/// Limits announced to clients.
+pub(super) const LIMITS: RuntimeLimits = RuntimeLimits {
+    max_message_bytes: ByteSize(4 * 1024 * 1024),
+    max_inflight_requests: 64,
+    max_event_queue: 1024,
+    max_results: 1000,
+    max_view_lines: 500,
+};
 
 /// Creates or completes a workspace, then releases its lock.
 ///
@@ -23,25 +49,157 @@ pub fn init_workspace(options: InitOptions) -> Result<InitReport, ErrorReport> {
 ///
 /// Close the client first and then call [`ServerHandle::shutdown`].
 ///
-/// Not available yet: always fails with `internal`, before any file, lock or thread is touched.
+/// Not available yet: some primitives of the catalog have no service. The call fails with
+/// `internal` before any file, lock or thread is touched.
 pub fn start_embedded(
     options: ServerOptions,
 ) -> Result<(ServerHandle, EmbeddedClient), ErrorReport> {
     let catalog = build_catalog(options.mode)?;
-    let core = open_core(options, catalog)?;
-    let workspace_id = core.workspace_info().workspace_id;
-    let (transport, client) = transport::start(core)?;
-    let handle = ServerHandle::new(workspace_id, RunningServer { transport });
+    let missing: Vec<_> = service_primitives(&catalog)
+        .into_keys()
+        .filter(|id| !IMPLEMENTED.contains(&id.as_ref()))
+        .map(String::from)
+        .collect();
+    if !missing.is_empty() {
+        let missing = missing.join(", ");
+        return Err(internal(format!("not implemented yet: {missing}")));
+    }
+    start_with(&Host::default(), &options, catalog, build_services)
+}
+
+/// Everything a service needs to start. Lives on the dispatcher thread.
+#[expect(dead_code, reason = "read by services, SV-04 on")]
+pub(crate) struct ServiceContext {
+    pub mode: StartupMode,
+    pub host: Host,
+    pub workspace: Workspace,
+    pub display_name: String,
+    pub config: ConfigStore,
+    pub lock: LockInfo,
+    pub links: ServiceLinks,
+    pub threads: Threads,
+    pub inbox: WorkerInbox,
+}
+
+/// Starts a server with the given services.
+///
+/// Every resource is handed to the [`ServerHandle`] as soon as it exists. If a later step fails,
+/// dropping the handle stops and releases what was started, in reverse order.
+pub(super) fn start_with(
+    host: &Host,
+    options: &ServerOptions,
+    catalog: PrimitiveRegistry,
+    services: impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> + Send + 'static,
+) -> Result<(ServerHandle, EmbeddedClient), ErrorReport> {
+    let start = options.root_hint.as_ref().unwrap_or(&options.cwd);
+    let (lock, opened) = open(host, start, options.mode)?;
+    let info = opened.info();
+    let OpenedWorkspace {
+        workspace,
+        display_name,
+        config,
+        server_file,
+    } = opened;
+    let (core, inbox) = ServerCore::new(CoreSetup {
+        catalog: catalog.clone(),
+        workspace: info,
+        limits: LIMITS,
+        ids: Arc::new(IdSource::default()),
+        capacity: CORE_CAPACITY,
+    });
+    let lock_info = server_file.lock_info();
+    let threads = Threads::default();
+    let running = RunningServer {
+        transport: None,
+        core: core.clone(),
+        threads: threads.clone(),
+        server_file,
+        lock,
+        log: host.log.clone(),
+        limit: SHUTDOWN_LIMIT,
+    };
+    let mut handle = ServerHandle::new(core.workspace_info().workspace_id, running);
+    // Connected before anything else can fill the queue. The client is returned only when the
+    // services are ready.
+    let (transport, client) = transport::start(core.clone())?;
+    if let Some(running) = handle.running_mut() {
+        running.transport = Some(transport);
+    }
+
+    let worker_inbox = core.worker_inbox();
+    let (ready_sender, ready) = sync_channel(1);
+    let (mode, host) = (options.mode, host.clone());
+    let log = host.log.clone();
+    threads.clone().spawn(DISPATCH_THREAD, move || {
+        // The bus is not `Send`, so it and the services are created on this thread.
+        let links = ServiceLinks {
+            follow_ups: FollowUpQueue::new(FOLLOW_UP_LIMIT, || Box::new(Reconcile)),
+            timers: TimerQueue::default(),
+            signals: PathSignals::default(),
+            events: EventOutlet::new(host.log.clone()),
+        };
+        let clock = Arc::clone(&host.clock);
+        let context = ServiceContext {
+            mode,
+            host,
+            workspace,
+            display_name,
+            config,
+            lock: lock_info,
+            links: links.clone(),
+            threads: threads.clone(),
+            inbox: worker_inbox.clone(),
+        };
+        let built = build_bus(services, context, &catalog).and_then(|(bus, routes)| {
+            let queries = WorkerPool::start(
+                &threads,
+                "mdctrl-query",
+                QUERY_THREADS,
+                QUERY_CAPACITY,
+                &worker_inbox,
+                QueryJob::run,
+            )?;
+            Ok(Runtime {
+                bus,
+                routes,
+                links,
+                queries,
+                max_message_bytes: LIMITS.max_message_bytes,
+                clock,
+                log,
+                state: RuntimeState::default(),
+            })
+        });
+        match built {
+            Ok(runtime) => {
+                let _ = ready_sender.send(Ok(()));
+                runtime.run(&inbox, &threads);
+            }
+            Err(report) => {
+                let _ = ready_sender.send(Err(report));
+                // The services are gone, so their threads end.
+                drain(&inbox, &threads, 0, Instant::now() + SHUTDOWN_LIMIT);
+            }
+        }
+    })?;
+    ready
+        .recv()
+        .map_err(|_| internal("the dispatcher ended during startup"))??;
+    if let Some(running) = handle.running_mut() {
+        running
+            .server_file
+            .write(ServerState::Serving, &running.log);
+    }
     Ok((handle, client))
 }
 
-/// Opens the workspace and starts the dispatcher.
-fn open_core(
-    options: ServerOptions,
-    catalog: PrimitiveRegistry,
-) -> Result<ServerCore, ErrorReport> {
-    // Placeholder (SV-02, SV-03): opening the workspace, taking its lock and starting the
-    // dispatcher thread are not implemented. The result will come from `ServerCore::new`.
-    drop((options, catalog));
-    Err(internal("the embedded server is not implemented"))
+fn build_bus(
+    services: impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport>,
+    context: ServiceContext,
+    catalog: &PrimitiveRegistry,
+) -> Result<(Bus, RouteTable), ErrorReport> {
+    let services = services(context)?;
+    let mut bus = Bus::default();
+    let routes = register_services(&mut bus, services, catalog)?;
+    Ok((bus, routes))
 }

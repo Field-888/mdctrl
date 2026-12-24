@@ -8,10 +8,6 @@ use std::sync::Arc;
 /// Importance of a diagnostic.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Level {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reported by the dispatcher, SV-03")
-    )]
     Error,
     Warn,
 }

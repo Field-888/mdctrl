@@ -2,25 +2,17 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 
 use mdctrl_protocol::runtime::{RuntimeLimits, WorkspaceInfo};
 use mdctrl_protocol::{JobId, PrimitiveRegistry, RequestId, SessionId, WireRequest};
 
 use super::context::{DispatchContext, ReplySink, RequestMessage};
 use super::event::EventSink;
+use super::worker::{WorkerInbox, WorkerMessage};
 use crate::util::IdSource;
 
 /// Messages for the dispatcher thread.
-///
-/// SV-03 adds the worker messages and the shutdown message together with the loop.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the dispatcher loop, SV-03")
-)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "requests are the common case and the queue is bounded"
-)]
 pub(crate) enum CoreMessage {
     Request(RequestMessage),
     CancelRequest {
@@ -29,6 +21,10 @@ pub(crate) enum CoreMessage {
     },
     CloseSession(SessionId),
     AttachEvents(Box<dyn EventSink>),
+    /// Result or end of a thread that belongs to the server.
+    Worker(WorkerMessage),
+    /// Stop serving and wait for the other threads, at most until the given time.
+    Shutdown(Instant),
 }
 
 /// Why a message did not reach the dispatcher.
@@ -72,10 +68,6 @@ pub(crate) struct ServerCore {
 
 impl ServerCore {
     /// Creates the entry point and the queue that the dispatcher thread reads.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the startup sequence, SV-03")
-    )]
     pub(crate) fn new(setup: CoreSetup) -> (Self, Receiver<CoreMessage>) {
         let (sender, receiver) = sync_channel(setup.capacity);
         let core = Self {
@@ -101,6 +93,27 @@ impl ServerCore {
     /// Registers the receiver of events. Called once, before the first session.
     pub(crate) fn attach_events(&self, sink: Box<dyn EventSink>) -> Result<(), DispatchError> {
         self.send(CoreMessage::AttachEvents(sink))
+    }
+
+    /// Entry point for the threads that work for the dispatcher.
+    pub(crate) fn worker_inbox(&self) -> WorkerInbox {
+        WorkerInbox::new(self.inbox.clone())
+    }
+
+    /// Tells the dispatcher to stop. Returns whether the message was delivered in time.
+    ///
+    /// Retries while the queue is full, because a dispatcher that hangs must not block the caller
+    /// beyond the deadline.
+    pub(crate) fn request_shutdown(&self, deadline: Instant) -> bool {
+        loop {
+            match self.inbox.try_send(CoreMessage::Shutdown(deadline)) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(_)) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => return false,
+            }
+        }
     }
 
     fn send(&self, message: CoreMessage) -> Result<(), DispatchError> {

@@ -100,10 +100,6 @@ impl ServerFile {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the workspace service, SV-03")
-    )]
     /// Holder information of this server for `workspace.status`.
     pub(crate) fn lock_info(&self) -> LockInfo {
         LockInfo {
@@ -132,13 +128,6 @@ impl ServerFile {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by the startup and shutdown sequence, SV-03"
-        )
-    )]
     /// Deletes the file. Call this only while the lock is held.
     pub(crate) fn remove(&self) -> std::io::Result<()> {
         match self.fs.remove_file(&self.path) {

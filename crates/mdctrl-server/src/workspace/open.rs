@@ -54,22 +54,10 @@ impl Default for Host {
 pub(crate) struct OpenedWorkspace {
     pub workspace: Workspace,
     pub display_name: String,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the workspace service, SV-03")
-    )]
     pub config: ConfigStore,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the shutdown sequence, SV-03")
-    )]
     pub server_file: ServerFile,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the startup sequence, SV-03")
-)]
 impl OpenedWorkspace {
     /// Identity for the handshake.
     pub(crate) fn info(&self) -> WorkspaceInfo {
@@ -144,10 +132,6 @@ pub(crate) fn initialize(host: &Host, options: &InitOptions) -> Result<InitRepor
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the startup sequence, SV-03")
-)]
 /// Opens the workspace at or above `start` for serving.
 ///
 /// Full mode completes local files that are missing. Inspect mode requires an initialized

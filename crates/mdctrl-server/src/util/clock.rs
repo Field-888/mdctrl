@@ -11,7 +11,6 @@ use mdctrl_protocol::Timestamp;
 pub(crate) trait Clock: Send + Sync {
     /// Current UTC time in milliseconds.
     fn now(&self) -> Timestamp;
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the dispatcher, SV-03"))]
     /// Current monotonic time.
     fn instant(&self) -> Instant;
 }

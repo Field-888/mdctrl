@@ -7,26 +7,19 @@ mod context;
 mod core;
 mod error;
 mod event;
+mod output;
 #[cfg(test)]
 pub(crate) mod testing;
+mod worker;
 
+pub(crate) use self::context::{CancelToken, JobTicket, RequestMessage};
 #[cfg(test)]
-#[cfg_attr(
-    not(test),
-    expect(unused_imports, reason = "used by active sessions and SV-03")
-)]
-pub(crate) use self::context::{
-    CancelToken, DispatchContext, JobOutcome, JobSink, JobTicket, ReplySink, RequestMessage,
-};
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "used by the startup sequence and the loop, SV-03"
-    )
-)]
-pub(crate) use self::core::{CoreMessage, CoreSetup};
-pub(crate) use self::core::{DispatchError, ServerCore};
+pub(crate) use self::context::{DispatchContext, JobOutcome, JobSink, ReplySink};
+pub(crate) use self::core::{CoreMessage, CoreSetup, DispatchError, ServerCore};
 pub use self::error::report_to_error_info;
-pub(crate) use self::error::{ServerError, internal, is_retryable};
+pub(crate) use self::error::{ReportError, ServerError, describe_for_log, internal, is_retryable};
 pub(crate) use self::event::{EventSink, ServerEvent};
+pub(crate) use self::output::{
+    Answer, PathReady, QueryContext, QueryOutput, QueryTask, RequestScope,
+};
+pub(crate) use self::worker::{CommandBody, Internal, InternalCommand, WorkerInbox, WorkerMessage};

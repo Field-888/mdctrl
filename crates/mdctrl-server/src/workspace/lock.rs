@@ -13,10 +13,6 @@ const LOCK_FILE: &str = "lock";
 /// Held lock. Dropping it releases the workspace.
 #[derive(Debug)]
 pub(crate) struct WorkspaceLock {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read when a thread does not stop, SV-03")
-    )]
     file: File,
 }
 
@@ -69,17 +65,18 @@ impl WorkspaceLock {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "called by the startup and shutdown sequence, SV-03"
-        )
-    )]
     /// Keeps the workspace locked until the process ends.
     ///
     /// Used when a thread that may still write did not stop in time.
     pub(crate) fn leak_until_exit(self) {
-        std::mem::forget(self.file);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        // Closing alone is not enough. A child process that is being started by another thread
+        // shares the open file for a moment and would keep the workspace locked.
+        let _ = self.file.unlock();
     }
 }

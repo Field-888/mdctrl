@@ -11,4 +11,16 @@ mod server_file;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use open::{Host, initialize};
+use crate::dispatch::CommandBody;
+
+pub(crate) use config::ConfigStore;
+pub(crate) use lock::WorkspaceLock;
+pub(crate) use open::{Host, OpenedWorkspace, initialize, open};
+pub(crate) use server_file::{ServerFile, ServerState};
+
+/// Compares the whole workspace with the published state again.
+pub(crate) struct Reconcile;
+
+impl CommandBody for Reconcile {
+    const NAME: &'static str = "workspace.reconcile";
+}

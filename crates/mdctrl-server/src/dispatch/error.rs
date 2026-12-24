@@ -88,7 +88,6 @@ impl CoreError for ServerError {
 
 /// Carries a whole report through the bus, which accepts single errors only.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "wraps handler errors, SV-03"))]
 pub(crate) struct ReportError(pub ErrorReport);
 
 impl fmt::Display for ReportError {
@@ -119,6 +118,23 @@ impl CoreError for ReportError {
 /// Source chains are left out, because they may contain local paths.
 pub fn report_to_error_info(report: ErrorReport) -> ErrorInfo {
     project(&report)
+}
+
+/// Describes a report with its causes for the log. Absolute paths are removed.
+pub(crate) fn describe_for_log(report: &ErrorReport) -> String {
+    let mut text = String::new();
+    for error in report.entries() {
+        if !text.is_empty() {
+            text.push_str("; ");
+        }
+        text.push_str(&format!("{}: {error}", error.code()));
+        let mut source = error.source();
+        while let Some(cause) = source {
+            text.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+    }
+    redact_paths(&text)
 }
 
 fn project(report: &ErrorReport) -> ErrorInfo {

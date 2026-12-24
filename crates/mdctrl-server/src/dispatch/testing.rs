@@ -25,7 +25,12 @@ pub(crate) struct TestCore {
 
 impl TestCore {
     pub fn new(mode: StartupMode, capacity: usize) -> Self {
-        let (core, inbox) = ServerCore::new(CoreSetup {
+        let (core, inbox) = ServerCore::new(Self::setup(mode, capacity));
+        Self { core, inbox }
+    }
+
+    pub fn setup(mode: StartupMode, capacity: usize) -> CoreSetup {
+        CoreSetup {
             catalog: build_catalog(mode).unwrap(),
             workspace: WorkspaceInfo {
                 workspace_id: WorkspaceId::new("w-test").unwrap(),
@@ -41,8 +46,7 @@ impl TestCore {
             },
             ids: Arc::new(IdSource::default()),
             capacity,
-        });
-        Self { core, inbox }
+        }
     }
 
     /// Returns the next message, which must be a request.
@@ -85,7 +89,7 @@ impl<T> Default for Recorder<T> {
 }
 
 impl<T> Recorder<T> {
-    fn push(&self, item: T) {
+    pub fn push(&self, item: T) {
         self.0.lock().unwrap().push(item);
     }
 

@@ -727,6 +727,29 @@ fn one_process_cannot_hold_the_lock_twice() {
     ));
 }
 
+/// Another thread that starts processes inherits the open lock file for a moment.
+#[cfg(unix)]
+#[test]
+fn a_released_lock_is_free_while_other_threads_start_processes() {
+    let is_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawners = [(); 4].map(|()| {
+        let is_done = Arc::clone(&is_done);
+        std::thread::spawn(move || {
+            while !is_done.load(Ordering::SeqCst) {
+                let _ = Command::new("true").status();
+            }
+        })
+    });
+    let directory = TempDir::new();
+    for _ in 0..2000 {
+        drop(WorkspaceLock::acquire(directory.path()).unwrap());
+    }
+    is_done.store(true, Ordering::SeqCst);
+    for spawner in spawners {
+        spawner.join().unwrap();
+    }
+}
+
 #[test]
 fn the_holder_is_described_only_by_a_valid_file() {
     let directory = TempDir::new();

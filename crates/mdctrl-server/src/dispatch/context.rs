@@ -13,10 +13,6 @@ use mdctrl_protocol::{
 use super::error::{ServerError, internal, report_to_error_info};
 
 /// Facts about a request that the transport has already checked.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the dispatcher loop, SV-03")
-)]
 pub(crate) struct DispatchContext {
     pub session_id: SessionId,
     pub request_id: RequestId,
@@ -37,11 +33,15 @@ pub(crate) trait ReplySink: Send {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CancelToken(Arc<AtomicBool>);
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by index jobs, SV-12"))]
 impl CancelToken {
     /// Requests cancellation. The job decides when it can stop.
     pub(crate) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns whether anyone else can still observe the flag.
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
     }
 
     /// Returns whether cancellation was requested.
@@ -52,10 +52,11 @@ impl CancelToken {
 
 /// Lets the index service report on a job that the transport registered.
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-12"))]
 pub(crate) struct JobTicket {
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-15"))]
     pub job_id: JobId,
     pub cancel: CancelToken,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-15"))]
     pub sink: Arc<dyn JobSink>,
 }
 
@@ -81,15 +82,7 @@ pub(crate) enum JobOutcome {
 
 /// Accepted request. Dropping it without a reply completes it with `internal`.
 pub(crate) struct RequestMessage {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the dispatcher loop, SV-03")
-    )]
     pub request: WireRequest,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the dispatcher loop, SV-03")
-    )]
     pub context: DispatchContext,
     reply: ReplyGuard,
 }

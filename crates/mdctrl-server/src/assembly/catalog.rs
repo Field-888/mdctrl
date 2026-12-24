@@ -1,17 +1,229 @@
 //! Catalog of the primitives offered in one run.
 
-use mdctrl_core::ErrorReport;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+
+use mdctrl_core::{
+    Bus, BusError, BusEvent, CommandId, ErrorReport, EventPublisher, EventTopic, QueryId,
+    Registrar, Registration, Service, ServiceId,
+};
 use mdctrl_protocol::domain::index::IndexStatusPrimitive;
 use mdctrl_protocol::domain::workspace::WorkspaceStatusPrimitive;
 use mdctrl_protocol::domain::{document, index, search, workspace};
-use mdctrl_protocol::{Primitive, PrimitiveRegistry, runtime};
+use mdctrl_protocol::{Execution, Primitive, PrimitiveId, PrimitiveRegistry, runtime};
 
 use super::options::StartupMode;
-use crate::dispatch::internal;
+use super::route::{JobRoute, ProtocolJob, ProtocolQuery, QueryRoute, Route};
+use crate::dispatch::{CommandBody, Internal, QueryOutput, ReportError, internal};
+
+/// Routes by primitive.
+pub(crate) type RouteTable = BTreeMap<PrimitiveId, Box<dyn Route>>;
+
+type Register = Box<dyn FnOnce(&mut RegistrationScope<'_, '_>) -> Result<(), BusError>>;
+
+/// What one service contributes: its routes and its bus handlers.
+///
+/// Both are declared separately and compared at startup, so a primitive without a handler, or a
+/// handler that nobody can reach, stops the server instead of failing single requests.
+pub(crate) struct ServiceSpec {
+    id: &'static str,
+    routes: Vec<(PrimitiveId, Box<dyn Route>)>,
+    register: Register,
+}
+
+impl ServiceSpec {
+    pub(crate) fn new(
+        id: &'static str,
+        register: impl FnOnce(&mut RegistrationScope<'_, '_>) -> Result<(), BusError> + 'static,
+    ) -> Self {
+        Self {
+            id,
+            routes: Vec::new(),
+            register: Box::new(register),
+        }
+    }
+
+    /// Adds the route of an `Execution::Unary` primitive.
+    pub(crate) fn query<P: Primitive + 'static>(mut self) -> Self {
+        let route = Box::new(QueryRoute::<P>::new());
+        self.routes.push((P::descriptor().id.clone(), route));
+        self
+    }
+
+    /// Adds the route of an `Execution::Job` primitive.
+    pub(crate) fn job<P: Primitive + 'static>(mut self) -> Self {
+        let route = Box::new(JobRoute::<P>::new());
+        self.routes.push((P::descriptor().id.clone(), route));
+        self
+    }
+}
+
+/// Registers handlers and records which protocol primitives they serve.
+///
+/// Handlers return an [`ErrorReport`]. The bus accepts single errors only, so the report is
+/// wrapped here and nowhere else.
+pub(crate) struct RegistrationScope<'a, 'bus> {
+    registrar: &'a mut Registrar<'bus>,
+    primitives: &'a mut BTreeSet<PrimitiveId>,
+}
+
+impl RegistrationScope<'_, '_> {
+    /// Handles a query primitive.
+    pub(crate) fn query<P: Primitive + 'static>(
+        &mut self,
+        handler: impl Fn(ProtocolQuery<P>) -> Result<QueryOutput<P::Reply>, ErrorReport> + 'static,
+    ) -> Result<(), BusError> {
+        let id = &P::descriptor().id;
+        self.registrar.register_query(
+            QueryId::new(id.as_ref())?,
+            move |query: ProtocolQuery<P>| handler(query).map_err(wrap),
+        )?;
+        self.primitives.insert(id.clone());
+        Ok(())
+    }
+
+    /// Handles a job primitive. The handler queues the work and returns at once.
+    pub(crate) fn job<P: Primitive + 'static>(
+        &mut self,
+        mut handler: impl FnMut(ProtocolJob<P>) -> Result<P::Reply, ErrorReport> + 'static,
+    ) -> Result<(), BusError> {
+        let id = &P::descriptor().id;
+        self.registrar
+            .register_command(CommandId::new(id.as_ref())?, move |job: ProtocolJob<P>| {
+                handler(job).map_err(wrap)
+            })?;
+        self.primitives.insert(id.clone());
+        Ok(())
+    }
+
+    /// Handles a command that only the server itself issues.
+    pub(crate) fn command<T: CommandBody>(
+        &mut self,
+        mut handler: impl FnMut(T) -> Result<(), ErrorReport> + 'static,
+    ) -> Result<(), BusError> {
+        self.registrar
+            .register_command(CommandId::new(T::NAME)?, move |command: Internal<T>| {
+                handler(command.body).map_err(wrap)
+            })
+    }
+
+    /// Subscribes to an event of any service.
+    pub(crate) fn event<E: BusEvent + 'static>(
+        &mut self,
+        topic: &str,
+        handler: impl Fn(&E) + 'static,
+    ) -> Result<(), BusError> {
+        self.registrar
+            .register_event(EventTopic::new(topic)?, handler)
+    }
+
+    /// Returns a handle that publishes events after the current command succeeded.
+    pub(crate) fn publisher(&self) -> EventPublisher {
+        self.registrar.publisher()
+    }
+}
+
+fn wrap(report: ErrorReport) -> BusError {
+    BusError::handler(ReportError(report))
+}
+
+/// Adapts a [`ServiceSpec`] to the registration trait of core, which runs once.
+struct Registering<'a> {
+    id: ServiceId,
+    register: Cell<Option<Register>>,
+    primitives: RefCell<&'a mut BTreeSet<PrimitiveId>>,
+}
+
+impl Service for Registering<'_> {
+    fn id(&self) -> ServiceId {
+        self.id.clone()
+    }
+
+    fn register(&self, mut registrar: Registrar<'_>) -> Result<Registration, BusError> {
+        let register = self.register.take().ok_or(BusError::InvalidRegistration)?;
+        register(&mut RegistrationScope {
+            registrar: &mut registrar,
+            primitives: *self.primitives.borrow_mut(),
+        })?;
+        Ok(registrar.finish())
+    }
+}
+
+/// Registers the services in order and checks that catalog, routes and handlers agree.
+pub(crate) fn register_services(
+    bus: &mut Bus,
+    services: Vec<ServiceSpec>,
+    catalog: &PrimitiveRegistry,
+) -> Result<RouteTable, ErrorReport> {
+    let mut routes = RouteTable::new();
+    let mut handled = BTreeSet::new();
+    let mut problems = Vec::new();
+    for service in services {
+        bus.register_service(&Registering {
+            id: ServiceId::new(service.id).map_err(ErrorReport::new)?,
+            register: Cell::new(Some(service.register)),
+            primitives: RefCell::new(&mut handled),
+        })?;
+        for (id, route) in service.routes {
+            if routes.contains_key(&id) {
+                problems.push(format!("{id} has two routes"));
+            }
+            routes.insert(id, route);
+        }
+    }
+    // Every handler is known now.
+    bus.close();
+
+    let declared = service_primitives(catalog);
+    let all: BTreeSet<_> = declared
+        .keys()
+        .chain(routes.keys())
+        .chain(&handled)
+        .collect();
+    for id in all {
+        let missing: Vec<_> = [
+            (declared.contains_key(id), "descriptor"),
+            (routes.contains_key(id), "route"),
+            (handled.contains(id), "handler"),
+        ]
+        .into_iter()
+        .filter_map(|(is_present, part)| (!is_present).then_some(part))
+        .collect();
+        if !missing.is_empty() {
+            problems.push(format!("{id} has no {}", missing.join(" and no ")));
+        }
+        if let (Some(execution), Some(route)) = (declared.get(id), routes.get(id))
+            && route.is_read_only() != (*execution == Execution::Unary)
+        {
+            problems.push(format!("{id} has a route of another kind"));
+        }
+    }
+    if problems.is_empty() {
+        Ok(routes)
+    } else {
+        Err(internal(format!(
+            "the primitive catalog is inconsistent: {}",
+            problems.join(", ")
+        )))
+    }
+}
+
+/// Primitives that need a service. The transport answers the others itself.
+pub(crate) fn service_primitives(catalog: &PrimitiveRegistry) -> BTreeMap<PrimitiveId, Execution> {
+    catalog
+        .descriptors()
+        .filter(|descriptor| !is_control(&descriptor.id))
+        .map(|descriptor| (descriptor.id.clone(), descriptor.execution))
+        .collect()
+}
+
+fn is_control(id: &PrimitiveId) -> bool {
+    runtime::descriptors()
+        .iter()
+        .any(|descriptor| descriptor.id == *id)
+}
 
 /// Registers every control primitive and the service primitives of `mode`.
-///
-/// SV-03 compares the service part with the routes and the bus registrations at startup.
 pub(crate) fn build_catalog(mode: StartupMode) -> Result<PrimitiveRegistry, ErrorReport> {
     let inspected = [
         &WorkspaceStatusPrimitive::descriptor().id,
