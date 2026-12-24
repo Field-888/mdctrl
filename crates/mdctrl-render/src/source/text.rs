@@ -103,6 +103,178 @@ pub fn normalize_label(raw: &str) -> String {
         .to_lowercase()
 }
 
+/// A contiguous source span and its normalized text for layout mapping.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TextPiece {
+    pub(crate) text: String,
+    pub(crate) source: ByteSpan,
+    pub(crate) transformed: bool,
+}
+
+fn piece(
+    text: String,
+    base: u32,
+    start: usize,
+    end: usize,
+    transformed: bool,
+) -> Result<TextPiece, SourceError> {
+    let source_start = base
+        .checked_add(u32::try_from(start).map_err(|_| SourceError::TooLarge { size: start })?)
+        .ok_or(SourceError::TooLarge { size: start })?;
+    let source_end = base
+        .checked_add(u32::try_from(end).map_err(|_| SourceError::TooLarge { size: end })?)
+        .ok_or(SourceError::TooLarge { size: end })?;
+    Ok(TextPiece {
+        text,
+        source: ByteSpan::new(source_start, source_end)?,
+        transformed,
+    })
+}
+
+/// Splits normalized plain text into source-mapped conversion units.
+pub(crate) fn plain_text_pieces(
+    source_map: &SourceMap,
+    span: ByteSpan,
+) -> Result<Vec<TextPiece>, SourceError> {
+    let raw = source_map.slice(span)?;
+    let base = span.start();
+    let mut pieces = Vec::new();
+    let mut position = 0usize;
+    while position < raw.len() {
+        let rest = &raw[position..];
+        if rest.starts_with("\r\n") {
+            pieces.push(piece("\n".to_owned(), base, position, position + 2, true)?);
+            position += 2;
+            continue;
+        }
+        let character = rest
+            .chars()
+            .next()
+            .ok_or(SourceError::OutOfBounds { offset: base })?;
+        let length = character.len_utf8();
+        if character == '\\' {
+            let escaped = rest.get(1..).and_then(|text| text.chars().next());
+            if let Some(escaped) = escaped.filter(char::is_ascii_punctuation) {
+                let escaped_length = 1 + escaped.len_utf8();
+                pieces.push(piece(
+                    escaped.to_string(),
+                    base,
+                    position,
+                    position + escaped_length,
+                    true,
+                )?);
+                position += escaped_length;
+                continue;
+            }
+        }
+        if character == '&'
+            && let Some((decoded, length)) = decode_entity(rest)
+        {
+            pieces.push(piece(
+                decoded.into_owned(),
+                base,
+                position,
+                position + length,
+                true,
+            )?);
+            position += length;
+            continue;
+        }
+        pieces.push(piece(
+            character.to_string(),
+            base,
+            position,
+            position + length,
+            false,
+        )?);
+        position += length;
+    }
+    Ok(pieces)
+}
+
+/// Splits normalized inline code text into source-mapped conversion units.
+pub(crate) fn code_span_text_pieces(
+    source_map: &SourceMap,
+    span: ByteSpan,
+) -> Result<Vec<TextPiece>, SourceError> {
+    let raw = source_map.slice(span)?;
+    let base = span.start();
+    let mut pieces = Vec::new();
+    let mut position = 0usize;
+    while position < raw.len() {
+        let rest = &raw[position..];
+        if rest.starts_with("\r\n") {
+            pieces.push(piece(" ".to_owned(), base, position, position + 2, true)?);
+            position += 2;
+            continue;
+        }
+        let character = rest
+            .chars()
+            .next()
+            .ok_or(SourceError::OutOfBounds { offset: base })?;
+        let length = character.len_utf8();
+        if matches!(character, '\n' | '\r') {
+            pieces.push(piece(
+                " ".to_owned(),
+                base,
+                position,
+                position + length,
+                true,
+            )?);
+            position += length;
+            continue;
+        }
+        // Inline code keeps backslash escapes and entity syntax verbatim.
+        pieces.push(piece(
+            character.to_string(),
+            base,
+            position,
+            position + length,
+            false,
+        )?);
+        position += length;
+    }
+    let normalized: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+    let padded = normalized.len() >= 2
+        && normalized.starts_with(' ')
+        && normalized.ends_with(' ')
+        && normalized.contains(|character| character != ' ');
+    if padded {
+        trim_first_piece_character(&mut pieces);
+        trim_last_piece_character(&mut pieces);
+    }
+    Ok(pieces)
+}
+
+fn trim_first_piece_character(pieces: &mut Vec<TextPiece>) {
+    let Some(first) = pieces.first_mut() else {
+        return;
+    };
+    let mut characters = first.text.chars();
+    if characters.next() != Some(' ') {
+        return;
+    }
+    let rest = characters.as_str().to_owned();
+    if rest.is_empty() {
+        pieces.remove(0);
+    } else {
+        first.text = rest;
+    }
+}
+
+fn trim_last_piece_character(pieces: &mut Vec<TextPiece>) {
+    let Some(last) = pieces.last_mut() else {
+        return;
+    };
+    if !last.text.ends_with(' ') {
+        return;
+    }
+    last.text.pop();
+    if last.text.is_empty() {
+        pieces.pop();
+    }
+}
+
 fn decode(source: &SourceMap, span: ByteSpan) -> Result<MaterializedText, SourceError> {
     let raw = source.slice(span)?;
     let mut builder = Builder::new(raw, span.start());

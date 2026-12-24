@@ -184,7 +184,7 @@ fn invalid_ast_is_rejected_instead_of_dropped() {
         id: BlockId(0),
         span: bytes(0, 1),
         kind: BlockKind::Rule,
-        content: BlockContent::None,
+        content: BlockContent::Inlines(Vec::new()),
     });
     assert_eq!(
         layout(&model, 80, &metrics),
