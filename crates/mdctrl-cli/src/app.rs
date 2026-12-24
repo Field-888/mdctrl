@@ -66,6 +66,11 @@ impl ServerSession {
         self.client.wait::<P>(request, deadline)
     }
 
+    /// Largest number of results the server allows in one page.
+    pub(crate) fn max_results(&self) -> u32 {
+        self.client.max_results()
+    }
+
     /// Runs the terminal interface on this session. Call [`finish`](Self::finish) afterwards.
     pub(crate) fn run_tui(&mut self, options: TuiOptions) -> Result<TuiOutcome, TuiError> {
         mdctrl_tui::run(&mut CliBackend::new(&mut self.client), options)

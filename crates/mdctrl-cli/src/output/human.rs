@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use mdctrl_protocol::domain::index::{IndexState, IndexTaskKind};
+use mdctrl_protocol::domain::search::{SearchFindReply, SearchQueryReply};
 use mdctrl_protocol::domain::workspace::{ScanState, WorkspaceState};
 
 use crate::commands::init::InitData;
@@ -109,6 +110,62 @@ pub(crate) fn write_status(out: &mut dyn Write, data: &StatusData, quiet: bool) 
     Ok(())
 }
 
+/// Writes human-readable output of `search`.
+pub(crate) fn write_search(out: &mut dyn Write, data: &SearchQueryReply) -> io::Result<()> {
+    for hit in &data.hits {
+        let line = hit.snippet.source_span.start().line();
+        let detail = hit
+            .title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&hit.snippet.text);
+        writeln!(
+            out,
+            "{}:{}  {}",
+            sanitize(hit.path.as_str()),
+            line,
+            sanitize(detail)
+        )?;
+    }
+    write_result_summary(
+        out,
+        data.hits.len(),
+        data.page.truncated,
+        data.index_version.0,
+    )
+}
+
+/// Writes human-readable output of `find`.
+pub(crate) fn write_find(out: &mut dyn Write, data: &SearchFindReply) -> io::Result<()> {
+    for hit in &data.hits {
+        let path = sanitize(hit.path.as_str());
+        match hit.title.as_deref().filter(|title| !title.is_empty()) {
+            Some(title) => writeln!(out, "{}  {}", path, sanitize(title))?,
+            None => writeln!(out, "{}", path)?,
+        }
+    }
+    write_result_summary(
+        out,
+        data.hits.len(),
+        data.page.truncated,
+        data.index_version.0,
+    )
+}
+
+fn write_result_summary(
+    out: &mut dyn Write,
+    count: usize,
+    truncated: bool,
+    index_version: u64,
+) -> io::Result<()> {
+    let noun = if count == 1 { "result" } else { "results" };
+    write!(out, "{count} {noun}")?;
+    if truncated {
+        write!(out, " (truncated)")?;
+    }
+    writeln!(out, ", index version {index_version}")
+}
+
 fn summary(items: &[&'static str]) -> String {
     if items.is_empty() {
         "(none)".to_owned()
@@ -169,9 +226,11 @@ fn reason(reason: mdctrl_protocol::CoverageReason) -> &'static str {
 #[cfg(test)]
 mod tests {
     use mdctrl_protocol::domain::index::{IndexCoverage, IndexStatus};
+    use mdctrl_protocol::domain::search::{FindHit, SearchHit, SearchSnippet};
     use mdctrl_protocol::domain::workspace::{ConfigSummary, ScanSummary, WorkspaceStatus};
     use mdctrl_protocol::{
-        ErrorCode, ErrorInfo, IndexVersion, Timestamp, WorkspaceId, WorkspaceSchemaVersion,
+        ErrorCode, ErrorInfo, IndexVersion, PageInfo, SourcePosition, SourceSpan, Timestamp,
+        WorkspaceId, WorkspaceSchemaVersion,
     };
 
     use super::*;
@@ -272,6 +331,82 @@ mod tests {
         assert!(error_text.contains("index.last_error.hint: retry later"));
         assert!(
             error_text.contains("index.hint: search or open will rebuild the index automatically")
+        );
+    }
+
+    fn span_at(line: u32) -> SourceSpan {
+        SourceSpan::new(
+            SourcePosition::new(line, 1).unwrap(),
+            SourcePosition::new(line, 3).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn search_and_find_outputs_keep_order_and_sanitize_untrusted_text() {
+        let query = SearchQueryReply {
+            hits: vec![
+                SearchHit {
+                    path: "docs/a.md".parse().unwrap(),
+                    title: Some("Title\u{1b}[31m".to_owned()),
+                    score: 1.0,
+                    snippet: SearchSnippet {
+                        text: "snippet".to_owned(),
+                        source_span: span_at(12),
+                        highlights: Vec::new(),
+                    },
+                },
+                SearchHit {
+                    path: "docs/b.md".parse().unwrap(),
+                    title: None,
+                    score: 0.5,
+                    snippet: SearchSnippet {
+                        text: "bad\r\nline".to_owned(),
+                        source_span: span_at(3),
+                        highlights: Vec::new(),
+                    },
+                },
+            ],
+            page: PageInfo {
+                truncated: true,
+                total: None,
+            },
+            index_version: IndexVersion(4),
+        };
+        let mut out = Vec::new();
+        write_search(&mut out, &query).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "docs/a.md:12  Title\u{FFFD}[31m");
+        assert_eq!(lines[1], "docs/b.md:3  bad line");
+        assert_eq!(lines[2], "2 results (truncated), index version 4");
+        assert!(!text.contains('\u{1b}'));
+
+        let find = SearchFindReply {
+            hits: vec![
+                FindHit {
+                    path: "docs/a.md".parse().unwrap(),
+                    title: Some("Title".to_owned()),
+                    score: None,
+                },
+                FindHit {
+                    path: "docs/c.md".parse().unwrap(),
+                    title: None,
+                    score: Some(0.2),
+                },
+            ],
+            page: PageInfo {
+                truncated: false,
+                total: Some(2),
+            },
+            index_version: IndexVersion(2),
+        };
+        let mut out = Vec::new();
+        write_find(&mut out, &find).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(
+            text,
+            "docs/a.md  Title\ndocs/c.md\n2 results, index version 2\n"
         );
     }
 

@@ -82,6 +82,11 @@ impl EmbeddedClientAdapter {
         self.inner.request_wait::<P>(request, meta, local_limit)
     }
 
+    /// Largest number of results the server allows in one page.
+    pub(crate) fn max_results(&self) -> u32 {
+        self.limits.max_results
+    }
+
     /// Ends the session. The server keeps running.
     pub(crate) fn close(self) -> Result<(), ClientError> {
         self.inner.close()

@@ -11,6 +11,7 @@ mod output;
 mod path;
 mod signal;
 mod tui_backend;
+mod wait;
 
 pub use signal::install_signals;
 
@@ -107,34 +108,8 @@ fn execute_command(
             }
             Err(placeholder("open", 8))
         }
-        Command::Search(args) => {
-            if let Some(prefix) = args.path.as_deref() {
-                let _ = path::normalize_prefix(prefix)?;
-            }
-            if global.verbose {
-                let _ = writeln!(
-                    io.err,
-                    "verbose: search query_bytes={} limit={}",
-                    args.query.len(),
-                    args.limit
-                );
-            }
-            Err(placeholder("search", 8))
-        }
-        Command::Find(args) => {
-            if let Some(prefix) = args.path.as_deref() {
-                let _ = path::normalize_prefix(prefix)?;
-            }
-            if global.verbose {
-                let _ = writeln!(
-                    io.err,
-                    "verbose: find pattern_bytes={} limit={}",
-                    args.pattern.len(),
-                    args.limit
-                );
-            }
-            Err(placeholder("find", 8))
-        }
+        Command::Search(args) => commands::search::run(&global, io, &args),
+        Command::Find(args) => commands::find::run(&global, io, &args),
     }
 }
 
@@ -151,6 +126,11 @@ fn write_failure(
     quiet: bool,
     io: &mut CliIo,
 ) {
+    if let Some(usage) = failure.as_usage() {
+        let _ = output::error::write_usage(&mut *io.err, usage);
+        let _ = io.err.flush();
+        return;
+    }
     if json_mode {
         if let (Some(command), Some(error)) = (command_name, failure.error_info()) {
             let envelope = CliEnvelope::<serde_json::Value>::failure(
@@ -164,5 +144,52 @@ fn write_failure(
     } else {
         let _ = output::error::write_failure(&mut *io.err, failure, quiet);
         let _ = io.err.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Buffer(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buffer {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.borrow().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn post_handshake_usage_errors_use_stderr_even_in_json_mode() {
+        let (out, err) = (Buffer::default(), Buffer::default());
+        let mut io = CliIo {
+            out: Box::new(out.clone()),
+            err: Box::new(err.clone()),
+            cwd: PathBuf::from("."),
+            env: CliEnv::default(),
+            interrupt: Arc::new(AtomicBool::new(false)),
+        };
+        let failure = CliFailure::Usage(cli::UsageError::new(
+            "--limit 51 exceeds the server limit of 50",
+        ));
+        write_failure(&failure, Some("search"), true, false, &mut io);
+        assert!(out.text().is_empty());
+        let stderr = err.text();
+        assert!(stderr.starts_with("error: --limit 51 exceeds"));
+        assert!(stderr.contains("Run 'mdctrl --help' for usage."));
     }
 }
