@@ -17,6 +17,9 @@ use super::meta::META_FILE;
 use super::root::SHARED_CONFIG;
 use crate::logging::Log;
 
+/// How often the names of a file are counted again while they change.
+const COUNT_ATTEMPTS: usize = 3;
+
 /// Removes the temporary names of files that an interrupted initialization has installed.
 ///
 /// Fails only when the workspace was replaced.
@@ -57,11 +60,28 @@ fn remove_of(changes: Changes<'_>, name: &str) -> Result<(), ChangeError> {
 
 /// Returns whether nothing but temporary names of an interrupted creation share the content of a
 /// file. Always true where the platform does not count names.
+///
+/// Another process may be in the middle of such a creation. If it removes its temporary name after
+/// the names were counted, the listing finds fewer, so the names are counted again then.
 pub(super) fn has_one_name(fs: &dyn Fs, path: &Path, opened: &FsMetadata) -> io::Result<bool> {
-    match opened.links {
-        None | Some(1) => Ok(true),
-        Some(_) => Ok(is_only_name(opened, second_names(fs, path, opened)?.len())),
+    let mut file = *opened;
+    for _ in 0..COUNT_ATTEMPTS {
+        if matches!(file.links, None | Some(1))
+            || is_only_name(&file, second_names(fs, path, &file)?.len())
+        {
+            return Ok(true);
+        }
+        let now = fs.metadata(path, false)?;
+        if now.identity != opened.identity {
+            // Nothing is known about the names of the file that was opened.
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if now.links == file.links {
+            return Ok(false);
+        }
+        file = now;
     }
+    Ok(false)
 }
 
 fn is_only_name(file: &FsMetadata, temporary: usize) -> bool {

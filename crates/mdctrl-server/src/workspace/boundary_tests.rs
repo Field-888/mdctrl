@@ -219,6 +219,29 @@ fn an_identity_with_its_unfinished_name_is_accepted_and_cleaned() {
 }
 
 /// Whatever emptied the file, an identity that existed must not be exchanged for a new one.
+/// `mdctrl status` looks at the identity before it takes the lock.
+#[cfg(unix)]
+#[test]
+fn an_identity_is_accepted_while_another_process_finishes_its_creation() {
+    let directory = TempDir::new();
+    init(directory.path()).unwrap();
+    let temporary = directory.path().join(".mdctrl/meta.toml.tmp-9-1");
+    fs::hard_link(directory.path().join(META), &temporary).unwrap();
+    let finished = temporary.clone();
+    let host = Host {
+        // The names were counted already, but not yet listed.
+        fs: HookedFs::shared(move |access, path| {
+            if access == Access::ReadDir && path.ends_with(".mdctrl") && finished.exists() {
+                fs::remove_file(&finished)?;
+            }
+            Ok(())
+        }),
+        ..Host::default()
+    };
+    super::open::open(&host, directory.path(), StartupMode::Inspect).unwrap();
+    assert!(!temporary.exists());
+}
+
 #[test]
 fn an_emptied_identity_is_damaged_and_never_replaced() {
     for history in [None, Some("history.db"), Some("history.db.ready-7")] {
