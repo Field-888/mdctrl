@@ -802,6 +802,25 @@ fn a_panic_during_a_scan_ends_only_that_scan() {
     assert!(fixture.list().scan_complete);
 }
 
+/// The space for a read comes from the walk, but the file has grown since then.
+#[test]
+fn a_document_that_grows_before_its_read_is_read_completely() {
+    let gate = Arc::new(Gate::default());
+    gate.set(Some("mdctrl-io"));
+    let directory = TempDir::new();
+    init(&directory);
+    directory.write("a.md", "");
+    directory.write("b.md", "text");
+    let mut fixture = Fixture::start_on(directory, gated(&gate));
+    run_until(&mut fixture, "workspace.scan_finished");
+    fixture.directory.write("a.md", "x".repeat(100_000));
+    gate.set(None);
+    fixture.settle();
+    assert_eq!(fixture.find("a.md").state, DocumentState::Present);
+    assert_eq!(fixture.find("a.md").size, Some(ByteSize(100_000)));
+    assert!(fixture.list().scan_complete);
+}
+
 /// The rules change after the walk and before the document is read.
 #[test]
 fn a_document_that_is_ignored_before_its_read_is_not_listed() {

@@ -67,9 +67,14 @@ impl CommandBody for ReadDone {
 struct ReadTask {
     workspace: Arc<WorkspaceHandle>,
     path: DocumentPath,
+    /// Bytes reserved for the content.
+    space: u64,
 }
 
 /// Reads that are waiting or running, at most one per document.
+///
+/// A read is running until its result was taken out of the queue of the dispatcher. So the limit
+/// also covers contents that wait there.
 #[derive(Default)]
 struct ReadQueue {
     waiting: BTreeMap<DocumentPath, u64>,
@@ -80,9 +85,16 @@ struct ReadQueue {
 }
 
 impl ReadQueue {
+    /// Plans a read of a file with a known size. If the file has grown, the read says so and is
+    /// planned again.
     fn schedule(&mut self, path: DocumentPath, size: u64) {
         // A larger file is refused after its metadata was read.
         self.waiting.insert(path, size.min(MAX_DOCUMENT_BYTES));
+    }
+
+    /// Plans a read of a file whose size may have changed.
+    fn schedule_unknown(&mut self, path: DocumentPath) {
+        self.schedule(path, MAX_DOCUMENT_BYTES);
     }
 
     fn is_pending(&self, path: &DocumentPath) -> bool {
@@ -104,7 +116,7 @@ impl ReadQueue {
     }
 
     /// Takes the next read that fits into the limits.
-    fn start_next(&mut self) -> Option<DocumentPath> {
+    fn start_next(&mut self) -> Option<(DocumentPath, u64)> {
         if self.running.len() >= MAX_READS {
             return None;
         }
@@ -120,7 +132,7 @@ impl ReadQueue {
         self.waiting.remove(&path);
         self.running.insert(path.clone(), size);
         self.running_bytes += size;
-        Some(path)
+        Some((path, size))
     }
 
     /// Ends a read. Returns whether its result counts, that is, no newer read is waiting and the
@@ -207,7 +219,7 @@ impl WorkspaceState {
             MAX_READS,
             &context.inbox,
             move |task: ReadTask, inbox| {
-                let read = || task.workspace.read(&task.path, clock.as_ref());
+                let read = || task.workspace.read(&task.path, task.space, clock.as_ref());
                 // Without a report the document would count as being read for ever.
                 let (outcome, read_at) =
                     catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| {
@@ -386,7 +398,7 @@ impl WorkspaceState {
             match absence {
                 Absence::Deleted => self.conclude(&path, Observed::Deleted, &now, source),
                 Absence::Unknown => self.conclude(&path, Observed::Unknown, &now, source),
-                Absence::Listed => self.reads.schedule(path, 0),
+                Absence::Listed => self.reads.schedule_unknown(path),
                 // The rules leave it out now. That is not a deletion.
                 Absence::Unlisted => self.forget(&path),
             }
@@ -436,7 +448,7 @@ impl WorkspaceState {
             .as_ref()
             .is_some_and(|scan| scan.read_meanwhile.contains(path));
         if was_read || self.reads.is_pending(path) {
-            self.reads.schedule(path.clone(), 0);
+            self.reads.schedule_unknown(path.clone());
         } else {
             self.catalog.publish(path, observed, now.clone(), source);
         }
@@ -464,6 +476,9 @@ impl WorkspaceState {
             if self.active.is_none() {
                 self.scan();
             }
+        } else if is_wanted && outcome == ReadOutcome::Larger {
+            // Still without an observation, so a scan goes on waiting for it.
+            self.reads.schedule_unknown(path);
         } else if is_wanted {
             self.observe(&path, outcome, read_at);
             if let Some(scan) = &mut self.active {
@@ -484,6 +499,8 @@ impl WorkspaceState {
             ReadOutcome::Missing if is_known => Observed::Deleted,
             // It came and went before anyone saw it.
             ReadOutcome::Missing => return,
+            // The caller reads it again.
+            ReadOutcome::Larger => return,
             ReadOutcome::Rejected | ReadOutcome::Excluded => return self.forget(path),
             ReadOutcome::Unstable => {
                 if self.unstable.is_empty() {
@@ -508,17 +525,18 @@ impl WorkspaceState {
     pub(super) fn retry_reads(&mut self) {
         for path in std::mem::take(&mut self.unstable) {
             if self.catalog.has(&path) {
-                self.reads.schedule(path, 0);
+                self.reads.schedule_unknown(path);
             }
         }
         self.start_reads();
     }
 
     fn start_reads(&mut self) {
-        while let Some(path) = self.reads.start_next() {
+        while let Some((path, space)) = self.reads.start_next() {
             self.readers.submit(ReadTask {
                 workspace: Arc::clone(&self.workspace),
                 path,
+                space,
             });
         }
     }
@@ -606,5 +624,62 @@ fn is_recent(stamp: &FileStamp, read_at: &Timestamp) -> bool {
     match (modified, read_at.unix_millis()) {
         (Some(modified), Ok(read_at)) => read_at.saturating_sub(modified) < COARSE_TIME_MS,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(number: u64) -> DocumentPath {
+        DocumentPath::new(format!("{number:04}.md")).unwrap()
+    }
+
+    /// Reads that start at the same time never need more memory than allowed, whether the sizes
+    /// are known, unknown or wrong.
+    #[test]
+    fn reads_in_progress_stay_inside_their_budget() {
+        for is_known in [true, false] {
+            let mut queue = ReadQueue::default();
+            for number in 0..100 {
+                if is_known {
+                    queue.schedule(path(number), 3 * 1024 * 1024);
+                } else {
+                    queue.schedule_unknown(path(number));
+                }
+            }
+            let mut started = 0;
+            let mut running = std::collections::VecDeque::new();
+            loop {
+                while let Some(read) = queue.start_next() {
+                    started += 1;
+                    running.push_back(read);
+                }
+                let reserved: u64 = running.iter().map(|(_, space)| space).sum();
+                assert!(reserved <= MAX_READ_BYTES);
+                assert_eq!(reserved, queue.running_bytes);
+                // The space is free again only after the result was taken.
+                let Some((path, _)) = running.pop_front() else {
+                    break;
+                };
+                assert!(queue.finish(&path));
+            }
+            assert_eq!((started, queue.running_bytes), (100, 0));
+        }
+    }
+
+    #[test]
+    fn a_document_is_never_read_twice_at_the_same_time() {
+        let mut queue = ReadQueue::default();
+        queue.schedule(path(1), 1);
+        assert_eq!(queue.start_next(), Some((path(1), 1)));
+        queue.schedule_unknown(path(1));
+        assert_eq!(queue.start_next(), None);
+        // A newer read is waiting, so this result does not count.
+        assert!(!queue.finish(&path(1)));
+        assert_eq!(queue.start_next(), Some((path(1), MAX_DOCUMENT_BYTES)));
+        queue.discard_all();
+        assert!(!queue.finish(&path(1)));
+        assert!(queue.running.is_empty() && queue.unwanted.is_empty());
     }
 }

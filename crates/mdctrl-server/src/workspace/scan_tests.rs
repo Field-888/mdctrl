@@ -85,7 +85,9 @@ fn refusal(workspace: &WorkspaceHandle, name: &str) -> String {
 }
 
 fn read(workspace: &WorkspaceHandle, name: &str) -> ReadOutcome {
-    workspace.read(&path(name), &SystemClock).0
+    workspace
+        .read(&path(name), MAX_DOCUMENT_BYTES, &SystemClock)
+        .0
 }
 
 fn readable(outcome: ReadOutcome) -> SourceBytes {
@@ -398,6 +400,16 @@ fn a_file_that_the_rules_leave_out_is_not_read() {
 }
 
 #[test]
+fn a_file_that_needs_more_space_is_not_read() {
+    let directory = workspace();
+    directory.write("a.md", "12345");
+    let handle = handle(&directory);
+    let read = |space| handle.read(&path("a.md"), space, &SystemClock).0;
+    assert_eq!(read(4), ReadOutcome::Larger);
+    assert_eq!(readable(read(5)).size.0, 5);
+}
+
+#[test]
 fn fingerprints_cover_the_raw_bytes() {
     let directory = workspace();
     let workspace = handle(&directory);
@@ -563,7 +575,7 @@ fn the_time_of_a_read_is_the_time_of_its_start() {
     directory.write("a.md", "x");
     let clock = ManualClock::new(1_234);
     clock.advance(Duration::from_millis(1));
-    let (_, read_at) = handle(&directory).read(&path("a.md"), &clock);
+    let (_, read_at) = handle(&directory).read(&path("a.md"), MAX_DOCUMENT_BYTES, &clock);
     assert_eq!(read_at.unix_millis().unwrap(), 1_235);
 }
 

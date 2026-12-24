@@ -432,6 +432,8 @@ pub(crate) enum ReadOutcome {
     Excluded,
     /// The file kept changing while it was being read.
     Unstable,
+    /// The file is larger than the space reserved for it.
+    Larger,
 }
 ```
 
@@ -442,10 +444,11 @@ pub(crate) enum ReadOutcome {
 非 Unix 平台的标准库不提供硬链接数，因此无法证明文件没有别名，所有文档都会被跳过。MVP1 在 Ubuntu 24.04 上验收，其他平台需要先补充取得链接数的方法。
 
 1. 打开文件，从句柄取得元数据，完成第 7.1 节的身份复核后才读取内容。大小超过 8 MiB 时直接返回 `Unreadable`，原因为 `size_limit`。
-2. 读取全部字节，最多读上限加 1 字节，防止读取期间文件增长。
-3. 再次从句柄和路径取得元数据。大小、修改时间或身份有变化就重读，连续 3 次不稳定返回 `Unstable`，500 ms 后重试。新文档一直不稳定时先以 `Unknown` 列出，不阻塞扫描完成。
-4. 计算原始字节的 SHA-256，含 BOM 和实际换行符。
-5. 校验 UTF-8，失败返回 `Unreadable`，原因为 `invalid_utf8`。
+2. 文件大于为它预留的空间时不读取，返回 `Larger`，由分派线程按 8 MiB 重新排队。
+3. 按句柄报告的大小一次分配缓冲区，最多多读 1 字节，用来发现读取期间的增长。
+4. 再次从句柄和路径取得元数据。大小、修改时间或身份有变化就重读，连续 3 次不稳定返回 `Unstable`，500 ms 后重试。新文档一直不稳定时先以 `Unknown` 列出，不阻塞扫描完成。
+5. 计算原始字节的 SHA-256，含 BOM 和实际换行符。
+6. 校验 UTF-8，失败返回 `Unreadable`，原因为 `invalid_utf8`。
 
 | 错误 | 结果 |
 | --- | --- |
@@ -455,6 +458,8 @@ pub(crate) enum ReadOutcome {
 | 父目录无法访问 | `Unknown` |
 | Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Unstable`。累计 2 s 后返回 `Unreadable` 的规则随 SV-05 的防抖实现 |
 | 其他 I/O 错误 | `Unknown`，原因为 `read_failed` |
+
+后台读取合计不超过 64 MiB。已知大小的文件按枚举时的大小预留，重试等大小未知的读取按 8 MiB 预留。预留从开始读取一直保持到分派线程取走结果，因此排在队列中的内容也计算在内。转换为共享字符串时会短暂多占一份内容，每个 `mdctrl-io` 线程最多 8 MiB，不计入上限。
 
 读取在 `mdctrl-io` 线程执行，结果以消息送回分派线程。之后的处理见[发布时序](document-model.md#4-发布时序)。
 

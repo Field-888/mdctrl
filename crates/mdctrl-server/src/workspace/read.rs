@@ -51,6 +51,8 @@ pub(crate) enum ReadOutcome {
     Excluded,
     /// The file kept changing. Try again later.
     Unstable,
+    /// The file is larger than the caller had space for.
+    Larger,
 }
 
 /// Result of one attempt that did not produce an outcome.
@@ -58,19 +60,44 @@ struct Retry;
 
 impl WorkspaceHandle {
     /// Reads a document. Never changes anything.
-    pub(crate) fn read(&self, path: &DocumentPath, clock: &dyn Clock) -> (ReadOutcome, Timestamp) {
+    ///
+    /// `space` limits the memory for the content. A file that has grown since the caller looked at
+    /// its size is not read then. Nothing that was found counts unless the root is the opened
+    /// directory before and after.
+    pub(crate) fn read(
+        &self,
+        path: &DocumentPath,
+        space: u64,
+        clock: &dyn Clock,
+    ) -> (ReadOutcome, Timestamp) {
+        if self.is_root_available() {
+            let found = self.read_here(path, space, clock);
+            if self.is_root_available() {
+                return found;
+            }
+        }
+        let outcome = ReadOutcome::Unknown(CoverageReason::ReadFailed);
+        (outcome, clock.now())
+    }
+
+    fn read_here(
+        &self,
+        path: &DocumentPath,
+        space: u64,
+        clock: &dyn Clock,
+    ) -> (ReadOutcome, Timestamp) {
         let mut read_at = clock.now();
         for _ in 0..ATTEMPTS {
             // Taken before the read, so a later change is never older than the observation.
             read_at = clock.now();
-            if let Ok(outcome) = self.try_read(path) {
+            if let Ok(outcome) = self.try_read(path, space) {
                 return (outcome, read_at);
             }
         }
         (ReadOutcome::Unstable, read_at)
     }
 
-    fn try_read(&self, path: &DocumentPath) -> Result<ReadOutcome, Retry> {
+    fn try_read(&self, path: &DocumentPath, space: u64) -> Result<ReadOutcome, Retry> {
         let resolved = match self.check_boundary(path) {
             Ok(resolved) => resolved,
             Err(refusal) => return self.explain(path, refusal),
@@ -116,11 +143,14 @@ impl WorkspaceHandle {
         if opened.size > MAX_DOCUMENT_BYTES {
             return Ok(ReadOutcome::Unreadable(UnreadableReason::SizeLimit));
         }
-        let mut bytes = Vec::new();
-        if let Err(error) = (&mut file)
-            .take(MAX_DOCUMENT_BYTES + 1)
-            .read_to_end(&mut bytes)
-        {
+        if opened.size > space {
+            return Ok(ReadOutcome::Larger);
+        }
+        // One byte more shows that the file is growing. Reserved at once, because a buffer that
+        // grows step by step takes up to twice the size.
+        let limit = opened.size + 1;
+        let mut bytes = Vec::with_capacity(usize::try_from(limit).unwrap_or_default());
+        if let Err(error) = (&mut file).take(limit).read_to_end(&mut bytes) {
             return failed(error);
         }
         let after = file.metadata().ok();
