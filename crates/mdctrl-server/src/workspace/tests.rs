@@ -666,6 +666,24 @@ fn invalid_configuration_stops_the_start_and_names_its_layer() {
 
 /// Only the empty section of the template is left out until FD-04. Core decides about the rest.
 #[test]
+fn a_syntax_error_names_its_line() {
+    let directory = TempDir::new();
+    init(directory.path()).unwrap();
+    for (text, line) in [
+        ("= 1\n", "line 1:"),
+        ("a = 1\n= 2\n", "line 2:"),
+        ("\u{feff}= 1\n", "line 1:"),
+        ("\u{feff}a = 1\n= 2\n", "line 2:"),
+    ] {
+        directory.write("mdctrl.toml", text);
+        let info = start(directory.path(), StartupMode::Full)
+            .map(drop)
+            .unwrap_err();
+        assert!(info.message.contains(line), "{text:?}: {}", info.message);
+    }
+}
+
+#[test]
 fn unknown_sections_reach_core_even_if_they_are_empty() {
     for (text, is_accepted) in [
         ("[workspace]\n", true),

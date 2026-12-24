@@ -100,8 +100,8 @@ fn read_layer(
     }
     let bytes = read_limited(fs, path, MAX_BYTES).map_err(unreadable)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| fail(None, "the file is not UTF-8"))?;
+    let text = text.trim_start_matches('\u{feff}');
     let table: toml::Table = text
-        .trim_start_matches('\u{feff}')
         .parse()
         .map_err(|error: toml::de::Error| fail(None, &describe(text, &error)))?;
     let mut values = BTreeMap::new();
