@@ -499,7 +499,7 @@ impl CommandBody for Publish {
     const NAME: &'static str = "workspace.publish";
 }
 
-pub(super) struct Observe(pub u32);
+struct Observe(u32);
 
 impl CommandBody for Observe {
     const NAME: &'static str = "index.observe";
@@ -1339,8 +1339,8 @@ fn commands_that_fail_are_logged_and_do_not_stop_the_server() {
 
 pub(super) struct Server {
     pub directory: TempDir,
-    pub host: Host,
-    pub log: Arc<std::sync::Mutex<Vec<String>>>,
+    host: Host,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 pub(super) type Started = Result<(ServerHandle, EmbeddedClient), ErrorReport>;
@@ -1382,7 +1382,7 @@ impl Server {
         self.start_with(|_| Ok(all_services(&Probe::default())))
     }
 
-    pub fn server_file(&self) -> Option<serde_json::Value> {
+    fn server_file(&self) -> Option<serde_json::Value> {
         let path = self.directory.path().join(".mdctrl/server.json");
         let bytes = std::fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()

@@ -317,7 +317,17 @@ fn only_requests_of_the_user_reach_the_services() {
 fn complete_replies_differ_from_local_errors() {
     let server = Server::new();
     let probe = Probe::default();
-    let (handle, mut client, _) = connect(server.start_with(controlled(&probe)));
+    let (release, gate) = channel::<()>();
+    let services = controlled(&probe);
+    let started = server.start_with(move |context| {
+        let inbox = context.inbox.clone();
+        // Keeps the server draining until the client has its last reply.
+        context.threads.spawn_worker("test-busy", inbox, move |_| {
+            let _ = gate.recv_timeout(LIMIT);
+        })?;
+        services(context)
+    });
+    let (handle, mut client, _) = connect(started);
 
     let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
     assert_eq!(reply.warnings()[0].code.as_ref(), "history.lagged");
@@ -343,18 +353,35 @@ fn complete_replies_differ_from_local_errors() {
     let waiter = std::thread::spawn(move || {
         let meta = RequestMeta::default();
         let reply = client.request_wait::<DocumentOutlinePrimitive>(outline(), meta, LIMIT);
+        release.send(()).unwrap();
         (client, reply)
     });
     wait_until(|| probe.waiting.load(Ordering::SeqCst) == 1);
     handle.shutdown().unwrap();
     let (mut client, reply) = waiter.join().unwrap();
-    // The channel may close before the thread has taken the reply.
-    match reply {
-        Ok(reply) => assert_eq!(code(&reply), "runtime.session_closed"),
-        Err(error) => assert!(matches!(error, ClientError::Disconnected)),
-    }
+    assert_eq!(code(&reply.unwrap()), "runtime.session_closed");
     let polled = client.poll(Duration::ZERO);
     assert!(matches!(polled, Err(ClientError::Disconnected)));
+}
+
+/// E-12, when the channel closes and nobody can answer any more.
+#[test]
+fn a_request_without_a_reply_ends_with_the_channel() {
+    let server = Server::new();
+    let probe = Probe::default();
+    let (mut handle, mut client, _) = connect(server.start_with(controlled(&probe)));
+    let waiter = std::thread::spawn(move || {
+        let meta = RequestMeta::default();
+        client.request_wait::<DocumentOutlinePrimitive>(outline(), meta, LIMIT)
+    });
+    wait_until(|| probe.waiting.load(Ordering::SeqCst) == 1);
+    let (release, gate) = channel();
+    send(&mut handle, Block(gate));
+    handle.running_mut().unwrap().limit = Duration::from_millis(200);
+    assert!(handle.shutdown().is_err());
+    let reply = waiter.join().unwrap();
+    assert!(matches!(reply, Err(ClientError::Disconnected)), "{reply:?}");
+    release.send(()).unwrap();
 }
 
 /// `document.list` with a payload that only the server checks.
@@ -421,7 +448,8 @@ fn cancelled_and_expired_requests_are_answered_once() {
     let response = next_response(&mut client);
     assert_eq!(response.id, expired.unwrap());
     assert_eq!(code(&response.reply), "runtime.timeout");
-    assert_eq!(probe.waiting.load(Ordering::SeqCst), 0);
+    // The dispatcher forgets the request just after it has replied.
+    wait_until(|| probe.waiting.load(Ordering::SeqCst) == 0);
 
     // The dispatcher is busy until the job request is too old.
     let (release, gate) = channel();
@@ -538,13 +566,18 @@ fn a_shutdown_during_a_scan_ends_the_session_in_order() {
         let (handle, mut client, _) = connect(start());
         client.subscribe(vec![EventScope::Session], None).unwrap();
         let release = Arc::clone(&gate);
+        let client = if keeps_client {
+            Some(client)
+        } else {
+            client.close().unwrap();
+            None
+        };
         let session = std::thread::spawn(move || {
-            if !keeps_client {
-                client.close().unwrap();
+            let Some(mut client) = client else {
                 std::thread::sleep(Duration::from_millis(50));
                 release.set(None);
                 return;
-            }
+            };
             let closing = next_event(&mut client);
             assert_eq!(closing.topic, topics::SESSION_CLOSING);
             // The dispatcher is waiting for the scan now. That is no failure of the server.
@@ -809,8 +842,10 @@ fn an_inspection_keeps_every_state_as_it_is() {
     }
 }
 
-/// The corpus that later tasks search. Needs a clone that has this commit.
+/// The corpus that later tasks search. Ignored instead of passing unnoticed where the commit is
+/// missing, as in the shallow clone of the CI.
 #[test]
+#[ignore = "needs a clone that has the commit ef59ab8"]
 fn the_fixed_corpus_is_listed_completely() {
     let prepared = Prepared::new(Arc::new(RealFs));
     let root = prepared.directory.path();
@@ -825,10 +860,7 @@ fn the_fixed_corpus_is_listed_completely() {
         .arg(&archive)
         .arg("ef59ab8")
         .output();
-    if !exported.is_ok_and(|output| output.status.success()) {
-        println!("skipped: the commit ef59ab8 is not available");
-        return;
-    }
+    assert!(exported.unwrap().status.success(), "git cannot export");
     let unpacked = Command::new("tar")
         .current_dir(root)
         .args(["-xf", "corpus.tar"])

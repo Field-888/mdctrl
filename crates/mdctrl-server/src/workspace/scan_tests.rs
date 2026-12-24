@@ -457,8 +457,6 @@ fn documents_are_visible_exactly_when_git_does_not_ignore_them() {
     assert_eq!(wrong, [""; 0]);
 }
 
-/// The rules of the workspace decide about the directory of a repository, and the repository about
-/// what is in it.
 /// The list must not depend on who starts the server. The rules come from the environment, so the
 /// test runs itself again in a second process.
 #[test]
@@ -498,6 +496,8 @@ fn global_git_rules_have_no_effect() {
     );
 }
 
+/// The rules of the workspace decide about the directory of a repository, and the repository about
+/// what is in it.
 #[test]
 fn a_nested_repository_can_be_ignored_as_a_whole() {
     for has_repository in [true, false] {
