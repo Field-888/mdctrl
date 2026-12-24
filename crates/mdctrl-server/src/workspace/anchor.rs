@@ -6,7 +6,7 @@
 //!
 //! The standard library offers no operations relative to an open directory, so a replacement
 //! between the last check and the operation itself cannot be excluded. The checks therefore stand
-//! directly before each change.
+//! directly before each change, see [`Changes`](super::changes::Changes).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -72,14 +72,41 @@ impl Anchor {
 
     /// Checks also that the held lock is still the lock of this directory.
     ///
-    /// Required before every change below `.mdctrl/`. Without the lock file another server can own
-    /// the state already.
+    /// Without the lock file another server can own the state already. Use
+    /// [`Changes`](super::changes::Changes) to change something, which checks the place as well.
     pub(crate) fn check_state(&self, fs: &dyn Fs) -> io::Result<()> {
         self.check_root(fs)?;
         let path = self.root.join(LOCAL_DIR).join(LOCK_FILE);
         self.lock_file
             .as_ref()
             .map_or(Ok(()), |opened| check(fs, &path, FsKind::File, opened))
+    }
+
+    /// Checks that a change of `name`, which is relative to the root, stays in this workspace, and
+    /// returns its path. The directories that lead there must be real ones.
+    pub(super) fn check_place(&self, fs: &dyn Fs, name: &str) -> io::Result<PathBuf> {
+        let place = self.root.join(name);
+        let state = self.root.join(LOCAL_DIR);
+        // The lock file, reached through the directory of the change.
+        let mut lock = state.clone();
+        if let Some(parent) = place.parent()
+            && let Ok(below) = parent.strip_prefix(&state)
+        {
+            for directory in parent.ancestors().take(below.iter().count()) {
+                if fs.metadata(directory, false)?.kind != FsKind::Directory {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+            }
+            lock = parent.to_path_buf();
+            lock.extend(below.iter().map(|_| ".."));
+        }
+        self.check_root(fs)?;
+        // This look comes last, because it covers the whole way at once: with any directory
+        // replaced, the path leads to another lock file or to none.
+        if let Some(opened) = &self.lock_file {
+            check(fs, &lock.join(LOCK_FILE), FsKind::File, opened)?;
+        }
+        Ok(place)
     }
 
     /// [`check_state`](Self::check_state) as an error of the workspace.

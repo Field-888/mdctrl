@@ -8,7 +8,9 @@
 use std::io;
 use std::path::Path;
 
-use super::anchor::Anchor;
+use mdctrl_core::ErrorReport;
+
+use super::changes::{ChangeError, Changes};
 use super::fs::{Fs, FsKind, FsMetadata, probe};
 use super::init::{GIT_IGNORE, LOCAL_CONFIG};
 use super::meta::META_FILE;
@@ -17,42 +19,38 @@ use crate::logging::Log;
 
 /// Removes the temporary names of files that an interrupted initialization has installed.
 ///
-/// Call this only while the lock is held, and after the directories of the state were checked.
-pub(super) fn remove(fs: &dyn Fs, anchor: &Anchor, log: &Log) {
+/// Fails only when the workspace was replaced.
+pub(super) fn remove(changes: Changes<'_>, log: &Log) -> Result<(), ErrorReport> {
     for name in [SHARED_CONFIG, GIT_IGNORE, META_FILE, LOCAL_CONFIG] {
-        // The name does no harm, so failures are only reported.
-        if remove_of(fs, anchor, name).is_err() {
-            log.warn("cannot remove a temporary name of an interrupted write");
+        match remove_of(changes, name) {
+            Ok(()) => {}
+            Err(error @ ChangeError::Lost) => return Err(error.into_report(name)),
+            // The name does no harm, so the start goes on.
+            Err(ChangeError::Failed(_)) => {
+                log.warn("cannot remove a temporary name of an interrupted write");
+            }
         }
     }
+    Ok(())
 }
 
-fn remove_of(fs: &dyn Fs, anchor: &Anchor, name: &str) -> io::Result<()> {
-    let path = anchor.root().join(name);
-    let Some(installed) = probe(fs, &path, false)? else {
+fn remove_of(changes: Changes<'_>, name: &str) -> Result<(), ChangeError> {
+    let path = changes.root().join(name);
+    let Some(installed) = probe(changes.fs(), &path, false)? else {
         return Ok(());
     };
     if installed.kind != FsKind::File || installed.links.is_none_or(|links| links < 2) {
         return Ok(());
     }
-    let others = second_names(fs, &path, &installed)?;
+    let others = second_names(changes.fs(), &path, &installed)?;
     // With a name elsewhere, somebody made links on purpose.
     if !is_only_name(&installed, others.len()) {
         return Ok(());
     }
+    let directory = name.rsplit_once('/').map(|(directory, _)| directory);
     for other in others {
-        let other = path.with_file_name(other);
-        anchor.check_state(fs)?;
-        let kept = fs.metadata(&path, false)?;
-        let removed = fs.metadata(&other, false)?;
-        // The number of names comes from the last look, so the content has another name even if
-        // the first one was exchanged since.
-        if kept.identity == installed.identity
-            && removed.identity == installed.identity
-            && removed.links.is_some_and(|links| links > 1)
-        {
-            fs.remove_file(&other)?;
-        }
+        let other = directory.map_or_else(|| other.clone(), |parent| format!("{parent}/{other}"));
+        changes.remove_second_name(&installed, name, &other)?;
     }
     Ok(())
 }

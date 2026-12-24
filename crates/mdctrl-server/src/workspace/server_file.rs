@@ -4,16 +4,17 @@
 //! alive. A process that finds the workspace locked reads it to describe the holder.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mdctrl_core::LockHolder;
+use mdctrl_core::{ErrorReport, LockHolder};
 use mdctrl_protocol::domain::workspace::{LockInfo, LockMode};
 use mdctrl_protocol::{ProtocolVersion, Timestamp, WireSchemaVersion, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 use super::anchor::Anchor;
+use super::changes::{ChangeError, Changes};
 use super::fs::{Fs, read_direct};
 use crate::logging::Log;
 use crate::util::Clock;
@@ -67,7 +68,6 @@ struct Holder {
 pub(crate) struct ServerFile {
     fs: Arc<dyn Fs>,
     anchor: Anchor,
-    path: PathBuf,
     content: Content,
 }
 
@@ -83,7 +83,6 @@ impl ServerFile {
         let millis = started_at.unix_millis().unwrap_or_default();
         Self {
             fs,
-            path: anchor.root().join(SERVER_FILE),
             anchor,
             content: Content {
                 format: FORMAT,
@@ -123,12 +122,11 @@ impl ServerFile {
             return;
         };
         for attempt in 1..=WRITE_ATTEMPTS {
-            let written = self
-                .anchor
-                .check_state(self.fs.as_ref())
-                .and_then(|()| self.fs.replace(&self.path, &bytes));
-            match written {
+            match self.changes().replace(SERVER_FILE, &bytes) {
                 Ok(()) => return,
+                Err(error @ ChangeError::Lost) => {
+                    return log.warn(&format!("cannot write server.json: {error}"));
+                }
                 Err(error) if attempt == WRITE_ATTEMPTS => {
                     log.warn(&format!("cannot write server.json: {}", error.kind()));
                 }
@@ -142,31 +140,33 @@ impl ServerFile {
     /// Fails when another directory has taken the place of the workspace, and deletes nothing. The
     /// file then stays in the original directory until the next start there.
     pub(crate) fn remove(&self) -> io::Result<()> {
-        let removed = self
-            .anchor
-            .check_state(self.fs.as_ref())
-            .and_then(|()| self.fs.remove_file(&self.path));
-        match removed {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        match self.changes().remove_file(SERVER_FILE) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(match error {
+                ChangeError::Failed(error) => error,
+                ChangeError::Lost => io::Error::other(error),
+            }),
             _ => Ok(()),
         }
+    }
+
+    fn changes(&self) -> Changes<'_> {
+        Changes::new(self.fs.as_ref(), &self.anchor)
     }
 }
 
 /// Removes the file of a crashed server. Call this only while the lock is held.
-pub(super) fn remove_stale(fs: &dyn Fs, anchor: &Anchor, log: &Log) {
-    let removed = anchor
-        .check_state(fs)
-        .and_then(|()| fs.remove_file(&anchor.root().join(SERVER_FILE)));
-    match removed {
+///
+/// Fails only when the workspace was replaced.
+pub(super) fn remove_stale(changes: Changes<'_>, log: &Log) -> Result<(), ErrorReport> {
+    match changes.remove_file(SERVER_FILE) {
+        Err(error @ ChangeError::Lost) => return Err(error.into_report(SERVER_FILE)),
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
-            log.warn(&format!(
-                "cannot remove the old server.json: {}",
-                error.kind()
-            ));
+            let kind = error.kind();
+            log.warn(&format!("cannot remove the old server.json: {kind}"));
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Describes the holder of a lock. `None` when the file is missing, damaged or of another

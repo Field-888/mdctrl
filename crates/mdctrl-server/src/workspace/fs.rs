@@ -12,6 +12,9 @@ use std::time::SystemTime;
 use crate::util::{Fallback, create_file, replace_file};
 
 /// Operations the workspace needs from a file system.
+///
+/// Operations that change something do not check where a path leads. While the lock is held, use
+/// [`Changes`](super::changes::Changes).
 pub(crate) trait Fs: Send + Sync {
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>>;
     /// Reads metadata of the target (`follow`) or of the entry itself.

@@ -7,8 +7,9 @@ use std::io;
 use std::path::Path;
 
 use ignore::gitignore::GitignoreBuilder;
-use mdctrl_core::{ErrorReport, WorkspaceError};
+use mdctrl_core::ErrorReport;
 
+use super::changes::{ChangeError, Changes, not_writable};
 use super::fs::{Fs, FsKind, probe, read_direct};
 use super::meta::{META_FILE, WorkspaceMeta};
 use super::root::{LOCAL_DIR, SHARED_CONFIG};
@@ -72,49 +73,45 @@ impl Completed {
 ///
 /// The lock file lives inside, so this is the only step that runs before the lock is held.
 pub(crate) fn ensure_local_dir(fs: &dyn Fs, root: &Path) -> Result<bool, ErrorReport> {
-    ensure_dir(fs, root, LOCAL_DIR)
+    let created = fs.create_dir(&root.join(LOCAL_DIR));
+    confirm_dir(fs, root, LOCAL_DIR, created.map_err(Into::into))
 }
 
 /// Creates the missing directories of the local state.
-pub(crate) fn ensure_local_layout(fs: &dyn Fs, root: &Path) -> Result<(), ErrorReport> {
+pub(super) fn ensure_local_layout(changes: Changes<'_>) -> Result<(), ErrorReport> {
     for name in LOCAL_DIRS {
-        ensure_dir(fs, root, name)?;
+        let created = changes.create_dir(name);
+        confirm_dir(changes.fs(), changes.root(), name, created)?;
     }
     Ok(())
 }
 
 /// Creates the local configuration if it is missing.
-pub(crate) fn ensure_local_config(
-    fs: &dyn Fs,
-    root: &Path,
+pub(super) fn ensure_local_config(
+    changes: Changes<'_>,
     report: &mut Completed,
 ) -> Result<(), ErrorReport> {
-    let created = ensure_file(fs, root, LOCAL_CONFIG, LOCAL_TEMPLATE, Fallback::Reserve)?;
+    let created = ensure_file(changes, LOCAL_CONFIG, LOCAL_TEMPLATE, Fallback::Reserve)?;
     report.record(InitItem::LocalConfig, created);
     Ok(())
 }
 
 /// Creates the files that a user commits.
-pub(crate) fn ensure_shared_files(
-    fs: &dyn Fs,
-    root: &Path,
+pub(super) fn ensure_shared_files(
+    changes: Changes<'_>,
     report: &mut Completed,
 ) -> Result<(), ErrorReport> {
-    let ignored = ensure_ignored(fs, root).map_err(|_| not_writable(GIT_IGNORE))?;
+    let ignored = ensure_ignored(changes).map_err(|error| error.into_report(GIT_IGNORE))?;
     report.record(InitItem::GitIgnore, ignored);
-    let created = ensure_file(fs, root, SHARED_CONFIG, SHARED_TEMPLATE, Fallback::Reserve)?;
+    let created = ensure_file(changes, SHARED_CONFIG, SHARED_TEMPLATE, Fallback::Reserve)?;
     report.record(InitItem::SharedConfig, created);
     Ok(())
 }
 
 /// Writes the identity of a new workspace, which completes the initialization.
-pub(crate) fn create_meta(
-    fs: &dyn Fs,
-    root: &Path,
-    meta: &WorkspaceMeta,
-) -> Result<(), ErrorReport> {
+pub(super) fn create_meta(changes: Changes<'_>, meta: &WorkspaceMeta) -> Result<(), ErrorReport> {
     // An empty file would look like an identity that was lost.
-    if ensure_file(fs, root, META_FILE, &meta.to_toml(), Fallback::Rename)? {
+    if ensure_file(changes, META_FILE, &meta.to_toml(), Fallback::Rename)? {
         return Ok(());
     }
     // Only another program can have created it, because this process holds the lock.
@@ -123,12 +120,19 @@ pub(crate) fn create_meta(
     ))
 }
 
-fn ensure_dir(fs: &dyn Fs, root: &Path, name: &str) -> Result<bool, ErrorReport> {
-    let path = root.join(name);
-    if fs.create_dir(&path).is_ok() {
-        return Ok(true);
+/// Turns the attempt to create a directory into whether it is new, if it exists by now.
+fn confirm_dir(
+    fs: &dyn Fs,
+    root: &Path,
+    name: &str,
+    created: Result<(), ChangeError>,
+) -> Result<bool, ErrorReport> {
+    match created {
+        Ok(()) => return Ok(true),
+        Err(error @ ChangeError::Lost) => return Err(error.into_report(name)),
+        Err(ChangeError::Failed(_)) => {}
     }
-    match probe(fs, &path, false).map(|found| found.map(|metadata| metadata.kind)) {
+    match probe(fs, &root.join(name), false).map(|found| found.map(|metadata| metadata.kind)) {
         Ok(Some(FsKind::Directory)) => Ok(false),
         // A link would move the state, and later writes, to another place.
         Ok(Some(_)) => Err(super::meta::state_invalid(&format!(
@@ -140,13 +144,12 @@ fn ensure_dir(fs: &dyn Fs, root: &Path, name: &str) -> Result<bool, ErrorReport>
 }
 
 fn ensure_file(
-    fs: &dyn Fs,
-    root: &Path,
+    changes: Changes<'_>,
     name: &str,
     content: &str,
     fallback: Fallback,
 ) -> Result<bool, ErrorReport> {
-    let path = root.join(name);
+    let (fs, path) = (changes.fs(), changes.root().join(name));
     let is_file = || {
         probe(fs, &path, false).map(|found| {
             found.map(|_| {
@@ -157,21 +160,13 @@ fn ensure_file(
     };
     let mut existing = is_file().map_err(|_| super::root::unchecked(name))?;
     if existing.is_none() {
-        // The directory was checked before, but it may have been exchanged for a link.
-        if let Some(parent) = path.parent()
-            && !fs
-                .metadata(parent, false)
-                .is_ok_and(|found| found.kind == FsKind::Directory)
-        {
-            return Err(super::root::unchecked(name));
-        }
-        match fs.create_exclusive(&path, content.as_bytes(), fallback) {
+        match changes.create_exclusive(name, content.as_bytes(), fallback) {
             Ok(()) => return Ok(true),
             // Created by someone else in the meantime. Their content stays.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 existing = is_file().map_err(|_| super::root::unchecked(name))?;
             }
-            Err(_) => return Err(not_writable(name)),
+            Err(error) => return Err(error.into_report(name)),
         }
     }
     if existing == Some(true) {
@@ -182,25 +177,27 @@ fn ensure_file(
 }
 
 /// Makes `.gitignore` cover the local state. Returns whether the file changed.
-fn ensure_ignored(fs: &dyn Fs, root: &Path) -> io::Result<bool> {
-    let path = root.join(GIT_IGNORE);
-    if probe(fs, &path, false)?.is_none() {
-        match fs.create_exclusive(&path, IGNORE_LINE.as_bytes(), Fallback::Reserve) {
+fn ensure_ignored(changes: Changes<'_>) -> Result<bool, ChangeError> {
+    let refuse = |kind: io::ErrorKind| Err(ChangeError::Failed(kind.into()));
+    let path = changes.root().join(GIT_IGNORE);
+    if probe(changes.fs(), &path, false)?.is_none() {
+        let line = IGNORE_LINE.as_bytes();
+        match changes.create_exclusive(GIT_IGNORE, line, Fallback::Reserve) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             created => return created.map(|()| true),
         }
     }
     // Git does not follow a symbolic link here, so its target proves nothing.
-    let (content, opened) = read_direct(fs, &path, MAX_RULE_BYTES)?;
+    let (content, opened) = read_direct(changes.fs(), &path, MAX_RULE_BYTES)?;
     if covers_local_state(&content) {
         return Ok(false);
     }
     if opened.size > GIT_IGNORE_LIMIT {
-        return Err(io::ErrorKind::FileTooLarge.into());
+        return refuse(io::ErrorKind::FileTooLarge);
     }
     // The other name may be a file outside the workspace.
     if opened.links.is_some_and(|links| links != 1) {
-        return Err(io::ErrorKind::InvalidInput.into());
+        return refuse(io::ErrorKind::InvalidInput);
     }
     let newline = if content.windows(2).any(|pair| pair == b"\r\n") {
         "\r\n"
@@ -210,7 +207,7 @@ fn ensure_ignored(fs: &dyn Fs, root: &Path) -> io::Result<bool> {
     let is_open_line = content.last().is_some_and(|last| *last != b'\n');
     let separator = if is_open_line { newline } else { "" };
     let line = format!("{separator}{LOCAL_DIR}/{newline}");
-    fs.append(&path, &opened, line.as_bytes())?;
+    changes.append(GIT_IGNORE, &opened, line.as_bytes())?;
     Ok(true)
 }
 
@@ -224,10 +221,4 @@ fn covers_local_state(content: &[u8]) -> bool {
     builder
         .build()
         .is_ok_and(|rules| rules.matched(LOCAL_DIR, true).is_ignore())
-}
-
-fn not_writable(area: &str) -> ErrorReport {
-    ErrorReport::new(WorkspaceError::NotWritable {
-        area: area.to_owned(),
-    })
 }

@@ -15,6 +15,7 @@ use mdctrl_protocol::runtime::WorkspaceInfo;
 use mdctrl_protocol::{ErrorCode, Value};
 
 use super::anchor::Anchor;
+use super::changes::Changes;
 use super::config::{AssembleConfig, ConfigStore};
 use super::fs::{Fs, FsKind, RealFs, probe};
 use super::init::{self, Completed};
@@ -101,21 +102,33 @@ pub(crate) fn initialize(host: &Host, options: &InitOptions) -> Result<InitRepor
     let root = resolve_init_root(fs, start)?;
     let is_new = init::ensure_local_dir(fs, &root)?;
     let (_lock, anchor) = acquire(fs, &root)?;
-    let evidence = inspect_state(fs, &root)?;
+    let report = initialize_locked(host, &anchor, is_new);
+    // Neither a success nor a failure in another directory says anything about this workspace.
+    anchor.require_state(fs)?;
+    report
+}
+
+fn initialize_locked(
+    host: &Host,
+    anchor: &Anchor,
+    is_new: bool,
+) -> Result<InitReport, ErrorReport> {
+    let (fs, root) = (host.fs.as_ref(), anchor.root());
+    let changes = Changes::new(fs, anchor);
+    let evidence = inspect_state(fs, root)?;
 
     // Checks the directories, so it comes before anything is deleted or written in them.
-    init::ensure_local_layout(fs, &root)?;
-    server_file::remove_stale(fs, &anchor, &host.log);
-    leftovers::remove(fs, &anchor, &host.log);
+    init::ensure_local_layout(changes)?;
+    server_file::remove_stale(changes, &host.log)?;
+    leftovers::remove(changes, &host.log)?;
     let mut report = Completed::default();
     if is_new {
         report.created.push(InitItem::LocalStateDir);
     } else {
         report.skipped.push(InitItem::LocalStateDir);
     }
-    init::ensure_local_config(fs, &root, &mut report)?;
-    init::ensure_shared_files(fs, &root, &mut report)?;
-    anchor.require_state(fs)?;
+    init::ensure_local_config(changes, &mut report)?;
+    init::ensure_shared_files(changes, &mut report)?;
     let meta = match evidence.meta {
         Some(meta) => {
             report.skipped.push(InitItem::MetaFile);
@@ -123,12 +136,12 @@ pub(crate) fn initialize(host: &Host, options: &InitOptions) -> Result<InitRepor
         }
         None => {
             let meta = WorkspaceMeta::generate(host.clock.as_ref())?;
-            init::create_meta(fs, &root, &meta)?;
+            init::create_meta(changes, &meta)?;
             report.created.push(InitItem::MetaFile);
             meta
         }
     };
-    let state = Workspace::classify(read_markers(fs, &root)?, Some(meta.schema_version), SCHEMA)?;
+    let state = Workspace::classify(read_markers(fs, root)?, Some(meta.schema_version), SCHEMA)?;
     Ok(InitReport {
         state: wire_state(state),
         workspace_id: meta.workspace_id,
@@ -160,28 +173,40 @@ pub(crate) fn open(
         }
     }
     let (lock, anchor) = acquire(fs, &root)?;
-    let Evidence { mut markers, meta } = inspect_state(fs, &root)?;
+    let opened = open_locked(host, anchor.clone(), mode);
+    // Neither a success nor a failure in another directory says anything about this workspace.
+    anchor.require_state(fs)?;
+    Ok((lock, opened?))
+}
+
+fn open_locked(
+    host: &Host,
+    anchor: Anchor,
+    mode: StartupMode,
+) -> Result<OpenedWorkspace, ErrorReport> {
+    let (fs, root) = (host.fs.as_ref(), anchor.root());
+    let changes = Changes::new(fs, &anchor);
+    let Evidence { mut markers, meta } = inspect_state(fs, root)?;
     let may_complete = mode == StartupMode::Full && markers.has_shared_config;
     if meta.is_none() && !may_complete {
         return Err(ErrorReport::new(WorkspaceError::NotInitialized));
     }
-    let config = ConfigStore::load(fs, &root, host.assemble_config)?;
+    let config = ConfigStore::load(fs, root, host.assemble_config)?;
 
     if mode == StartupMode::Full {
         // Checks the directories, so it comes before anything is deleted or written in them.
-        init::ensure_local_layout(fs, &root)?;
+        init::ensure_local_layout(changes)?;
     }
-    server_file::remove_stale(fs, &anchor, &host.log);
+    server_file::remove_stale(changes, &host.log)?;
     if mode == StartupMode::Full {
-        leftovers::remove(fs, &anchor, &host.log);
+        leftovers::remove(changes, &host.log)?;
     }
     let meta = match meta {
         Some(meta) => meta,
         None => {
             let meta = WorkspaceMeta::generate(host.clock.as_ref())?;
-            init::ensure_local_config(fs, &root, &mut Completed::default())?;
-            anchor.require_state(fs)?;
-            init::create_meta(fs, &root, &meta)?;
+            init::ensure_local_config(changes, &mut Completed::default())?;
+            init::create_meta(changes, &meta)?;
             markers.has_local_state = true;
             meta
         }
@@ -190,7 +215,7 @@ pub(crate) fn open(
     let workspace = Workspace::new(
         meta.workspace_id,
         SCHEMA,
-        WorkspaceRoot::new(root.clone())?,
+        WorkspaceRoot::new(root.to_path_buf())?,
         state,
         config.active().effective.clone(),
         markers,
@@ -203,14 +228,13 @@ pub(crate) fn open(
         workspace.id().clone(),
     );
     server_file.write(ServerState::Starting, &host.log);
-    let opened = OpenedWorkspace {
-        display_name: display_name(&root),
+    Ok(OpenedWorkspace {
+        display_name: display_name(root),
         workspace,
         config,
         server_file,
         anchor,
-    };
-    Ok((lock, opened))
+    })
 }
 
 /// Takes the lock, or describes who holds it.

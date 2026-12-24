@@ -6,6 +6,7 @@ mod anchor;
 #[cfg(test)]
 mod boundary_tests;
 mod catalog;
+mod changes;
 mod config;
 mod fs;
 mod git_rules;
@@ -16,6 +17,8 @@ mod meta;
 mod open;
 mod path;
 mod read;
+#[cfg(all(test, unix))]
+mod replacement_tests;
 mod root;
 mod rules;
 mod scan;
