@@ -138,7 +138,7 @@ fn viewport(start_line: u32, height: u32, width: u32) -> Viewport {
 }
 
 #[test]
-fn size_is_checked_before_the_missing_parser_is_reported() {
+fn size_is_checked_before_parsing_and_normal_markdown_parses() {
     let options = ParseOptions {
         limits: ParseLimits {
             max_source_bytes: 3,
@@ -150,10 +150,12 @@ fn size_is_checked_before_the_missing_parser_is_reported() {
         parse(Arc::from("abcd"), &options),
         Err(ParseError::InputTooLarge { size: 4, limit: 3 })
     );
-    assert!(matches!(
-        parse(Arc::from("abc"), &options),
-        Err(ParseError::ParserFailure { .. })
-    ));
+    let parsed = parse(Arc::from("abc"), &options).unwrap();
+    assert_eq!(
+        parsed.ast.nodes[parsed.ast.root as usize].kind,
+        NodeKind::Document
+    );
+    assert!(!parsed.ast.nodes.is_empty());
 }
 
 #[test]
