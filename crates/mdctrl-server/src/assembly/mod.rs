@@ -11,6 +11,8 @@ mod subscriptions;
 mod threads;
 
 #[cfg(test)]
+mod session_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod workspace_tests;

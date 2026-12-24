@@ -18,8 +18,8 @@ use mdctrl_protocol::domain::workspace::WorkspaceStatusPrimitive;
 use mdctrl_protocol::runtime::{Accepted, PingPrimitive};
 use mdctrl_protocol::{
     ByteSize, DocumentPath, DocumentRevision, DocumentVersion, ErrorCode, EventScope, JobId,
-    PageInfo, PageRequest, Primitive, PrimitiveRegistry, Reply, SessionId, Timestamp, Value,
-    Warning,
+    PageInfo, PageRequest, Primitive, PrimitiveId, PrimitiveRegistry, Reply, SessionId, Timestamp,
+    Value, Warning,
 };
 
 use super::catalog::{RegistrationScope, ServiceSpec, build_catalog, register_services};
@@ -67,7 +67,7 @@ fn metadata_request(id: &str, name: &str) -> mdctrl_protocol::WireRequest {
     wire_request::<DocumentMetadataPrimitive>(id, DocumentMetadataRequest { path })
 }
 
-fn empty_list() -> DocumentListReply {
+pub(super) fn empty_list() -> DocumentListReply {
     DocumentListReply {
         documents: Vec::new(),
         page: PageInfo {
@@ -97,14 +97,57 @@ fn unavailable<P: Primitive + 'static>(
     scope.query::<P>(|_| Err(ErrorReport::new(WorkspaceError::NotInitialized)))
 }
 
+/// What the test services were asked to do.
+#[derive(Clone, Default)]
+pub(super) struct Probe {
+    /// Primitives whose handler ran, in this order.
+    pub reached: Recorder<PrimitiveId>,
+    pub jobs: Recorder<JobTicket>,
+    /// Requests that wait for a document now.
+    pub waiting: Arc<AtomicUsize>,
+}
+
+impl Probe {
+    fn reach<P: Primitive>(&self) {
+        self.reached.push(P::descriptor().id.clone());
+    }
+
+    fn wait(&self) -> Waits {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        Waits(Arc::clone(&self.waiting))
+    }
+}
+
+/// Lives as long as the request that waits.
+struct Waits(Arc<AtomicUsize>);
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Like [`unavailable`], but leaves a trace.
+fn refuse<P: Primitive + 'static>(
+    scope: &mut RegistrationScope<'_, '_>,
+    probe: &Probe,
+) -> Result<(), BusError> {
+    let probe = probe.clone();
+    scope.query::<P>(move |_| {
+        probe.reach::<P>();
+        Err(ErrorReport::new(WorkspaceError::NotInitialized))
+    })
+}
+
 fn accept_job<P: Primitive<Reply = Accepted> + 'static>(
     scope: &mut RegistrationScope<'_, '_>,
-    jobs: Recorder<CancelToken>,
+    probe: Probe,
 ) -> Result<(), BusError> {
     scope.job::<P>(move |job| {
+        probe.reach::<P>();
         assert_eq!(job.context.session_id.as_ref(), "s-1");
         drop(job.payload);
-        jobs.push(job.ticket.cancel.clone());
+        probe.jobs.push(job.ticket.clone());
         Ok(Accepted {
             job_id: job.ticket.job_id,
         })
@@ -115,16 +158,18 @@ fn accept_job<P: Primitive<Reply = Accepted> + 'static>(
 ///
 /// `document.list` answers at once, `document.outline` waits for its model, `document.metadata`
 /// runs on a query thread and `document.links` panics.
-fn all_services(jobs: &Recorder<CancelToken>) -> Vec<ServiceSpec> {
-    let (update, rebuild) = (jobs.clone(), jobs.clone());
+pub(super) fn all_services(probe: &Probe) -> Vec<ServiceSpec> {
+    let [workspace, document, index, search] = [(); 4].map(|()| probe.clone());
     vec![
-        ServiceSpec::new("workspace", |scope| {
-            unavailable::<WorkspaceStatusPrimitive>(scope)?;
+        ServiceSpec::new("workspace", move |scope| {
+            refuse::<WorkspaceStatusPrimitive>(scope, &workspace)?;
             scope.command(|_: Reconcile| Ok(()))
         })
         .query::<WorkspaceStatusPrimitive>(),
-        ServiceSpec::new("document", |scope| {
-            scope.query::<DocumentListPrimitive>(|query| {
+        ServiceSpec::new("document", move |scope| {
+            let probe = document.clone();
+            scope.query::<DocumentListPrimitive>(move |query| {
+                probe.reach::<DocumentListPrimitive>();
                 assert_eq!(query.context.session_id.as_ref(), "s-1");
                 Ok(QueryOutput::Ready(Answer {
                     value: empty_list(),
@@ -135,21 +180,33 @@ fn all_services(jobs: &Recorder<CancelToken>) -> Vec<ServiceSpec> {
                     }],
                 }))
             })?;
-            scope.query::<DocumentOutlinePrimitive>(|query| {
+            let probe = document.clone();
+            scope.query::<DocumentOutlinePrimitive>(move |query| {
+                probe.reach::<DocumentOutlinePrimitive>();
+                let waits = probe.wait();
                 Ok(QueryOutput::WaitForPath {
                     path: query.payload.path,
                     need_model: true,
-                    resume: Box::new(|_| Ok(Box::new(|_| Ok(outline().into())))),
+                    resume: Box::new(move |_| {
+                        drop(waits);
+                        Ok(Box::new(|_| Ok(outline().into())))
+                    }),
                 })
             })?;
-            scope.query::<DocumentMetadataPrimitive>(|_| {
+            let probe = document.clone();
+            scope.query::<DocumentMetadataPrimitive>(move |_| {
+                probe.reach::<DocumentMetadataPrimitive>();
                 Ok(QueryOutput::Run(Box::new(|_| {
                     panic!("a task of the test panics")
                 })))
             })?;
-            scope.query::<DocumentLinksPrimitive>(|_| panic!("a handler of the test panics"))?;
-            unavailable::<DocumentViewPrimitive>(scope)?;
-            unavailable::<DocumentBacklinksPrimitive>(scope)
+            let probe = document.clone();
+            scope.query::<DocumentLinksPrimitive>(move |_| {
+                probe.reach::<DocumentLinksPrimitive>();
+                panic!("a handler of the test panics")
+            })?;
+            refuse::<DocumentViewPrimitive>(scope, &document)?;
+            refuse::<DocumentBacklinksPrimitive>(scope, &document)
         })
         .query::<DocumentListPrimitive>()
         .query::<DocumentMetadataPrimitive>()
@@ -157,17 +214,17 @@ fn all_services(jobs: &Recorder<CancelToken>) -> Vec<ServiceSpec> {
         .query::<DocumentViewPrimitive>()
         .query::<DocumentLinksPrimitive>()
         .query::<DocumentBacklinksPrimitive>(),
-        ServiceSpec::new("index", |scope| {
-            unavailable::<IndexStatusPrimitive>(scope)?;
-            accept_job::<IndexUpdatePrimitive>(scope, update)?;
-            accept_job::<IndexRebuildPrimitive>(scope, rebuild)
+        ServiceSpec::new("index", move |scope| {
+            refuse::<IndexStatusPrimitive>(scope, &index)?;
+            accept_job::<IndexUpdatePrimitive>(scope, index.clone())?;
+            accept_job::<IndexRebuildPrimitive>(scope, index)
         })
         .query::<IndexStatusPrimitive>()
         .job::<IndexUpdatePrimitive>()
         .job::<IndexRebuildPrimitive>(),
-        ServiceSpec::new("search", |scope| {
-            unavailable::<SearchQueryPrimitive>(scope)?;
-            unavailable::<SearchFindPrimitive>(scope)
+        ServiceSpec::new("search", move |scope| {
+            refuse::<SearchQueryPrimitive>(scope, &search)?;
+            refuse::<SearchFindPrimitive>(scope, &search)
         })
         .query::<SearchQueryPrimitive>()
         .query::<SearchFindPrimitive>(),
@@ -231,11 +288,7 @@ impl Harness {
     }
 
     fn full() -> Self {
-        Self::new(
-            all_services(&Recorder::default()),
-            StartupMode::Full,
-            1 << 20,
-        )
+        Self::new(all_services(&Probe::default()), StartupMode::Full, 1 << 20)
     }
 
     fn context(&self, id: &str) -> DispatchContext {
@@ -296,7 +349,7 @@ impl Harness {
 fn both_modes_accept_exactly_their_services() {
     let full = build_catalog(StartupMode::Full).unwrap();
     let mut bus = Bus::default();
-    let routes = register_services(&mut bus, all_services(&Recorder::default()), &full).unwrap();
+    let routes = register_services(&mut bus, all_services(&Probe::default()), &full).unwrap();
     assert_eq!(routes.len(), 12);
     assert_eq!(full.descriptors().count(), 21);
 
@@ -312,7 +365,7 @@ fn both_modes_accept_exactly_their_services() {
     let routes = register_services(&mut Bus::default(), status_services(), &inspect).unwrap();
     assert_eq!(routes.len(), 2);
     assert!(register_services(&mut Bus::default(), status_services(), &full).is_err());
-    let services = all_services(&Recorder::default());
+    let services = all_services(&Probe::default());
     assert!(register_services(&mut Bus::default(), services, &inspect).is_err());
 }
 
@@ -431,7 +484,7 @@ fn services_stay_inside_their_namespace() {
 
 // Events.
 
-struct Changed(u32);
+pub(super) struct Changed(u32);
 
 impl BusEvent for Changed {
     fn topic(&self) -> EventTopic {
@@ -446,7 +499,7 @@ impl CommandBody for Publish {
     const NAME: &'static str = "workspace.publish";
 }
 
-struct Observe(u32);
+pub(super) struct Observe(pub u32);
 
 impl CommandBody for Observe {
     const NAME: &'static str = "index.observe";
@@ -571,7 +624,7 @@ fn refused_requests_name_the_reason_once() {
 
 #[test]
 fn oversized_replies_become_a_limit_error() {
-    let services = all_services(&Recorder::default());
+    let services = all_services(&Probe::default());
     let mut harness = Harness::new(services, StartupMode::Full, 64);
     let reply = harness.send(list_request("r-1"), "r-1");
     let reply = harness.wait_for(&reply);
@@ -1054,8 +1107,8 @@ fn ticket(id: &str) -> JobTicket {
 
 #[test]
 fn jobs_start_before_the_deadline_and_end_with_their_session() {
-    let jobs = Recorder::default();
-    let mut harness = Harness::new(all_services(&jobs), StartupMode::Full, 1 << 20);
+    let probe = Probe::default();
+    let mut harness = Harness::new(all_services(&probe), StartupMode::Full, 1 << 20);
     let request = |id| wire_request::<IndexRebuildPrimitive>(id, Default::default());
     let expired = DispatchContext {
         deadline: harness.clock.instant(),
@@ -1064,7 +1117,7 @@ fn jobs_start_before_the_deadline_and_end_with_their_session() {
     };
     let reply = harness.send_with(request("r-1"), expired);
     assert_eq!(code(&harness.wait_for(&reply)), "runtime.timeout");
-    assert!(jobs.take().is_empty());
+    assert!(probe.jobs.take().is_empty());
 
     let accepted = DispatchContext {
         job: Some(ticket("job-2")),
@@ -1072,15 +1125,15 @@ fn jobs_start_before_the_deadline_and_end_with_their_session() {
     };
     let reply = harness.send_with(request("r-2"), accepted);
     assert!(harness.wait_for(&reply).is_ok());
-    let started = jobs.take();
+    let started = probe.jobs.take();
     let waiting = harness.send(outline_request("r-3", "a.md"), "r-3");
     harness.step();
     harness.core.close_session(SessionId::new("s-2").unwrap());
     harness.step();
-    assert!(!started[0].is_cancelled());
+    assert!(!started[0].cancel.is_cancelled());
     harness.core.close_session(SessionId::new("s-1").unwrap());
     harness.step();
-    assert!(started[0].is_cancelled());
+    assert!(started[0].cancel.is_cancelled());
     assert_eq!(code(&waiting.take()[0]), "runtime.cancelled");
     assert_eq!(harness.runtime.pending(), 0);
 }
@@ -1284,16 +1337,16 @@ fn commands_that_fail_are_logged_and_do_not_stop_the_server() {
 
 // Startup and shutdown.
 
-struct Server {
-    directory: TempDir,
-    host: Host,
-    log: Arc<std::sync::Mutex<Vec<String>>>,
+pub(super) struct Server {
+    pub directory: TempDir,
+    pub host: Host,
+    pub log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
-type Started = Result<(ServerHandle, EmbeddedClient), ErrorReport>;
+pub(super) type Started = Result<(ServerHandle, EmbeddedClient), ErrorReport>;
 
 impl Server {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let directory = TempDir::new();
         let (log, messages) = Log::recording();
         let host = Host {
@@ -1312,7 +1365,7 @@ impl Server {
         }
     }
 
-    fn start_with(
+    pub fn start_with(
         &self,
         services: impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> + Send + 'static,
     ) -> Started {
@@ -1326,24 +1379,24 @@ impl Server {
     }
 
     fn start(&self) -> Started {
-        self.start_with(|_| Ok(all_services(&Recorder::default())))
+        self.start_with(|_| Ok(all_services(&Probe::default())))
     }
 
-    fn server_file(&self) -> Option<serde_json::Value> {
+    pub fn server_file(&self) -> Option<serde_json::Value> {
         let path = self.directory.path().join(".mdctrl/server.json");
         let bytes = std::fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
     /// Asserts that nothing of the last server is left.
-    fn assert_released(&self) {
+    pub fn assert_released(&self) {
         assert!(self.server_file().is_none());
         let (handle, _client) = self.start().unwrap();
         handle.shutdown().unwrap();
     }
 }
 
-fn error_code(started: Started) -> String {
+pub(super) fn error_code(started: Started) -> String {
     let report = started.err().expect("expected a failure");
     report.primary().code().to_string()
 }
@@ -1424,7 +1477,7 @@ fn shutdown_does_not_deadlock_with_workers_that_send() {
     let server = Server::new();
     let (handle, _client) = server
         .start_with(|context| {
-            let mut services = all_services(&Recorder::default());
+            let mut services = all_services(&Probe::default());
             for id in ["test-a", "test-b"] {
                 services.push(keep(id, busy_worker(&context)));
             }
@@ -1463,7 +1516,7 @@ fn failures_during_startup_release_everything() {
 
     // The catalog is incomplete.
     let failed = server.start_with(|context| {
-        let mut services = all_services(&Recorder::default());
+        let mut services = all_services(&Probe::default());
         services.pop();
         services.push(keep("test", busy_worker(&context)));
         Ok(services)
@@ -1491,11 +1544,11 @@ fn a_panic_in_a_command_ends_the_dispatcher_but_not_the_shutdown() {
     let (mut handle, _client) = server
         .start_with(|context| {
             context.links.follow_ups.push(Observe(0));
-            let mut services = all_services(&Recorder::default());
+            let mut services = all_services(&Probe::default());
             services[2] = ServiceSpec::new("index", |scope| {
                 unavailable::<IndexStatusPrimitive>(scope)?;
-                accept_job::<IndexUpdatePrimitive>(scope, Recorder::default())?;
-                accept_job::<IndexRebuildPrimitive>(scope, Recorder::default())?;
+                accept_job::<IndexUpdatePrimitive>(scope, Probe::default())?;
+                accept_job::<IndexRebuildPrimitive>(scope, Probe::default())?;
                 scope.command(|_: Observe| panic!("a command of the test panics"))
             })
             .query::<IndexStatusPrimitive>()
@@ -1533,7 +1586,7 @@ fn start_stuck(server: &Server) -> (ServerHandle, EmbeddedClient, std::sync::mps
                     let _ = gate.recv();
                 })
                 .unwrap();
-            Ok(all_services(&Recorder::default()))
+            Ok(all_services(&Probe::default()))
         })
         .unwrap();
     handle.running_mut().unwrap().limit = Duration::from_millis(400);

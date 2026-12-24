@@ -1,0 +1,852 @@
+//! Complete servers, seen through their [`EmbeddedClient`].
+//!
+//! Everything between the client and the services is real: the session, the authorization, the
+//! dispatcher, the threads and the workspace lock. The first part uses the services of the
+//! dispatcher tests, the second part the real workspace and document services.
+
+use std::collections::BTreeSet;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, channel, sync_channel};
+use std::time::{Duration, Instant};
+
+use mdctrl_core::{ErrorReport, WorkspaceError};
+use mdctrl_protocol::domain::document::*;
+use mdctrl_protocol::domain::index::*;
+use mdctrl_protocol::domain::search::*;
+use mdctrl_protocol::domain::workspace::{
+    self as workspace_domain, ScanState, WorkspaceScanUpdatedEvent, WorkspaceState,
+    WorkspaceStatusPrimitive, WorkspaceStatusRequest,
+};
+use mdctrl_protocol::runtime::{
+    CatalogPrimitive, CatalogRequest, ClientInfo, ColorDepth, Hello, ImageProtocol, JobState,
+    TerminalProfile, ThemeMode, Welcome, topics,
+};
+use mdctrl_protocol::{
+    ByteSize, ClientKind, DocumentPath, DurationMs, EventScope, EventTopic, PageRequest, Primitive,
+    PrimitiveDescriptor, Principal, ProtocolVersion, Reply, RequestMeta, SourcePosition, Value,
+    Viewport, WireEvent, WireResponse, WireSchemaVersion, codec,
+};
+
+use super::catalog::{ServiceSpec, build_catalog, service_primitives};
+use super::options::{ServerOptions, StartupMode};
+use super::services::build_services;
+use super::shutdown::ServerHandle;
+use super::start::{ServiceContext, start_with};
+use super::tests::{Probe, Server, Started, all_services, empty_list, error_code};
+use super::workspace_tests::{
+    Gate, Prepared, catalog, contents, gated, names, wait_until, with_index,
+};
+use crate::dispatch::{CommandBody, InternalCommand, WorkerMessage, report_to_error_info};
+use crate::transport::{ClientError, EmbeddedClient, ServerMessage};
+use crate::util::testing::{TestChild, child_task};
+use crate::workspace::Host;
+use crate::workspace::testing::RealFs;
+
+/// Longer than anything here takes. Only a failure waits for it.
+const LIMIT: Duration = Duration::from_secs(20);
+
+fn hello() -> Hello {
+    Hello {
+        protocol: ProtocolVersion::CURRENT,
+        wire_schema_version: WireSchemaVersion::CURRENT,
+        client: ClientInfo {
+            kind: ClientKind::Test,
+            name: "test".to_owned(),
+            version: "0.1".to_owned(),
+        },
+        required_primitives: Vec::new(),
+        optional_primitives: Vec::new(),
+        required_server_capabilities: Vec::new(),
+        optional_server_capabilities: Vec::new(),
+        client_capabilities: Vec::new(),
+        terminal: TerminalProfile {
+            width: 80,
+            height: 24,
+            cell_width_px: None,
+            cell_height_px: None,
+            color_depth: ColorDepth::TrueColor,
+            image_protocol: ImageProtocol::None,
+            theme_mode: ThemeMode::Dark,
+        },
+    }
+}
+
+fn connect(started: Started) -> (ServerHandle, EmbeddedClient, Welcome) {
+    let (handle, mut client) = started.unwrap();
+    let welcome = client.hello(hello()).unwrap();
+    (handle, client, welcome)
+}
+
+fn ask<P: Primitive>(client: &mut EmbeddedClient, payload: P::Request) -> Reply<P::Reply> {
+    let meta = RequestMeta::default();
+    client.request_wait::<P>(payload, meta, LIMIT).unwrap()
+}
+
+fn within(milliseconds: u64) -> RequestMeta {
+    RequestMeta {
+        timeout_ms: Some(DurationMs(milliseconds)),
+        ..RequestMeta::default()
+    }
+}
+
+fn code<T>(reply: &Reply<T>) -> &str {
+    reply.error().unwrap().code.as_ref()
+}
+
+fn next_message(client: &mut EmbeddedClient) -> ServerMessage {
+    client.poll(LIMIT).unwrap().expect("a message")
+}
+
+fn next_response(client: &mut EmbeddedClient) -> WireResponse {
+    match next_message(client) {
+        ServerMessage::Response(response) => response,
+        other => panic!("expected a response, got {other:?}"),
+    }
+}
+
+fn next_event(client: &mut EmbeddedClient) -> WireEvent {
+    match next_message(client) {
+        ServerMessage::Event(event) => event,
+        other => panic!("expected an event, got {other:?}"),
+    }
+}
+
+fn path() -> DocumentPath {
+    DocumentPath::new("a.md").unwrap()
+}
+
+fn page(offset: u32, limit: u32) -> PageRequest {
+    PageRequest { offset, limit }
+}
+
+fn list(prefix: Option<&str>, page: PageRequest) -> DocumentListRequest {
+    DocumentListRequest {
+        prefix: prefix.map(str::to_owned),
+        page,
+    }
+}
+
+fn outline() -> DocumentOutlineRequest {
+    DocumentOutlineRequest { path: path() }
+}
+
+// Test services.
+
+/// Publishes [`announced`].
+struct Announce;
+
+impl CommandBody for Announce {
+    const NAME: &'static str = "test.announce";
+}
+
+/// Holds the dispatcher until the test sends something.
+struct Block(Receiver<()>);
+
+impl CommandBody for Block {
+    const NAME: &'static str = "test.block";
+}
+
+/// Ends the dispatcher with a panic.
+struct Fail;
+
+impl CommandBody for Fail {
+    const NAME: &'static str = "test.fail";
+}
+
+/// Payload that no protocol type describes, so nobody on the way can have understood it.
+fn announced() -> Value {
+    let list = Value::Array(vec![Value::Null, Value::Float(0.5), Value::Integer(-1)]);
+    Value::Object([("未知".to_owned(), list)].into())
+}
+
+fn announced_topic() -> EventTopic {
+    EventTopic::new("test.announced").unwrap()
+}
+
+/// The services of the dispatcher tests and one that obeys the test.
+fn controlled(
+    probe: &Probe,
+) -> impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> + Send + use<> {
+    let probe = probe.clone();
+    move |context| {
+        let events = context.links.events.clone();
+        let mut services = all_services(&probe);
+        services.push(ServiceSpec::new("test", move |scope| {
+            scope.command(move |_: Announce| {
+                events.publish(announced_topic(), EventScope::Workspace, &announced());
+                Ok(())
+            })?;
+            scope.command(|block: Block| {
+                let _ = block.0.recv_timeout(LIMIT);
+                Ok(())
+            })?;
+            scope.command(|_: Fail| panic!("a command of the test panics"))
+        }));
+        Ok(services)
+    }
+}
+
+fn send(handle: &mut ServerHandle, command: impl InternalCommand + Send + 'static) {
+    let inbox = handle.running_mut().unwrap().core.worker_inbox();
+    assert!(inbox.send(WorkerMessage::Command(Box::new(command))));
+}
+
+/// Sends one request for each of the twelve service primitives.
+fn request_everything(client: &mut EmbeddedClient) {
+    fn send<P: Primitive>(client: &mut EmbeddedClient, payload: P::Request) {
+        client
+            .request::<P>(payload, RequestMeta::default())
+            .unwrap();
+    }
+    let first = page(0, 10);
+    send::<WorkspaceStatusPrimitive>(client, WorkspaceStatusRequest {});
+    send::<DocumentListPrimitive>(client, list(None, first));
+    send::<DocumentMetadataPrimitive>(client, DocumentMetadataRequest { path: path() });
+    send::<DocumentOutlinePrimitive>(client, outline());
+    let view = DocumentViewRequest {
+        path: path(),
+        viewport: Viewport {
+            start_line: 0,
+            height: 24,
+            width: 80,
+        },
+        version: None,
+        theme_mode: None,
+        source_position: Some(SourcePosition::new(1, 1).unwrap()),
+        source_span: None,
+    };
+    send::<DocumentViewPrimitive>(client, view);
+    let links = DocumentLinksRequest {
+        path: path(),
+        page: first,
+    };
+    send::<DocumentLinksPrimitive>(client, links);
+    let backlinks = DocumentBacklinksRequest {
+        path: path(),
+        page: first,
+    };
+    send::<DocumentBacklinksPrimitive>(client, backlinks);
+    let query = SearchQueryRequest {
+        query: "中文".to_owned(),
+        path: None,
+        page: first,
+    };
+    send::<SearchQueryPrimitive>(client, query);
+    let find = SearchFindRequest {
+        pattern: "a".to_owned(),
+        path: None,
+        page: first,
+    };
+    send::<SearchFindPrimitive>(client, find);
+    send::<IndexStatusPrimitive>(client, IndexStatusRequest {});
+    send::<IndexUpdatePrimitive>(client, IndexUpdateRequest::default());
+    send::<IndexRebuildPrimitive>(client, IndexRebuildRequest {});
+}
+
+// Contract of the session with the dispatcher.
+
+/// A-03.
+#[test]
+fn every_list_of_primitives_is_the_same() {
+    let server = Server::new();
+    let (handle, mut client, welcome) = connect(server.start_with(controlled(&Probe::default())));
+    let expected = build_catalog(StartupMode::Full).unwrap();
+    assert_eq!(service_primitives(&expected).len(), 12);
+    let expected: Vec<_> = expected.descriptors().cloned().collect();
+    assert_eq!(expected.len(), 21);
+    let reply = ask::<CatalogPrimitive>(&mut client, CatalogRequest {});
+    assert_eq!(reply.into_data().unwrap().primitives, expected);
+    let ids: Vec<_> = expected.into_iter().map(|found| found.id).collect();
+    assert_eq!(welcome.primitives, ids);
+    assert_eq!(welcome.workspace.workspace_id, *handle.workspace_id());
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// E-04.
+#[test]
+fn only_requests_of_the_user_reach_the_services() {
+    let server = Server::new();
+    let probe = Probe::default();
+    let (mut handle, mut client, _) = connect(server.start_with(controlled(&probe)));
+    let set_principal = |handle: &mut ServerHandle, principal| {
+        let running = handle.running_mut().unwrap();
+        running.transport.as_ref().unwrap().set_principal(principal);
+    };
+    for principal in [Principal::Agent, Principal::Plugin, Principal::Mcp] {
+        set_principal(&mut handle, principal);
+        request_everything(&mut client);
+        for _ in 0..12 {
+            let response = next_response(&mut client);
+            assert_eq!(code(&response.reply), "permission.denied");
+        }
+        // This request comes after all others, so none of them is still on its way.
+        set_principal(&mut handle, Principal::User);
+        ask::<WorkspaceStatusPrimitive>(&mut client, WorkspaceStatusRequest {});
+        let status = WorkspaceStatusPrimitive::descriptor().id.clone();
+        assert_eq!(probe.reached.take(), [status], "{principal:?}");
+        assert!(probe.jobs.take().is_empty());
+    }
+
+    request_everything(&mut client);
+    let mut reached = BTreeSet::new();
+    wait_until(|| {
+        reached.extend(probe.reached.take());
+        reached.len() == 12
+    });
+    let catalog = build_catalog(StartupMode::Full).unwrap();
+    let expected: BTreeSet<_> = service_primitives(&catalog).into_keys().collect();
+    assert_eq!(reached, expected);
+    // The outline waits for its document and is not answered.
+    for _ in 0..11 {
+        let reply = next_response(&mut client).reply;
+        let is_denied = |code: &str| code == "permission.denied";
+        assert!(
+            !reply
+                .error()
+                .is_some_and(|error| is_denied(error.code.as_ref()))
+        );
+    }
+    handle.shutdown().unwrap();
+}
+
+/// E-12.
+#[test]
+fn complete_replies_differ_from_local_errors() {
+    let server = Server::new();
+    let probe = Probe::default();
+    let (handle, mut client, _) = connect(server.start_with(controlled(&probe)));
+
+    let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
+    assert_eq!(reply.warnings()[0].code.as_ref(), "history.lagged");
+    assert_eq!(reply.into_data(), Some(empty_list()));
+
+    let reply = ask::<WorkspaceStatusPrimitive>(&mut client, WorkspaceStatusRequest {});
+    let expected = report_to_error_info(ErrorReport::new(WorkspaceError::NotInitialized));
+    assert_eq!(reply.error(), Some(&expected));
+
+    let reply = client.request_wait::<DocumentOutlinePrimitive>(outline(), within(100), LIMIT);
+    assert_eq!(code(&reply.unwrap()), "runtime.timeout");
+
+    let short = Duration::from_millis(50);
+    let meta = RequestMeta::default();
+    let waited = client.request_wait::<DocumentOutlinePrimitive>(outline(), meta, short);
+    assert!(matches!(waited, Err(ClientError::Timeout)));
+    // The dispatcher was told to give up before it saw this request.
+    ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
+    assert_eq!(probe.waiting.load(Ordering::SeqCst), 0);
+    assert!(client.poll(Duration::ZERO).unwrap().is_none());
+
+    // A request that waits when the server ends still gets its reply.
+    let waiter = std::thread::spawn(move || {
+        let meta = RequestMeta::default();
+        let reply = client.request_wait::<DocumentOutlinePrimitive>(outline(), meta, LIMIT);
+        (client, reply)
+    });
+    wait_until(|| probe.waiting.load(Ordering::SeqCst) == 1);
+    handle.shutdown().unwrap();
+    let (mut client, reply) = waiter.join().unwrap();
+    // The channel may close before the thread has taken the reply.
+    match reply {
+        Ok(reply) => assert_eq!(code(&reply), "runtime.session_closed"),
+        Err(error) => assert!(matches!(error, ClientError::Disconnected)),
+    }
+    let polled = client.poll(Duration::ZERO);
+    assert!(matches!(polled, Err(ClientError::Disconnected)));
+}
+
+/// `document.list` with a payload that only the server checks.
+struct UncheckedList;
+
+impl Primitive for UncheckedList {
+    type Request = Value;
+    type Reply = Value;
+
+    fn descriptor() -> &'static PrimitiveDescriptor {
+        DocumentListPrimitive::descriptor()
+    }
+}
+
+/// E-14.
+#[test]
+fn payloads_pass_the_transport_unchanged() {
+    let server = Server::new();
+    let probe = Probe::default();
+    let (mut handle, mut client, _) = connect(server.start_with(controlled(&probe)));
+
+    let reply = ask::<UncheckedList>(&mut client, announced());
+    assert_eq!(code(&reply), "protocol.invalid_message");
+    assert!(probe.reached.take().is_empty());
+
+    let request = codec::encode_value(&list(None, page(0, 10))).unwrap();
+    let reply = ask::<UncheckedList>(&mut client, request);
+    let expected = codec::encode_value(&empty_list()).unwrap();
+    assert_eq!(reply.into_data(), Some(expected));
+
+    // Projected exactly once.
+    let meta = RequestMeta::default();
+    let request = WorkspaceStatusRequest {};
+    let id = client.request::<WorkspaceStatusPrimitive>(request, meta);
+    let response = next_response(&mut client);
+    assert_eq!(response.id, id.unwrap());
+    let expected = report_to_error_info(ErrorReport::new(WorkspaceError::NotInitialized));
+    assert_eq!(response.reply, Reply::failure(expected));
+
+    client.subscribe(vec![EventScope::Workspace], None).unwrap();
+    send(&mut handle, Announce);
+    let event = next_event(&mut client);
+    assert_eq!(event.topic, announced_topic());
+    assert_eq!(event.scope, EventScope::Workspace);
+    assert_eq!(event.payload, announced());
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// A-07.
+#[test]
+fn cancelled_and_expired_requests_are_answered_once() {
+    let server = Server::new();
+    let probe = Probe::default();
+    let (mut handle, mut client, _) = connect(server.start_with(controlled(&probe)));
+    let meta = RequestMeta::default();
+    let cancelled = client.request::<DocumentOutlinePrimitive>(outline(), meta);
+    let cancelled = cancelled.unwrap();
+    client.cancel(cancelled.clone()).unwrap();
+    let response = next_response(&mut client);
+    assert_eq!(response.id, cancelled);
+    assert_eq!(code(&response.reply), "runtime.cancelled");
+    let expired = client.request::<DocumentOutlinePrimitive>(outline(), within(100));
+    let response = next_response(&mut client);
+    assert_eq!(response.id, expired.unwrap());
+    assert_eq!(code(&response.reply), "runtime.timeout");
+    assert_eq!(probe.waiting.load(Ordering::SeqCst), 0);
+
+    // The dispatcher is busy until the job request is too old.
+    let (release, gate) = channel();
+    send(&mut handle, Block(gate));
+    let started = Instant::now();
+    let expired = client.request::<IndexRebuildPrimitive>(IndexRebuildRequest {}, within(20));
+    std::thread::sleep(Duration::from_millis(40).saturating_sub(started.elapsed()));
+    release.send(()).unwrap();
+    let response = next_response(&mut client);
+    assert_eq!(response.id, expired.unwrap());
+    assert_eq!(code(&response.reply), "runtime.timeout");
+    assert!(probe.jobs.take().is_empty());
+    assert!(client.poll(Duration::ZERO).unwrap().is_none());
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// A-12.
+#[test]
+fn a_panic_fails_only_its_request() {
+    let server = Server::new();
+    let (handle, mut client, _) = connect(server.start_with(controlled(&Probe::default())));
+    let links = DocumentLinksRequest {
+        path: path(),
+        page: page(0, 10),
+    };
+    let reply = ask::<DocumentLinksPrimitive>(&mut client, links);
+    assert_eq!(code(&reply), "internal");
+    let request = DocumentMetadataRequest { path: path() };
+    let reply = ask::<DocumentMetadataPrimitive>(&mut client, request);
+    assert_eq!(code(&reply), "internal");
+    let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
+    assert!(reply.is_ok());
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+// End of a session and of a server.
+
+/// A-15. The worker stands for an automatic index task.
+#[test]
+fn a_session_ends_without_the_server() {
+    for is_dropped in [false, true] {
+        let server = Server::new();
+        let probe = Probe::default();
+        let services = controlled(&probe);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let started = server.start_with(move |context| {
+            let (sender, receiver) = sync_channel::<()>(1);
+            let inbox = context.inbox.clone();
+            context
+                .threads
+                .spawn_worker("test-automatic", inbox, move |_| {
+                    let tick = Duration::from_millis(1);
+                    let closed = std::sync::mpsc::RecvTimeoutError::Disconnected;
+                    while receiver.recv_timeout(tick) != Err(closed) {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                })?;
+            let mut services = services(context)?;
+            services.push(ServiceSpec::new("test-automatic", move |scope| {
+                scope.event("test.never", move |_: &super::tests::Changed| {
+                    let _ = &sender;
+                })
+            }));
+            Ok(services)
+        });
+        let (handle, mut client, _) = connect(started);
+        let reply = ask::<IndexRebuildPrimitive>(&mut client, IndexRebuildRequest {});
+        let job_id = reply.into_data().unwrap().job_id;
+        let status = client.job_status(job_id).unwrap();
+        assert_eq!(status.state, JobState::Queued);
+        let job = probe.jobs.take().pop().unwrap();
+        let meta = RequestMeta::default();
+        client
+            .request::<DocumentOutlinePrimitive>(outline(), meta)
+            .unwrap();
+        wait_until(|| probe.waiting.load(Ordering::SeqCst) == 1);
+        assert!(!job.cancel.is_cancelled());
+
+        if is_dropped {
+            drop(client);
+        } else {
+            client.close().unwrap();
+        }
+        wait_until(|| probe.waiting.load(Ordering::SeqCst) == 0);
+        assert!(job.cancel.is_cancelled());
+        let before = ticks.load(Ordering::SeqCst);
+        wait_until(|| ticks.load(Ordering::SeqCst) > before);
+        let try_open = || {
+            let test = "workspace::tests::child_process";
+            let mut child = TestChild::spawn(test, server.directory.path(), "hold");
+            child.send("go");
+            child.result()
+        };
+        assert_eq!(try_open(), "workspace.locked");
+        handle.shutdown().unwrap();
+        assert_eq!(try_open(), "opened");
+    }
+}
+
+/// A-09, while the first scan is running.
+#[test]
+fn a_shutdown_during_a_scan_ends_the_session_in_order() {
+    for keeps_client in [true, false] {
+        let gate = Arc::new(Gate::default());
+        gate.set(Some("mdctrl-scan"));
+        let prepared = Prepared::new(gated(&gate));
+        let start = || {
+            let options = prepared.options(StartupMode::Full);
+            start_with(&prepared.host, &options, catalog(), build_services)
+        };
+        let (handle, mut client, _) = connect(start());
+        client.subscribe(vec![EventScope::Session], None).unwrap();
+        let release = Arc::clone(&gate);
+        let session = std::thread::spawn(move || {
+            if !keeps_client {
+                client.close().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+                release.set(None);
+                return;
+            }
+            let closing = next_event(&mut client);
+            assert_eq!(closing.topic, topics::SESSION_CLOSING);
+            // The dispatcher is waiting for the scan now. That is no failure of the server.
+            let quiet = client.poll(Duration::from_millis(100));
+            assert!(matches!(quiet, Ok(None)), "{quiet:?}");
+            release.set(None);
+            let end = client.poll(LIMIT);
+            assert!(matches!(end, Err(ClientError::Disconnected)), "{end:?}");
+            client.close().unwrap();
+        });
+        let started = Instant::now();
+        let result = handle.shutdown();
+        session.join().unwrap();
+        result.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let file = prepared.directory.path().join(".mdctrl/server.json");
+        assert!(!file.exists());
+        let (handle, _client) = start().unwrap();
+        handle.shutdown().unwrap();
+    }
+}
+
+/// Requests in the table and in the queue are answered before the end is announced.
+#[test]
+fn a_dispatcher_that_panics_answers_every_request_first() {
+    let server = Server::new();
+    let probe = Probe::default();
+    let (mut handle, mut client, _) = connect(server.start_with(controlled(&probe)));
+    let meta = RequestMeta::default;
+    let waiting = client.request::<DocumentOutlinePrimitive>(outline(), meta());
+    wait_until(|| probe.waiting.load(Ordering::SeqCst) == 1);
+    let (release, gate) = channel();
+    send(&mut handle, Block(gate));
+    send(&mut handle, Fail);
+    let queued = client.request::<DocumentListPrimitive>(list(None, page(0, 10)), meta());
+    release.send(()).unwrap();
+
+    let mut answered = BTreeSet::new();
+    for _ in 0..2 {
+        let response = next_response(&mut client);
+        assert_eq!(code(&response.reply), "internal");
+        answered.insert(response.id);
+    }
+    assert_eq!(answered, [waiting.unwrap(), queued.unwrap()].into());
+    let last = next_message(&mut client);
+    let ServerMessage::Closed { reason } = last else {
+        panic!("expected the end of the session, got {last:?}");
+    };
+    assert_eq!(reason.unwrap().code.as_ref(), "internal");
+    let polled = client.poll(Duration::ZERO);
+    assert!(matches!(polled, Err(ClientError::Disconnected)));
+    client.close().unwrap();
+    assert!(handle.shutdown().is_err());
+    server.assert_released();
+}
+
+/// A-10, first half: the lock ends with the process and not before.
+#[test]
+fn a_stuck_thread_keeps_the_lock_until_its_process_ends() {
+    let server = Server::new();
+    let test = "assembly::session_tests::child_process";
+    let mut child = TestChild::spawn(test, server.directory.path(), "stuck");
+    assert_eq!(child.result(), "internal");
+    assert_eq!(
+        error_code(server.start_with(controlled(&Probe::default()))),
+        "workspace.locked"
+    );
+    child.send("end");
+    assert!(child.process.wait().unwrap().success());
+    let (handle, _client) = server.start_with(controlled(&Probe::default())).unwrap();
+    handle.shutdown().unwrap();
+    server.assert_released();
+}
+
+/// Does nothing in a normal run.
+#[test]
+fn child_process() {
+    let Some((root, _)) = child_task() else {
+        return;
+    };
+    let options = ServerOptions {
+        root_hint: None,
+        cwd: root,
+        mode: StartupMode::Full,
+    };
+    let catalog = build_catalog(options.mode).unwrap();
+    let (_release, gate) = channel::<()>();
+    let started = start_with(&Host::default(), &options, catalog, move |context| {
+        let inbox = context.inbox.clone();
+        let wait = move |_: &_| {
+            let _ = gate.recv();
+        };
+        context.threads.spawn_worker("test-stuck", inbox, wait)?;
+        Ok(all_services(&Probe::default()))
+    });
+    let (mut handle, _client) = started.unwrap();
+    handle.running_mut().unwrap().limit = Duration::from_millis(200);
+    let info = report_to_error_info(handle.shutdown().unwrap_err());
+    println!("RESULT {}", info.code);
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+}
+
+// Real workspace and document services.
+
+/// A-01, and the event that tells a client to read the list again.
+#[test]
+fn a_client_does_not_wait_for_the_first_scan() {
+    let gate = Arc::new(Gate::default());
+    gate.set(Some("mdctrl-scan"));
+    let prepared = Prepared::new(gated(&gate));
+    let options = prepared.options(StartupMode::Full);
+    let started = start_with(&prepared.host, &options, catalog(), build_services);
+    let (handle, mut client, _) = connect(started);
+    client.subscribe(vec![EventScope::Workspace], None).unwrap();
+    let mut read = || {
+        let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
+        reply.into_data().unwrap()
+    };
+    let before = read();
+    assert!(!before.scan_complete && before.documents.is_empty());
+    gate.set(None);
+    let updated: WorkspaceScanUpdatedEvent = loop {
+        let event = next_event(&mut client);
+        assert_eq!(event.topic, workspace_domain::topics::SCAN_UPDATED);
+        let updated: WorkspaceScanUpdatedEvent = codec::decode_value(&event.payload).unwrap();
+        if updated.complete {
+            break updated;
+        }
+    };
+    assert_eq!(updated.documents, 2);
+    let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
+    let after = reply.into_data().unwrap();
+    assert!(after.scan_complete);
+    assert_eq!(names(&after), ["a.md", "b.md"]);
+    assert!(after.scan_updated_at.as_str() >= updated.updated_at.as_str());
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// Waits until the first scan is complete.
+fn wait_for_scan(client: &mut EmbeddedClient) {
+    wait_until(|| {
+        let reply = ask::<WorkspaceStatusPrimitive>(client, WorkspaceStatusRequest {});
+        reply.into_data().unwrap().scan_summary.state == ScanState::Ready
+    });
+}
+
+/// D-20 on the boundaries of W-08 to W-10 and W-22.
+#[test]
+fn a_client_reads_the_list_page_by_page() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    let directory = &prepared.directory;
+    directory.write(".gitignore", ".mdctrl/\nignored/\n");
+    for name in [
+        "docs/中文 说明.md",
+        "docs/50%_a.md",
+        "docs/b.MD",
+        "docs-old/c.md",
+    ] {
+        directory.write(name, "text");
+    }
+    for name in ["ignored/x.md", ".git/x.md", ".mdctrl/x.md", "docs/x.txt"] {
+        directory.write(name, "hidden");
+    }
+    directory.write("nested/mdctrl.toml", "");
+    directory.write("nested/x.md", "hidden");
+    #[cfg(unix)]
+    {
+        let root = directory.path();
+        std::os::unix::fs::symlink(root.join("a.md"), root.join("link.md")).unwrap();
+        let original = directory.write("docs/original.txt", "hidden");
+        std::fs::hard_link(original, root.join("docs/alias.md")).unwrap();
+    }
+    let expected = [
+        "a.md",
+        "b.md",
+        "docs-old/c.md",
+        "docs/50%_a.md",
+        "docs/b.MD",
+        "docs/中文 说明.md",
+    ];
+    let options = prepared.options(StartupMode::Full);
+    let started = start_with(&prepared.host, &options, catalog(), build_services);
+    let (handle, mut client, _) = connect(started);
+    wait_for_scan(&mut client);
+
+    let mut read = |prefix, page| {
+        let reply = ask::<DocumentListPrimitive>(&mut client, list(prefix, page));
+        reply.into_data().unwrap()
+    };
+    let mut found = Vec::new();
+    let mut versions = BTreeSet::new();
+    loop {
+        let reply = read(None, page(u32::try_from(found.len()).unwrap(), 4));
+        found.extend(names(&reply));
+        versions.insert(reply.scan_updated_at.to_string());
+        assert_eq!(reply.page.total, Some(6));
+        if !reply.page.truncated {
+            break;
+        }
+    }
+    assert_eq!(found, expected);
+    assert_eq!(versions.len(), 1);
+    assert_eq!(names(&read(Some(""), page(0, 1000))), expected);
+    assert_eq!(names(&read(Some("docs/"), page(0, 1000))), expected[3..]);
+    assert_eq!(names(&read(Some("docs/50%_"), page(0, 10))), expected[3..4]);
+    assert!(read(None, page(0, 0)).documents.is_empty());
+
+    for (prefix, limit, expected) in [
+        (None, 1001, "protocol.limit_exceeded"),
+        (Some("../"), 10, "path.rejected"),
+        (Some(".mdctrl/"), 10, "path.rejected"),
+    ] {
+        let reply = ask::<DocumentListPrimitive>(&mut client, list(prefix, page(0, limit)));
+        assert_eq!(code(&reply), expected);
+    }
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// A-17 without the index, which comes with SV-10. Also the first half of A-18.
+#[test]
+fn an_inspection_keeps_every_state_as_it_is() {
+    // Only names and bytes matter, because nothing may open these files.
+    let states: [&[&str]; 4] = [
+        &[],
+        &["cache/index.db"],
+        &["cache/index.switch.json", "cache/tmp/index-1.db"],
+        &["history.db", "history.db-wal"],
+    ];
+    for state in states {
+        let prepared = Prepared::new(Arc::new(RealFs));
+        for name in state {
+            let name = format!(".mdctrl/{name}");
+            prepared.directory.write(&name, "damaged");
+        }
+        let root = prepared.directory.path();
+        let before = contents(root);
+        let options = prepared.options(StartupMode::Inspect);
+        let catalog = build_catalog(StartupMode::Inspect).unwrap();
+        let started = start_with(&prepared.host, &options, catalog, with_index);
+        let (handle, mut client, welcome) = connect(started);
+        assert_eq!(welcome.primitives.len(), 11);
+        wait_for_scan(&mut client);
+        let reply = ask::<WorkspaceStatusPrimitive>(&mut client, WorkspaceStatusRequest {});
+        let status = reply.into_data().unwrap();
+        assert_eq!(status.state, WorkspaceState::Ready);
+        assert_eq!(status.scan_summary.documents, 2);
+        assert_eq!(status.lock.unwrap().pid, std::process::id());
+
+        request_everything(&mut client);
+        let mut unsupported = 0;
+        for _ in 0..12 {
+            let reply = next_response(&mut client).reply;
+            let code = reply.error().map(|error| error.code.to_string());
+            unsupported += usize::from(code.as_deref() == Some("protocol.unsupported_primitive"));
+        }
+        assert_eq!(unsupported, 10);
+        client.close().unwrap();
+        handle.shutdown().unwrap();
+        assert_eq!(contents(root), before, "{state:?}");
+    }
+}
+
+/// The corpus that later tasks search. Needs a clone that has this commit.
+#[test]
+fn the_fixed_corpus_is_listed_completely() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    let root = prepared.directory.path();
+    for name in ["a.md", "b.md"] {
+        std::fs::remove_file(root.join(name)).unwrap();
+    }
+    let archive = root.join("corpus.tar");
+    // An export from a subdirectory would contain only that directory.
+    let repository = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let exported = Command::new("git")
+        .args(["-C", repository, "archive", "--format=tar", "-o"])
+        .arg(&archive)
+        .arg("ef59ab8")
+        .output();
+    if !exported.is_ok_and(|output| output.status.success()) {
+        println!("skipped: the commit ef59ab8 is not available");
+        return;
+    }
+    let unpacked = Command::new("tar")
+        .current_dir(root)
+        .args(["-xf", "corpus.tar"])
+        .status();
+    assert!(unpacked.unwrap().success());
+    let options = prepared.options(StartupMode::Full);
+    let began = Instant::now();
+    let started = start_with(&prepared.host, &options, catalog(), build_services);
+    let (handle, mut client, _) = connect(started);
+    let ready = began.elapsed();
+    wait_for_scan(&mut client);
+    println!("ready after {ready:?}, listed after {:?}", began.elapsed());
+    let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 1000)));
+    let reply = reply.into_data().unwrap();
+    assert_eq!(reply.documents.len(), 69);
+    let sizes = reply.documents.iter().map(|document| document.size);
+    let total: u64 = sizes.map(|size| size.unwrap_or(ByteSize(0)).0).sum();
+    assert_eq!(total, 947_295);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}

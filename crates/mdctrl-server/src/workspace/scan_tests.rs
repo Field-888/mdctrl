@@ -459,6 +459,45 @@ fn documents_are_visible_exactly_when_git_does_not_ignore_them() {
 
 /// The rules of the workspace decide about the directory of a repository, and the repository about
 /// what is in it.
+/// The list must not depend on who starts the server. The rules come from the environment, so the
+/// test runs itself again in a second process.
+#[test]
+fn global_git_rules_have_no_effect() {
+    const WORKSPACE: &str = "MDCTRL_TEST_GLOBAL_RULES";
+    if let Some(root) = std::env::var_os(WORKSPACE) {
+        let root = PathBuf::from(root);
+        let status = std::process::Command::new("git")
+            .args(["check-ignore", "-q", "a.md"])
+            .current_dir(&root)
+            .status();
+        assert!(status.unwrap().success(), "git does not know the rules");
+        let rules = ScanRules::new(&root, &EffectiveConfig::default()).unwrap();
+        let workspace = WorkspaceHandle::new(Arc::new(RealFs), anchor(&root), rules);
+        assert!(is_document(&workspace, "a.md"));
+        return;
+    }
+    let (home, directory) = (TempDir::new(), workspace());
+    home.write("git/ignore", "*.md\n");
+    directory.write("a.md", "");
+    assert!(git(directory.path(), &["init", "-q"]).success());
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "workspace::scan_tests::global_git_rules_have_no_effect",
+        ])
+        .env(WORKSPACE, directory.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_nested_repository_can_be_ignored_as_a_whole() {
     for has_repository in [true, false] {

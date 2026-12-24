@@ -995,6 +995,13 @@ impl Endpoint {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_principal(&self, principal: Principal) {
+        if let Some(context) = &mut self.lock().session.context {
+            context.principal = principal;
+        }
+    }
+
     /// The state stays valid when another thread panicked while holding the lock.
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)

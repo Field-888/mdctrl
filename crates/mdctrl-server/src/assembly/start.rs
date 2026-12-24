@@ -133,12 +133,16 @@ pub(super) fn start_with(
     let (mode, host) = (options.mode, host.clone());
     let log = host.log.clone();
     threads.clone().spawn(DISPATCH_THREAD, move || {
+        // The transport announces the end of the server when the last outlet is gone. Values are
+        // dropped in reverse order, so even after a panic every request is answered before that.
+        let events = EventOutlet::new(host.log.clone());
+        let inbox = inbox;
         // The bus is not `Send`, so it and the services are created on this thread.
         let links = ServiceLinks {
             follow_ups: FollowUpQueue::new(FOLLOW_UP_LIMIT, || Box::new(Reconcile)),
             timers: TimerQueue::default(),
             signals: PathSignals::default(),
-            events: EventOutlet::new(host.log.clone()),
+            events: events.clone(),
         };
         let clock = Arc::clone(&host.clock);
         let context = ServiceContext {

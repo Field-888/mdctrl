@@ -20,7 +20,7 @@ use mdctrl_protocol::domain::workspace::{
 };
 use mdctrl_protocol::{
     ByteSize, CoverageReason, EventScope, PageRequest, Primitive, PrimitiveRegistry, Reply, Value,
-    codec,
+    codec, runtime,
 };
 
 use super::catalog::{ServiceSpec, build_catalog, register_services};
@@ -51,13 +51,14 @@ fn init(directory: &TempDir) {
     initialize(&Host::default(), &options).unwrap();
 }
 
-/// Catalog without the primitives that later tasks implement.
-fn catalog() -> PrimitiveRegistry {
+/// Catalog without the service primitives that later tasks implement.
+pub(super) fn catalog() -> PrimitiveRegistry {
     let mut catalog = PrimitiveRegistry::new();
-    for descriptor in [
+    let finished = [
         WorkspaceStatusPrimitive::descriptor(),
         DocumentListPrimitive::descriptor(),
-    ] {
+    ];
+    for descriptor in runtime::descriptors().iter().copied().chain(finished) {
         catalog.register(descriptor.clone()).unwrap();
     }
     catalog
@@ -251,7 +252,7 @@ impl Fixture {
     }
 }
 
-fn names(reply: &DocumentListReply) -> Vec<String> {
+pub(super) fn names(reply: &DocumentListReply) -> Vec<String> {
     let documents = reply.documents.iter();
     documents.map(|found| found.path.to_string()).collect()
 }
@@ -514,13 +515,13 @@ fn a_closed_directory_hides_nothing_and_recovers() {
 
 /// Holds threads of the scanner or of the readers at the door.
 #[derive(Default)]
-struct Gate {
+pub(super) struct Gate {
     closed: Mutex<Option<&'static str>>,
     changed: Condvar,
 }
 
 impl Gate {
-    fn set(&self, closed: Option<&'static str>) {
+    pub fn set(&self, closed: Option<&'static str>) {
         *self.closed.lock().unwrap() = closed;
         self.changed.notify_all();
     }
@@ -538,7 +539,7 @@ impl Gate {
 }
 
 /// Real file system whose reads, and the metadata of a scan, pass the gate.
-fn gated(gate: &Arc<Gate>) -> Arc<dyn Fs> {
+pub(super) fn gated(gate: &Arc<Gate>) -> Arc<dyn Fs> {
     let gate = Arc::clone(gate);
     HookedFs::shared(move |access, _| {
         if matches!(access, Access::Open | Access::Metadata) {
@@ -970,13 +971,13 @@ fn a_document_that_is_ignored_before_its_read_is_not_listed() {
 
 // Real startup.
 
-struct Prepared {
-    directory: TempDir,
-    host: Host,
+pub(super) struct Prepared {
+    pub directory: TempDir,
+    pub host: Host,
 }
 
 impl Prepared {
-    fn new(fs: Arc<dyn Fs>) -> Self {
+    pub fn new(fs: Arc<dyn Fs>) -> Self {
         let directory = TempDir::new();
         init(&directory);
         directory.write("a.md", "# A");
@@ -988,7 +989,7 @@ impl Prepared {
         Self { directory, host }
     }
 
-    fn options(&self, mode: StartupMode) -> ServerOptions {
+    pub fn options(&self, mode: StartupMode) -> ServerOptions {
         ServerOptions {
             root_hint: None,
             cwd: self.directory.path().to_path_buf(),
@@ -998,7 +999,7 @@ impl Prepared {
 }
 
 /// The index service is a stand-in, because its task comes later.
-fn with_index(context: ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> {
+pub(super) fn with_index(context: ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> {
     let mut services = build_services(context)?;
     services.push(
         ServiceSpec::new("index", |scope| {
@@ -1027,7 +1028,7 @@ fn request<P: Primitive>(core: &ServerCore, payload: P::Request) -> Reply<Value>
     panic!("no reply")
 }
 
-fn wait_until(mut is_done: impl FnMut() -> bool) {
+pub(super) fn wait_until(mut is_done: impl FnMut() -> bool) {
     for _ in 0..2000 {
         if is_done() {
             return;
@@ -1083,7 +1084,7 @@ fn a_server_whose_threads_panicked_shuts_down() {
 }
 
 /// Content of every file except the lock and the server file, which any server writes.
-fn contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut found = std::collections::BTreeMap::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {

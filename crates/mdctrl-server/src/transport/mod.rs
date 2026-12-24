@@ -62,4 +62,12 @@ impl TransportHandle {
 }
 
 #[cfg(test)]
+impl TransportHandle {
+    /// Changes who the open session belongs to. A real embedded client is always the user.
+    pub(crate) fn set_principal(&self, principal: mdctrl_protocol::Principal) {
+        self.endpoint.set_principal(principal);
+    }
+}
+
+#[cfg(test)]
 mod tests;
