@@ -478,6 +478,8 @@ dependencies = [
  "mdctrl-protocol",
  "mdctrl-server",
  "mdctrl-tui",
+ "serde",
+ "serde_json",
  "signal-hook",
  "thiserror",
 ]

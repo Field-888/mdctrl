@@ -1,5 +1,6 @@
 use std::env;
 use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -13,6 +14,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    panic::set_hook(Box::new(|_| {
+        let _ = writeln!(io::stderr(), "error[internal]: unexpected internal failure");
+    }));
     let mut io = CliIo {
         out: Box::new(io::stdout()),
         err: Box::new(io::stderr()),
@@ -25,5 +29,10 @@ fn main() -> ExitCode {
         },
         interrupt,
     };
-    mdctrl_cli::run(env::args_os().skip(1), &mut io)
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        mdctrl_cli::run(env::args_os().skip(1), &mut io)
+    })) {
+        Ok(code) => code,
+        Err(_) => ExitCode::from(1),
+    }
 }

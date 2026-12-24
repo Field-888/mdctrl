@@ -1,43 +1,18 @@
-//! Help, version and argument errors of the binary and of the injectable entry point.
+//! Help, version, parsing, output, and exit codes of the CLI entry point.
 
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use mdctrl_cli::{CliEnv, CliIo, run};
+use serde_json::Value;
 
 const VERSION: &str = concat!("mdctrl ", env!("CARGO_PKG_VERSION"), "\n");
-const HELP: &str = concat!(
-    "mdctrl ",
-    env!("CARGO_PKG_VERSION"),
-    "\nUsage: mdctrl [--version] [--help]\n"
-);
-
-/// Arguments, standard output, standard error and success.
-type Case = (&'static [&'static str], &'static str, &'static str, bool);
-
-const CASES: &[Case] = &[
-    (&[], HELP, "", true),
-    (&["--help"], HELP, "", true),
-    (&["-h"], HELP, "", true),
-    (&["--version"], VERSION, "", true),
-    (&["-V"], VERSION, "", true),
-    (&["--bogus"], HELP, "unknown argument: --bogus\n", false),
-    // Commands must not look available before they are.
-    (&["init"], HELP, "unknown argument: init\n", false),
-    (&["open", "a.md"], HELP, "unknown argument: open\n", false),
-    (
-        &["search", "全文"],
-        HELP,
-        "unknown argument: search\n",
-        false,
-    ),
-    (&["find", "a"], HELP, "unknown argument: find\n", false),
-    (&["status"], HELP, "unknown argument: status\n", false),
-];
 
 #[derive(Clone, Default)]
 struct Buffer(Rc<RefCell<Vec<u8>>>);
@@ -70,55 +45,241 @@ impl Write for Failing {
     }
 }
 
-fn cli_io(out: impl Write + 'static, err: impl Write + 'static) -> CliIo {
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("mdctrl-cli-test-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn cli_io(out: impl Write + 'static, err: impl Write + 'static, cwd: &Path) -> CliIo {
     CliIo {
         out: Box::new(out),
         err: Box::new(err),
-        cwd: PathBuf::from("."),
+        cwd: cwd.to_path_buf(),
         env: CliEnv::default(),
-        interrupt: Default::default(),
+        interrupt: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+fn run_entry(args: &[&str], cwd: &Path) -> (String, String, ExitCode) {
+    let (stdout, stderr) = (Buffer::default(), Buffer::default());
+    let mut io = cli_io(stdout.clone(), stderr.clone(), cwd);
+    let code = run(args.iter().map(OsString::from), &mut io);
+    (stdout.text(), stderr.text(), code)
+}
+
+fn run_binary(args: &[&str], cwd: &Path) -> (String, String, Option<i32>) {
+    let output = Command::new(env!("CARGO_BIN_EXE_mdctrl"))
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap();
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+        output.status.code(),
+    )
+}
+
+#[test]
+fn help_and_version_are_available_without_a_server() {
+    let cwd = TempDir::new("help");
+    for args in [&[][..], &["--help"][..], &["-h"][..]] {
+        let (stdout, stderr, code) = run_entry(args, cwd.path());
+        assert_eq!(code, ExitCode::SUCCESS, "{args:?}");
+        assert!(stderr.is_empty(), "{args:?}");
+        assert!(stdout.starts_with(&format!("mdctrl {}\n", env!("CARGO_PKG_VERSION"))));
+        assert!(stdout.contains("target branch: mvp/1-reading-search"));
+        assert!(stdout.contains("Commands:\n  init"));
+        assert!(stdout.contains("  search"));
+        assert!(stdout.contains("  status"));
+    }
+    for args in [&["--version"][..], &["-V"][..]] {
+        let (stdout, stderr, code) = run_entry(args, cwd.path());
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(stdout, VERSION);
+        assert!(stderr.is_empty());
+    }
+    let (stdout, stderr, code) = run_entry(&["search", "--help"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    assert!(stdout.contains("Usage: mdctrl search <query>"));
+    assert!(stdout.contains("`--path docs/` matches only"));
+    let (stdout, _, _) = run_entry(&["open", "--help"], cwd.path());
+    assert!(stdout.contains("--pane <pane>      nav | document | context"));
+    assert!(stdout.contains("--json is not allowed"));
+}
+
+#[test]
+fn usage_errors_exit_two_and_never_write_a_json_envelope() {
+    let cwd = TempDir::new("usage");
+    for (args, needle) in [
+        (&["--bogus"][..], "unknown option: --bogus"),
+        (&["bogus"][..], "unknown command: bogus"),
+        (&["--workspace"][..], "missing value for --workspace"),
+        (&["search"][..], "missing <query>"),
+        (&["search", "q", "--limit", "0"][..], "positive integer"),
+        (
+            &["open", "a.md", "--json"][..],
+            "--json cannot be used with open",
+        ),
+        (&["--json", "--json-stream"][..], "--json and --json-stream"),
+        (
+            &["search", "q", "--json-stream"][..],
+            "--json-stream is not supported",
+        ),
+        (&["open", "a.md", "--pane", "side"][..], "invalid --pane"),
+        (&["init", "extra"][..], "unexpected argument"),
+        (&["--json", "--bogus"][..], "unknown option: --bogus"),
+    ] {
+        let (stdout, stderr, code) = run_entry(args, cwd.path());
+        assert_eq!(code, ExitCode::from(2), "{args:?}");
+        assert!(stdout.is_empty(), "{args:?}: {stdout:?}");
+        assert!(stderr.starts_with("error: "), "{args:?}: {stderr:?}");
+        assert!(stderr.contains(needle), "{args:?}: {stderr:?}");
+        assert!(stderr.contains("Run 'mdctrl --help' for usage."));
     }
 }
 
 #[test]
-fn the_binary_keeps_its_output_and_exit_codes() {
-    for (args, out, err, success) in CASES {
-        let output = Command::new(env!("CARGO_BIN_EXE_mdctrl"))
-            .args(*args)
-            .output()
-            .unwrap();
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), *out, "{args:?}");
-        assert_eq!(String::from_utf8(output.stderr).unwrap(), *err, "{args:?}");
-        assert_eq!(output.status.code(), Some(i32::from(!success)), "{args:?}");
+fn lexical_path_errors_use_exit_three_and_keep_json_envelopes() {
+    let cwd = TempDir::new("path");
+    let (stdout, stderr, code) = run_entry(&["open", "/abs.md"], cwd.path());
+    assert_eq!(code, ExitCode::from(3));
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("error[path.rejected]:"));
+
+    for args in [
+        &["search", "q", "--path", "../docs", "--json"][..],
+        &["find", "p", "--path", "/docs", "--json"][..],
+        &["search", "q", "--path", "docs//a", "--json"][..],
+    ] {
+        let (stdout, stderr, code) = run_entry(args, cwd.path());
+        assert_eq!(code, ExitCode::from(3), "{args:?}");
+        assert!(stderr.is_empty(), "{args:?}");
+        assert_eq!(stdout.lines().count(), 1, "{args:?}");
+        let envelope: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(envelope["schema_version"], 1);
+        assert_eq!(envelope["command"], args[0]);
+        assert_eq!(envelope["ok"], false);
+        assert!(envelope["data"].is_null());
+        assert_eq!(envelope["error"]["code"], "path.rejected");
+        assert_eq!(envelope["warnings"], serde_json::json!([]));
     }
 }
 
 #[test]
-fn the_entry_point_uses_only_the_given_streams() {
-    for (args, out, err, success) in CASES {
-        let (stdout, stderr) = (Buffer::default(), Buffer::default());
-        let code = run(
-            args.iter().map(OsString::from),
-            &mut cli_io(stdout.clone(), stderr.clone()),
+fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise() {
+    let cwd = TempDir::new("failure");
+    for args in [
+        &["init", "--json"][..],
+        &["status", "--json"][..],
+        &["search", "q", "--json", "--path", "./docs/"][..],
+    ] {
+        let (stdout, stderr, code) = run_entry(args, cwd.path());
+        assert_eq!(code, ExitCode::FAILURE, "{args:?}");
+        assert!(stderr.is_empty(), "{args:?}: {stderr:?}");
+        assert_eq!(stdout.lines().count(), 1, "{args:?}");
+        let envelope: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(envelope["schema_version"], 1);
+        assert_eq!(envelope["command"], args[0]);
+        assert_eq!(envelope["ok"], false);
+        assert!(envelope["data"].is_null());
+        assert_eq!(envelope["error"]["code"], "internal");
+        assert!(
+            envelope["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty())
         );
-        assert_eq!(
-            (stdout.text().as_str(), stderr.text().as_str()),
-            (*out, *err)
+        assert_eq!(envelope["warnings"], serde_json::json!([]));
+    }
+
+    for args in [&["init"][..], &["status"][..], &["search", "q"][..]] {
+        let (stdout, stderr, code) = run_entry(args, cwd.path());
+        assert_eq!(code, ExitCode::FAILURE, "{args:?}");
+        assert!(stdout.is_empty(), "{args:?}");
+        assert!(
+            stderr.starts_with("error[internal]: "),
+            "{args:?}: {stderr:?}"
         );
-        let expected = if *success {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
+    }
+
+    let (stdout, stderr, code) = run_entry(&["search", "q", "--json", "--verbose"], cwd.path());
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(stderr.contains("verbose: search query_bytes=1 limit=20"));
+    assert!(serde_json::from_str::<Value>(&stdout).is_ok());
+}
+
+#[test]
+fn interruption_exits_130() {
+    let cwd = TempDir::new("interrupt");
+    let (stdout, stderr) = (Buffer::default(), Buffer::default());
+    let mut io = cli_io(stdout.clone(), stderr.clone(), cwd.path());
+    io.interrupt = Arc::new(AtomicBool::new(true));
+    let code = run([OsString::from("status")], &mut io);
+    assert_eq!(code, ExitCode::from(130));
+    assert!(stdout.text().is_empty());
+    assert!(stderr.text().contains("error[runtime.cancelled]:"));
+}
+
+#[test]
+fn binary_and_entry_point_agree_on_representative_commands() {
+    let cwd = TempDir::new("parity");
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["--bogus"][..],
+        &["search", "--help"][..],
+        &["open", "a.md", "--json"][..],
+        &["init", "--json"][..],
+        &["status", "--json"][..],
+        &["search", "q", "--path", "/docs", "--json"][..],
+    ] {
+        let (entry_out, entry_err, entry_code) = run_entry(args, cwd.path());
+        let (binary_out, binary_err, binary_code) = run_binary(args, cwd.path());
+        assert_eq!(binary_out, entry_out, "{args:?}");
+        assert_eq!(binary_err, entry_err, "{args:?}");
+        let entry_code = match entry_code {
+            code if code == ExitCode::SUCCESS => Some(0),
+            code if code == ExitCode::FAILURE => Some(1),
+            code if code == ExitCode::from(2) => Some(2),
+            code if code == ExitCode::from(3) => Some(3),
+            _ => None,
         };
-        assert_eq!(code, expected, "{args:?}");
+        assert_eq!(binary_code, entry_code, "{args:?}");
     }
 }
 
 #[test]
 fn a_closed_pipe_is_not_a_failure_but_other_write_errors_are() {
+    let cwd = TempDir::new("pipe");
     let version = || [OsString::from("--version")];
-    let mut closed = cli_io(Failing(io::ErrorKind::BrokenPipe), Buffer::default());
+    let mut closed = cli_io(
+        Failing(io::ErrorKind::BrokenPipe),
+        Buffer::default(),
+        cwd.path(),
+    );
     assert_eq!(run(version(), &mut closed), ExitCode::SUCCESS);
-    let mut full = cli_io(Failing(io::ErrorKind::StorageFull), Buffer::default());
+    let mut full = cli_io(
+        Failing(io::ErrorKind::StorageFull),
+        Buffer::default(),
+        cwd.path(),
+    );
     assert_eq!(run(version(), &mut full), ExitCode::FAILURE);
 }

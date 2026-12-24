@@ -68,10 +68,6 @@ impl EmbeddedClientAdapter {
     }
 
     /// Sends a request and waits for its reply, at most until `deadline`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by commands, clients task 4")
-    )]
     pub(crate) fn wait<P: Primitive>(
         &mut self,
         request: P::Request,
