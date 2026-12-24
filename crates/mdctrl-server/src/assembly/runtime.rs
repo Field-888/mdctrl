@@ -3,6 +3,9 @@
 //! It never waits for another thread while it serves. Requests that need time are kept in a table
 //! and answered when a query thread reports, a document becomes stable, the deadline passes or
 //! the client gives up, whichever comes first. Later results of the same request are dropped.
+//!
+//! No query is answered with a result after its deadline, wherever the time was spent. A job that
+//! was started is different: its request succeeds, because a timeout means that nothing runs.
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -92,6 +95,10 @@ struct Waiting {
 }
 
 impl Pending {
+    fn is_expired(&self, now: Instant) -> bool {
+        self.message.context.deadline <= now
+    }
+
     fn finish(self, reply: Reply<Value>) {
         // Stops a task that is still running for this request.
         self.cancel.cancel();
@@ -196,10 +203,12 @@ impl Runtime {
             self.command(command);
         }
         self.bus.flush_events();
+        // Requests that are too late do not go on.
+        self.expire();
         for ready in self.links.signals.take() {
             self.resume_waiting(&ready);
         }
-        self.expire(now);
+        self.expire();
         for problem in self.bus.take_diagnostics() {
             self.log
                 .error(&format!("event {}: {}", problem.topic, problem.message));
@@ -241,6 +250,13 @@ impl Runtime {
         } else {
             route.call(bus, &mut message, encoder.clone())
         };
+        if route.is_read_only() && message.context.deadline <= self.clock.instant() {
+            if let Err(report) = result {
+                // Writes the cause of an internal error to the log.
+                encoder.failure(report);
+            }
+            return message.complete(ServerError::Timeout.into());
+        }
         let (task, waiting) = match result {
             Err(report) => return message.complete(encoder.failure(report)),
             Ok(Dispatched::Reply(reply)) => {
@@ -287,6 +303,7 @@ impl Runtime {
                 ticket,
                 task,
                 context: QueryContext {
+                    clock: Arc::clone(&self.clock),
                     deadline: pending.message.context.deadline,
                     cancel: pending.cancel.clone(),
                 },
@@ -325,9 +342,15 @@ impl Runtime {
         }
     }
 
-    /// Answers a request, unless it was answered before.
+    /// Answers a request, unless it was answered before. The result may have waited in the queue
+    /// until the deadline had passed.
     fn finish(&mut self, ticket: u64, reply: Reply<Value>) {
         if let Some(pending) = self.state.pending.remove(&ticket) {
+            let reply = if pending.is_expired(self.clock.instant()) {
+                ServerError::Timeout.into()
+            } else {
+                reply
+            };
             pending.finish(reply);
         }
     }
@@ -341,10 +364,9 @@ impl Runtime {
         });
     }
 
-    fn expire(&mut self, now: Instant) {
-        self.end_where(ServerError::Timeout, |pending| {
-            pending.message.context.deadline <= now
-        });
+    fn expire(&mut self) {
+        let now = self.clock.instant();
+        self.end_where(ServerError::Timeout, |pending| pending.is_expired(now));
     }
 
     fn end_where(&mut self, error: ServerError, matches: impl Fn(&Pending) -> bool) {

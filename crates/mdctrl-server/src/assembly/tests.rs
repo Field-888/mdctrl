@@ -652,6 +652,186 @@ fn late_results_of_a_running_task_are_dropped() {
     assert!(saw_cancel.load(Ordering::SeqCst));
 }
 
+type OutlineResult = Result<QueryOutput<DocumentOutline>, ErrorReport>;
+
+/// Harness with `document.outline` only, answered by `handler`. The handler can move the clock.
+fn outline_harness(handler: impl Fn(&ManualClock) -> OutlineResult + 'static) -> Harness {
+    let mut catalog = PrimitiveRegistry::new();
+    let descriptor = DocumentOutlinePrimitive::descriptor().clone();
+    catalog.register(descriptor).unwrap();
+    let clock = Rc::new(std::cell::OnceCell::<Arc<ManualClock>>::new());
+    let used = Rc::clone(&clock);
+    let service = ServiceSpec::new("document", |scope| {
+        scope.query::<DocumentOutlinePrimitive>(move |_| handler(used.get().unwrap()))
+    })
+    .query::<DocumentOutlinePrimitive>();
+    let harness = Harness::with_catalog(vec![service], &catalog, 1 << 20);
+    clock.set(Arc::clone(&harness.clock)).ok().unwrap();
+    harness
+}
+
+/// More than the time limit of every request here.
+const TOO_LONG: Duration = Duration::from_secs(31);
+
+#[test]
+fn an_answer_after_the_deadline_is_a_timeout() {
+    // The handler itself takes too long, whatever it returns.
+    let outputs: [fn() -> OutlineResult; 4] = [
+        || Ok(QueryOutput::Ready(outline().into())),
+        || Err(ErrorReport::new(WorkspaceError::NotInitialized)),
+        || {
+            Ok(QueryOutput::Run(Box::new(|_| {
+                panic!("the task must not run")
+            })))
+        },
+        || {
+            Ok(QueryOutput::WaitForPath {
+                path: path("a.md"),
+                need_model: false,
+                resume: Box::new(|_| panic!("the query must not go on")),
+            })
+        },
+    ];
+    for output in outputs {
+        let mut harness = outline_harness(move |clock| {
+            clock.advance(TOO_LONG);
+            output()
+        });
+        let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+        harness.step();
+        let replies = replies.take();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(code(&replies[0]), "runtime.timeout");
+        assert_eq!(harness.runtime.pending(), 0);
+        let log = harness.log.lock().unwrap();
+        assert!(log.iter().all(|line| !line.contains("panicked")), "{log:?}");
+    }
+}
+
+#[test]
+fn a_result_that_waits_in_the_queue_beyond_the_deadline_is_a_timeout() {
+    let task = |_: &ManualClock| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
+    let mut harness = outline_harness(task);
+    let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+    harness.step();
+    let done = harness.inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+    harness.clock.advance(TOO_LONG);
+    harness.runtime.handle(done);
+    harness.runtime.advance();
+    let replies = replies.take();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(code(&replies[0]), "runtime.timeout");
+}
+
+#[test]
+fn a_document_that_becomes_ready_after_the_deadline_resumes_nothing() {
+    let wait = |_: &ManualClock| {
+        Ok(QueryOutput::WaitForPath {
+            path: path("a.md"),
+            need_model: false,
+            resume: Box::new(|_| panic!("the query must not go on")),
+        })
+    };
+    let mut harness = outline_harness(wait);
+    let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+    harness.step();
+    harness.runtime.links.signals.send(PathReady {
+        path: path("a.md"),
+        is_model_settled: true,
+    });
+    harness.clock.advance(TOO_LONG);
+    harness.step();
+    let replies = replies.take();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(code(&replies[0]), "runtime.timeout");
+    let log = harness.log.lock().unwrap();
+    assert!(log.iter().all(|line| !line.contains("panicked")), "{log:?}");
+}
+
+/// Tasks measure the same time as the dispatcher.
+#[test]
+fn a_running_task_notices_the_deadline_before_the_dispatcher_does() {
+    let (release, gate) = channel::<()>();
+    let gate = Arc::new(std::sync::Mutex::new(gate));
+    let mut harness = outline_harness(move |_| {
+        let gate = Arc::clone(&gate);
+        Ok(QueryOutput::Run(Box::new(move |context| {
+            context.check()?;
+            gate.lock().unwrap().recv().unwrap();
+            context.check()?;
+            panic!("the task must stop")
+        })))
+    });
+    let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+    harness.step();
+    harness.clock.advance(TOO_LONG);
+    release.send(()).unwrap();
+    let done = harness.inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+    let CoreMessage::Worker(WorkerMessage::QueryDone { reply, .. }) = &done else {
+        panic!("the task reports its end");
+    };
+    assert_eq!(code(reply), "runtime.timeout");
+    harness.runtime.handle(done);
+    assert_eq!(code(&replies.take()[0]), "runtime.timeout");
+}
+
+#[test]
+fn the_first_of_cancellation_and_result_decides() {
+    for is_cancelled_first in [true, false] {
+        let task = |_: &ManualClock| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
+        let mut harness = outline_harness(task);
+        let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+        harness.step();
+        let done = harness.inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+        let cancel = CoreMessage::CancelRequest {
+            session_id: SessionId::new("s-1").unwrap(),
+            request_id: "r-1".parse().unwrap(),
+        };
+        let messages = if is_cancelled_first {
+            [cancel, done]
+        } else {
+            [done, cancel]
+        };
+        for message in messages {
+            harness.runtime.handle(message);
+        }
+        harness.runtime.advance();
+        let replies = replies.take();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].is_ok(), !is_cancelled_first);
+        assert_eq!(harness.runtime.pending(), 0);
+    }
+}
+
+/// The job runs, so a timeout would be wrong. See the promise in the design of deadlines.
+#[test]
+fn a_job_that_was_accepted_slowly_is_still_accepted() {
+    let mut catalog = PrimitiveRegistry::new();
+    let descriptor = IndexRebuildPrimitive::descriptor().clone();
+    catalog.register(descriptor).unwrap();
+    let clock = Rc::new(std::cell::OnceCell::<Arc<ManualClock>>::new());
+    let used = Rc::clone(&clock);
+    let service = ServiceSpec::new("index", |scope| {
+        scope.job::<IndexRebuildPrimitive>(move |job| {
+            used.get().unwrap().advance(TOO_LONG);
+            Ok(Accepted {
+                job_id: job.ticket.job_id,
+            })
+        })
+    })
+    .job::<IndexRebuildPrimitive>();
+    let mut harness = Harness::with_catalog(vec![service], &catalog, 1 << 20);
+    clock.set(Arc::clone(&harness.clock)).ok().unwrap();
+    let context = DispatchContext {
+        job: Some(ticket("job-1")),
+        ..harness.context("r-1")
+    };
+    let request = wire_request::<IndexRebuildPrimitive>("r-1", Default::default());
+    let replies = harness.send_with(request, context);
+    harness.step();
+    assert!(replies.take()[0].is_ok());
+}
+
 fn ticket(id: &str) -> JobTicket {
     JobTicket {
         job_id: JobId::new(id).unwrap(),

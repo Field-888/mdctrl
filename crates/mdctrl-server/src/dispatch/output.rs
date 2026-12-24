@@ -3,6 +3,7 @@
 //! Handlers run on the dispatcher thread and must not wait. A handler that needs time returns a
 //! task for the query threads, or names the document it has to wait for.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use mdctrl_core::ErrorReport;
@@ -10,6 +11,7 @@ use mdctrl_protocol::{DocumentPath, Principal, RequestId, SessionId, Warning};
 
 use super::context::CancelToken;
 use super::error::ServerError;
+use crate::util::Clock;
 
 /// Successful result with the warnings that belong to it.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +73,8 @@ pub(crate) struct RequestScope {
 
 /// Lets a running task notice that nobody waits for its result.
 pub(crate) struct QueryContext {
+    /// Measures the deadline, like the dispatcher does.
+    pub clock: Arc<dyn Clock>,
     pub deadline: Instant,
     pub cancel: CancelToken,
 }
@@ -81,7 +85,7 @@ impl QueryContext {
         if self.cancel.is_cancelled() {
             return Err(ErrorReport::new(ServerError::Cancelled));
         }
-        if Instant::now() >= self.deadline {
+        if self.clock.instant() >= self.deadline {
             return Err(ErrorReport::new(ServerError::Timeout));
         }
         Ok(())
