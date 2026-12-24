@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
@@ -16,6 +15,7 @@ use mdctrl_protocol::{CoverageReason, DocumentPath};
 use super::fs::FsMetadata;
 use super::path::{Listings, Presence, WorkspaceHandle};
 use super::rules::{Refused, RefusedEntries, gap_reason};
+use crate::assembly::report_end;
 use crate::dispatch::{CancelToken, CommandBody, WorkerInbox, WorkerMessage};
 use crate::logging::Log;
 
@@ -139,19 +139,16 @@ impl ScanTask {
                     let batch = Box::new(ScanBatch { scan_id, entries });
                     !cancel.is_cancelled() && inbox.send(WorkerMessage::Command(batch))
                 };
-                let walk = || enumerate(&workspace, log, &mut send);
-                let coverage = catch_unwind(AssertUnwindSafe(walk)).unwrap_or_else(|_| {
-                    log.error("a scan panicked");
-                    Some(Coverage {
-                        is_root_lost: !workspace.is_root_available(),
+                let finished = |coverage| ScanFinished { scan_id, coverage };
+                let work = || enumerate(&workspace, log, &mut send).map(finished);
+                // Nothing is known about the root then, which `is_aborted` includes.
+                let failed = || {
+                    finished(Coverage {
                         is_aborted: true,
                         ..Coverage::default()
                     })
-                });
-                if let Some(coverage) = coverage {
-                    let finished = Box::new(ScanFinished { scan_id, coverage });
-                    inbox.send(WorkerMessage::Command(finished));
-                }
+                };
+                report_end(inbox, log, work, failed);
             }
             Self::Confirm {
                 scan_id,
@@ -159,23 +156,25 @@ impl ScanTask {
                 cancel,
                 paths,
             } => {
-                let search = || confirm(&workspace, paths.clone(), &cancel);
-                let (results, is_aborted) = match catch_unwind(AssertUnwindSafe(search)) {
-                    Ok(Some(results)) => (results, false),
-                    Ok(None) => return,
-                    Err(_) => {
-                        log.error("the search for missing documents panicked");
-                        let unknown = paths.into_iter().map(|path| (path, Absence::Unknown));
-                        (unknown.collect(), true)
+                let work = || {
+                    let results = confirm(&workspace, paths.clone(), &cancel)?;
+                    Some(ScanConfirmed {
+                        scan_id,
+                        results,
+                        is_root_lost: !workspace.is_root_available(),
+                        is_aborted: false,
+                    })
+                };
+                let failed = || {
+                    let unknown = paths.iter().map(|path| (path.clone(), Absence::Unknown));
+                    ScanConfirmed {
+                        scan_id,
+                        results: unknown.collect(),
+                        is_root_lost: false,
+                        is_aborted: true,
                     }
                 };
-                let confirmed = Box::new(ScanConfirmed {
-                    scan_id,
-                    results,
-                    is_root_lost: !workspace.is_root_available(),
-                    is_aborted,
-                });
-                inbox.send(WorkerMessage::Command(confirmed));
+                report_end(inbox, log, work, failed);
             }
         }
     }

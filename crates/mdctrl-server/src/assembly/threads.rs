@@ -5,6 +5,7 @@
 //! with the dispatcher until the thread reports that it has finished something.
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -13,7 +14,8 @@ use std::time::Instant;
 
 use mdctrl_core::ErrorReport;
 
-use crate::dispatch::{WorkerInbox, WorkerMessage, internal};
+use crate::dispatch::{InternalCommand, WorkerInbox, WorkerMessage, internal};
+use crate::logging::Log;
 
 /// Capacity of the dispatcher queue.
 pub(crate) const CORE_CAPACITY: usize = 1024;
@@ -167,8 +169,8 @@ impl Threads {
 ///
 /// Owned by the dispatcher. Dropping the pool ends its threads after their current task.
 ///
-/// `work` must report the end of every task, also after a panic. A panic that leaves `work` ends
-/// the thread, which the dispatcher logs.
+/// `work` must report the end of every task, also after a panic. Use [`report_end`] for that. A
+/// thread never ends because of a task, so tasks in the queue are never lost while the pool exists.
 pub(crate) struct WorkerPool<T> {
     sender: SyncSender<T>,
     backlog: VecDeque<T>,
@@ -190,7 +192,7 @@ impl<T: Send + 'static> WorkerPool<T> {
             let (receiver, work) = (Arc::clone(&receiver), Arc::clone(&work));
             threads.spawn_worker(&format!("{name}-{number}"), inbox.clone(), move |inbox| {
                 while let Some(task) = next_task(&receiver) {
-                    work(task, inbox);
+                    let _ = catch_unwind(AssertUnwindSafe(|| work(task, inbox)));
                 }
             })?;
         }
@@ -215,8 +217,7 @@ impl<T: Send + 'static> WorkerPool<T> {
                     self.backlog.push_front(task);
                     return;
                 }
-                // Nobody will ever take a task again, so keeping them would only use memory. The
-                // end of the threads was logged.
+                // Only a pool without threads gets here. Keeping tasks would only use memory.
                 Err(TrySendError::Disconnected(_)) => {
                     self.backlog.clear();
                     return;
@@ -233,6 +234,28 @@ impl<T: Send + 'static> WorkerPool<T> {
     #[cfg(test)]
     pub(crate) fn backlog(&self) -> usize {
         self.backlog.len()
+    }
+}
+
+/// Does the work of one task and reports its end exactly once, also after a panic.
+///
+/// Everything that can fail belongs into `work`, such as another look at the file system. `failed`
+/// describes the end after a panic and uses only what is in memory, because whatever made the work
+/// panic can do so again. `None` means that nobody waits for this task any more.
+pub(crate) fn report_end<M: InternalCommand + Send + 'static>(
+    inbox: &WorkerInbox,
+    log: &Log,
+    work: impl FnOnce() -> Option<M>,
+    failed: impl FnOnce() -> M,
+) {
+    let result = catch_unwind(AssertUnwindSafe(work));
+    let has_panicked = result.is_err();
+    if let Some(message) = result.unwrap_or_else(|_| Some(failed())) {
+        let name = message.name();
+        inbox.send(WorkerMessage::Command(Box::new(message)));
+        if has_panicked {
+            log.error(&format!("the work for {name} panicked"));
+        }
     }
 }
 

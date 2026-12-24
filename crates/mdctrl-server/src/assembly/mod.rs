@@ -23,4 +23,4 @@ pub(crate) use runtime::ServiceLinks;
 pub use shutdown::ServerHandle;
 pub(crate) use start::ServiceContext;
 pub use start::{init_workspace, start_embedded};
-pub(crate) use threads::WorkerPool;
+pub(crate) use threads::{WorkerPool, report_end};

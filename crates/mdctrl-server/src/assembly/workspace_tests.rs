@@ -807,6 +807,130 @@ fn a_panic_during_a_scan_ends_only_that_scan() {
     assert!(fixture.list().scan_complete);
 }
 
+/// File system that goes on panicking in some threads, whatever they ask for.
+struct Broken {
+    thread: &'static str,
+    /// First access that panics. Afterwards every access of the thread does.
+    starts_at: Option<Access>,
+    is_active: AtomicBool,
+    is_failing: AtomicBool,
+}
+
+impl Broken {
+    fn new(thread: &'static str, starts_at: Option<Access>, is_active: bool) -> Arc<Self> {
+        Arc::new(Self {
+            thread,
+            starts_at,
+            is_active: AtomicBool::new(is_active),
+            is_failing: AtomicBool::new(false),
+        })
+    }
+
+    fn set(&self, is_active: bool) {
+        self.is_failing.store(false, Ordering::SeqCst);
+        self.is_active.store(is_active, Ordering::SeqCst);
+    }
+
+    fn fs(self: &Arc<Self>) -> Arc<dyn Fs> {
+        let this = Arc::clone(self);
+        HookedFs::shared(move |access, _| {
+            let current = std::thread::current();
+            let is_thread = current
+                .name()
+                .is_some_and(|name| name.starts_with(this.thread));
+            if is_thread && this.is_active.load(Ordering::SeqCst) {
+                if this.starts_at.is_none_or(|starts_at| starts_at == access) {
+                    this.is_failing.store(true, Ordering::SeqCst);
+                }
+                assert!(
+                    !this.is_failing.load(Ordering::SeqCst),
+                    "a file system of the test goes on panicking"
+                );
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The report of a failed task must not depend on what made the task fail.
+#[test]
+fn a_scan_that_goes_on_panicking_still_ends() {
+    let broken = Broken::new("mdctrl-scan", None, true);
+    let directory = TempDir::new();
+    init(&directory);
+    directory.write("a.md", "text");
+    let mut fixture = Fixture::start_on(directory, broken.fs());
+    // The first scan, and more scans than there are threads.
+    for _ in 0..3 {
+        fixture.settle();
+        assert_eq!(fixture.status().scan_summary.state, ScanState::Error);
+        assert!(!fixture.list().scan_complete);
+        fixture.links.follow_ups.push(Reconcile);
+    }
+    fixture.settle();
+    broken.set(false);
+    fixture.reconcile();
+    assert_eq!(fixture.find("a.md").state, DocumentState::Present);
+    assert!(fixture.list().scan_complete);
+
+    // Documents that are known by now do not count as deleted.
+    broken.set(true);
+    fixture.reconcile();
+    assert_eq!(fixture.find("a.md").state, DocumentState::Unknown);
+    assert_eq!(fixture.status().scan_summary.state, ScanState::Error);
+    broken.set(false);
+    fixture.reconcile();
+    assert_eq!(fixture.find("a.md").state, DocumentState::Present);
+    assert_eq!(fixture.status().scan_summary.state, ScanState::Ready);
+}
+
+#[test]
+fn a_search_for_missing_documents_that_panics_deletes_nothing() {
+    // The walk does not list directories through the replaced file system, but the search does.
+    let broken = Broken::new("mdctrl-scan", Some(Access::ReadDir), false);
+    let directory = TempDir::new();
+    init(&directory);
+    directory.write("a.md", "text");
+    directory.write("b.md", "text");
+    let mut fixture = Fixture::start_on(directory, broken.fs());
+    fixture.settle();
+    broken.set(true);
+    std::fs::remove_file(fixture.path("a.md")).unwrap();
+    fixture.reconcile();
+    assert_eq!(fixture.find("a.md").state, DocumentState::Unknown);
+    assert_eq!(fixture.find("b.md").state, DocumentState::Present);
+    assert_eq!(fixture.status().scan_summary.state, ScanState::Error);
+    broken.set(false);
+    fixture.reconcile();
+    assert_eq!(fixture.names(), ["b.md"]);
+    assert!(fixture.list().scan_complete);
+}
+
+#[test]
+fn reads_that_go_on_panicking_still_end_and_return_their_space() {
+    let broken = Broken::new("mdctrl-io", None, true);
+    let directory = TempDir::new();
+    init(&directory);
+    // More than all threads can read, and more bytes than may be read at the same time.
+    let names: Vec<_> = (0..12).map(|number| format!("{number:02}.md")).collect();
+    for name in &names {
+        directory.write(name, "x".repeat(6 << 20));
+    }
+    let mut fixture = Fixture::start_on(directory, broken.fs());
+    fixture.settle();
+    assert_eq!(fixture.names(), names);
+    for name in &names {
+        assert_eq!(fixture.find(name).state, DocumentState::Unknown);
+    }
+    assert!(fixture.state.borrow().is_idle());
+    broken.set(false);
+    fixture.reconcile();
+    for name in &names {
+        assert_eq!(fixture.find(name).state, DocumentState::Present);
+    }
+    assert!(fixture.list().scan_complete);
+}
+
 /// The space for a read comes from the walk, but the file has grown since then.
 #[test]
 fn a_document_that_grows_before_its_read_is_read_completely() {
@@ -934,6 +1058,28 @@ fn startup_and_requests_do_not_wait_for_the_first_scan() {
     wait_until(|| list().scan_complete);
     assert_eq!(names(&list()), ["a.md", "b.md"]);
     handle.shutdown().unwrap();
+}
+
+/// Panics in both kinds of threads neither end them nor hold up the end of the server.
+#[test]
+fn a_server_whose_threads_panicked_shuts_down() {
+    for thread in ["mdctrl-scan", "mdctrl-io"] {
+        let broken = Broken::new(thread, None, true);
+        let prepared = Prepared::new(broken.fs());
+        let options = prepared.options(StartupMode::Full);
+        let (mut handle, _client) =
+            start_with(&prepared.host, &options, catalog(), build_services).unwrap();
+        let core = handle.running_mut().unwrap().core.clone();
+        wait_until(|| {
+            let reply = request::<WorkspaceStatusPrimitive>(&core, WorkspaceStatusRequest {});
+            let status = value::<WorkspaceStatusPrimitive>(&reply);
+            status.scan_summary.state != ScanState::Scanning
+        });
+        let began = std::time::Instant::now();
+        // Succeeds only if every thread ended regularly.
+        handle.shutdown().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(10));
+    }
 }
 
 /// Content of every file except the lock and the server file, which any server writes.

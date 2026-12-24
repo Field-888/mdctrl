@@ -28,7 +28,7 @@ use super::runtime::{QueryJob, Runtime, RuntimeState, ServiceLinks};
 use super::shutdown::ServerHandle;
 use super::start::{ServiceContext, start_with};
 use super::subscriptions::{EventOutlet, FollowUpQueue, PathSignals, TimerQueue};
-use super::threads::{Threads, WorkerPool};
+use super::threads::{Threads, WorkerPool, report_end};
 use crate::dispatch::testing::{Recorder, context, wire_request};
 use crate::dispatch::{
     Answer, CancelToken, CommandBody, CoreMessage, DispatchContext, JobTicket, PathReady,
@@ -1007,26 +1007,66 @@ fn a_full_worker_queue_never_blocks_and_keeps_the_order() {
     assert_eq!(results, expected);
 }
 
-/// Without its threads a pool can only drop tasks. Keeping them would use more and more memory.
+/// Without threads a pool can only drop tasks. Keeping them would use more and more memory.
 #[test]
 fn a_pool_without_threads_keeps_no_tasks() {
+    let (core, _inbox) = ServerCore::new(crate::dispatch::testing::TestCore::setup(
+        StartupMode::Full,
+        16,
+    ));
+    let work = |_: u32, _: &WorkerInbox| {};
+    let threads = Threads::default();
+    let mut pool = WorkerPool::start(&threads, "test", 0, 1, &core.worker_inbox(), work).unwrap();
+    (0..100).for_each(|task| pool.submit(task));
+    assert_eq!(pool.backlog(), 0);
+}
+
+/// If the thread ended, the tasks in its queue would be lost and nobody would be told.
+#[test]
+fn a_task_that_panics_does_not_end_its_thread() {
     let (core, inbox) = ServerCore::new(crate::dispatch::testing::TestCore::setup(
         StartupMode::Full,
         16,
     ));
     let threads = Threads::default();
-    let work = |_: u32, _: &WorkerInbox| panic!("a worker of the test panics");
-    let mut pool = WorkerPool::start(&threads, "test", 1, 1, &core.worker_inbox(), work).unwrap();
-    pool.submit(0);
-    let stopped = inbox.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(matches!(
-        stopped,
-        CoreMessage::Worker(WorkerMessage::Stopped)
-    ));
+    let work = |task: u32, inbox: &WorkerInbox| {
+        assert!(task % 2 == 1, "a task of the test panics");
+        inbox.send(WorkerMessage::Command(Box::new(Observe(task))));
+    };
+    let mut pool = WorkerPool::start(&threads, "test", 1, 8, &core.worker_inbox(), work).unwrap();
+    (0..8).for_each(|task| pool.submit(task));
+    for _ in 0..4 {
+        let message = inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(
+            message,
+            CoreMessage::Worker(WorkerMessage::Command(_))
+        ));
+    }
+    drop(pool);
     let outcome = threads.wait(Instant::now() + Duration::from_secs(10));
-    assert_eq!(outcome.panicked, ["test-1"]);
-    (1..100).for_each(|task| pool.submit(task));
-    assert_eq!(pool.backlog(), 0);
+    assert_eq!(outcome, Default::default());
+}
+
+/// The report reaches the dispatcher once, whether the work succeeds or panics. A task that gave up
+/// reports nothing.
+#[test]
+fn the_end_of_a_task_is_reported_exactly_once() {
+    let (core, inbox) = ServerCore::new(crate::dispatch::testing::TestCore::setup(
+        StartupMode::Full,
+        16,
+    ));
+    type Work = fn() -> Option<Observe>;
+    let works: [(Work, usize, usize); 3] = [
+        (|| Some(Observe(1)), 1, 0),
+        (|| None, 0, 0),
+        (|| panic!("the work of the test panics"), 1, 1),
+    ];
+    for (work, reports, logged) in works {
+        let (log, messages) = Log::recording();
+        report_end(&core.worker_inbox(), &log, work, || Observe(2));
+        assert_eq!(inbox.try_iter().count(), reports);
+        assert_eq!(messages.lock().unwrap().len(), logged);
+    }
 }
 
 struct Touch;

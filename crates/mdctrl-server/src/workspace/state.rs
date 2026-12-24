@@ -5,7 +5,6 @@
 //! are read. The scan is complete when every new document has its first observation.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +19,8 @@ use super::rules::ScanRules;
 use super::scan::{
     Absence, Coverage, FileStamp, ScanBatch, ScanConfirmed, ScanEntry, ScanFinished, ScanTask,
 };
-use crate::assembly::{ServiceContext, ServiceLinks, StartupMode, WorkerPool};
-use crate::dispatch::{CancelToken, CommandBody, WorkerMessage};
+use crate::assembly::{ServiceContext, ServiceLinks, StartupMode, WorkerPool, report_end};
+use crate::dispatch::{CancelToken, CommandBody};
 use crate::logging::Log;
 use crate::util::{Clock, to_timestamp};
 
@@ -219,22 +218,25 @@ impl WorkspaceState {
             MAX_READS,
             &context.inbox,
             move |task: ReadTask, inbox| {
-                let read = || task.workspace.read(&task.path, task.space, clock.as_ref());
-                // Without a report the document would count as being read for ever.
-                let (outcome, read_at) =
-                    catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| {
-                        log.error("reading a document panicked");
-                        let outcome = ReadOutcome::Unknown(CoverageReason::ReadFailed);
-                        (outcome, clock.now())
-                    });
-                let is_root_lost = matches!(outcome, ReadOutcome::Unknown(_))
-                    && !task.workspace.is_root_available();
-                inbox.send(WorkerMessage::Command(Box::new(ReadDone {
-                    path: task.path,
+                let done = |outcome, read_at, is_root_lost| ReadDone {
+                    path: task.path.clone(),
                     outcome,
                     read_at,
                     is_root_lost,
-                })));
+                };
+                let work = || {
+                    let workspace = &task.workspace;
+                    let (outcome, read_at) = workspace.read(&task.path, task.space, clock.as_ref());
+                    let is_root_lost = matches!(outcome, ReadOutcome::Unknown(_))
+                        && !workspace.is_root_available();
+                    Some(done(outcome, read_at, is_root_lost))
+                };
+                // Without a report the document would count as being read for ever.
+                let failed = || {
+                    let outcome = ReadOutcome::Unknown(CoverageReason::ReadFailed);
+                    done(outcome, clock.now(), false)
+                };
+                report_end(inbox, &log, work, failed);
             },
         )?;
         let mut state = Self {
@@ -593,7 +595,10 @@ impl WorkspaceState {
 
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        self.active.is_none() && self.reads.running.is_empty() && self.reads.waiting.is_empty()
+        let has_reads = !self.reads.running.is_empty() || !self.reads.waiting.is_empty();
+        // Space that is not returned would hold up later reads.
+        assert!(has_reads || self.reads.running_bytes == 0);
+        self.active.is_none() && !has_reads
     }
 }
 
