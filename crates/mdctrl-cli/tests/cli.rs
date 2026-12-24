@@ -188,7 +188,6 @@ fn lexical_path_errors_use_exit_three_and_keep_json_envelopes() {
 fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise() {
     let cwd = TempDir::new("failure");
     for args in [
-        &["init", "--json"][..],
         &["status", "--json"][..],
         &["search", "q", "--json", "--path", "./docs/"][..],
     ] {
@@ -210,7 +209,19 @@ fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise()
         assert_eq!(envelope["warnings"], serde_json::json!([]));
     }
 
-    for args in [&["init"][..], &["status"][..], &["search", "q"][..]] {
+    let missing = cwd.path().join("missing-workspace");
+    let missing = missing.to_str().unwrap();
+    let (stdout, stderr, code) = run_entry(&["init", "--json", "--workspace", missing], cwd.path());
+    assert_eq!(code, ExitCode::from(3));
+    assert!(stderr.is_empty());
+    assert_eq!(stdout.lines().count(), 1);
+    let envelope: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(envelope["command"], "init");
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], "workspace.not_found");
+    assert_eq!(envelope["warnings"], serde_json::json!([]));
+
+    for args in [&["status"][..], &["search", "q"][..]] {
         let (stdout, stderr, code) = run_entry(args, cwd.path());
         assert_eq!(code, ExitCode::FAILURE, "{args:?}");
         assert!(stdout.is_empty(), "{args:?}");
@@ -220,10 +231,54 @@ fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise()
         );
     }
 
+    let (stdout, stderr, code) = run_entry(&["init", "--workspace", missing], cwd.path());
+    assert_eq!(code, ExitCode::from(3));
+    assert!(stdout.is_empty());
+    assert!(stderr.starts_with("error[workspace.not_found]: "));
+
     let (stdout, stderr, code) = run_entry(&["search", "q", "--json", "--verbose"], cwd.path());
     assert_eq!(code, ExitCode::FAILURE);
     assert!(stderr.contains("verbose: search query_bytes=1 limit=20"));
     assert!(serde_json::from_str::<Value>(&stdout).is_ok());
+}
+
+#[test]
+fn init_creates_workspace_and_repeats_idempotently() {
+    let cwd = TempDir::new("init");
+    let (stdout, stderr, code) = run_entry(&["init", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    assert_eq!(stdout.lines().count(), 1);
+    let first: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(first["command"], "init");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["data"]["state"], "ready");
+    assert_eq!(first["data"]["schema_version"], 1);
+    let workspace_id = first["data"]["workspace_id"].as_str().unwrap();
+    assert!(workspace_id.starts_with("ws-"));
+    let created = first["data"]["created"].as_array().unwrap();
+    let skipped = first["data"]["skipped"].as_array().unwrap();
+    assert!(!created.is_empty());
+    assert!(created.iter().any(|item| item == "meta_file"));
+    assert!(skipped.iter().all(|item| !created.contains(item)));
+
+    let (stdout, stderr, code) = run_entry(&["init", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    let second: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(second["ok"], true);
+    assert_eq!(second["data"]["workspace_id"], workspace_id);
+    assert!(second["data"]["created"].as_array().unwrap().is_empty());
+    let skipped = second["data"]["skipped"].as_array().unwrap();
+    assert!(skipped.iter().any(|item| item == "meta_file"));
+    assert_ne!(first["data"]["created"], second["data"]["created"]);
+
+    let human = TempDir::new("init-human");
+    let (stdout, stderr, code) = run_entry(&["init"], human.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    assert!(stdout.starts_with("state: ready\n"));
+    assert!(stdout.contains("workspace_id: ws-"));
 }
 
 #[test]
@@ -241,6 +296,11 @@ fn interruption_exits_130() {
 #[test]
 fn binary_and_entry_point_agree_on_representative_commands() {
     let cwd = TempDir::new("parity");
+    // Initialize once so stateful commands compare the same workspace state.
+    let (stdout, stderr, code) = run_entry(&["init", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["ok"], true);
     for args in [
         &["--help"][..],
         &["--version"][..],
