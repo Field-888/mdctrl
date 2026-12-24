@@ -31,7 +31,7 @@ use super::subscriptions::{EventOutlet, FollowUpQueue, PathSignals, TimerQueue};
 use super::threads::{Threads, WorkerPool, report_end};
 use crate::dispatch::testing::{Recorder, context, wire_request};
 use crate::dispatch::{
-    Answer, CancelToken, CommandBody, CoreMessage, DispatchContext, JobTicket, PathReady,
+    Answer, CancelToken, CommandBody, CoreMessage, DispatchContext, Found, JobTicket, PathReady,
     QueryOutput, QueryTask, ServerCore, ServerEvent, WorkerInbox, WorkerMessage, internal,
     report_to_error_info,
 };
@@ -585,6 +585,7 @@ fn requests_are_answered_from_every_kind_of_output() {
     assert_eq!(harness.runtime.pending(), 2);
     let signal = |name, is_model_settled| PathReady {
         path: path(name),
+        found: Found::Missing,
         is_model_settled,
     };
     harness.runtime.links.signals.send(signal("a.md", false));
@@ -751,6 +752,7 @@ fn waiting_requests_end_by_cancellation_or_deadline() {
     assert_eq!(harness.runtime.pending(), 1);
     harness.runtime.links.signals.send(PathReady {
         path: path("a.md"),
+        found: Found::Missing,
         is_model_settled: true,
     });
     assert!(harness.wait_for(&waiting).is_ok());
@@ -884,6 +886,7 @@ fn a_document_that_becomes_ready_after_the_deadline_resumes_nothing() {
     harness.step();
     harness.runtime.links.signals.send(PathReady {
         path: path("a.md"),
+        found: Found::Missing,
         is_model_settled: true,
     });
     harness.clock.advance(TOO_LONG);
@@ -912,6 +915,7 @@ fn waiting_harness(resume: impl Fn(&ManualClock) -> Resumed + Clone + 'static) -
 fn announce(harness: &Harness) {
     harness.runtime.links.signals.send(PathReady {
         path: path("a.md"),
+        found: Found::Missing,
         is_model_settled: true,
     });
 }

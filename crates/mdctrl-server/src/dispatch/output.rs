@@ -8,10 +8,12 @@ use std::time::Instant;
 
 use mdctrl_core::ErrorReport;
 use mdctrl_protocol::{DocumentPath, Principal, RequestId, SessionId, Warning};
+use mdctrl_render::DocModel;
 
 use super::context::CancelToken;
 use super::error::ServerError;
 use crate::util::Clock;
+use crate::workspace::PublishedDocument;
 
 /// Successful result with the warnings that belong to it.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,11 +56,30 @@ pub(crate) type QueryTask<T> =
 pub(crate) type Resume<T> = Box<dyn FnOnce(PathReady) -> Result<QueryTask<T>, ErrorReport>>;
 
 /// News that a document has reached a stable state.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct PathReady {
     pub path: DocumentPath,
+    #[expect(dead_code, reason = "read by the document service, SV-05")]
+    pub found: Found,
     /// The model is loaded, or there is none to wait for, for example after a deletion.
     pub is_model_settled: bool,
+}
+
+/// What is known about a path.
+#[derive(Clone, Debug)]
+#[expect(dead_code, reason = "sent by the pipeline, SV-05")]
+pub(crate) enum Found {
+    /// Published document. The model belongs to its version.
+    Document {
+        document: Arc<PublishedDocument>,
+        model: Option<Arc<DocModel>>,
+    },
+    /// No document was ever seen there.
+    Missing,
+    /// It cannot be determined whether there is a document.
+    Unknown,
+    /// The path must not be accessed.
+    Rejected,
 }
 
 /// Who asked, as far as services need to know.

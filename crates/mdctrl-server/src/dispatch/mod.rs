@@ -21,6 +21,8 @@ pub(crate) use self::error::{
     ReportError, ServerError, describe_for_log, internal, is_retryable, redact_key_path,
 };
 pub(crate) use self::event::{EventSink, ServerEvent};
+#[cfg(test)]
+pub(crate) use self::output::Found;
 pub(crate) use self::output::{
     Answer, PathReady, QueryContext, QueryOutput, QueryTask, RequestScope,
 };

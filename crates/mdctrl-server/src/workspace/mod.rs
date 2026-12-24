@@ -35,7 +35,7 @@ mod tests;
 use crate::dispatch::CommandBody;
 
 pub(crate) use anchor::Anchor;
-pub(crate) use catalog::Listing;
+pub(crate) use catalog::{Listing, PublishedDocument};
 pub(crate) use config::ConfigStore;
 pub(crate) use lock::WorkspaceLock;
 pub(crate) use open::{Host, OpenedWorkspace, initialize, open};
