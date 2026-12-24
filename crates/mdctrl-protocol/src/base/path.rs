@@ -139,6 +139,17 @@ mod tests {
     }
 
     #[test]
+    fn preserves_non_nul_control_characters_for_k06() {
+        let raw = "docs/a\u{1b}b\u{07}c\u{7f}d\u{9b}e\u{202e}f\u{2066}g\rh\ni\u{2028}j\tk👨‍👩‍👧‍👦.md";
+        let path = DocumentPath::new(raw).unwrap();
+        let encoded = serde_json::to_string(&path).unwrap();
+        let decoded: DocumentPath = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, path);
+        assert_eq!(decoded.as_str(), raw);
+        assert!(DocumentPath::new("a\u{0}b").is_err());
+    }
+
+    #[test]
     fn rejects_paths_outside_the_workspace() {
         for invalid in [
             "",

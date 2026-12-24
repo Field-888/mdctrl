@@ -331,6 +331,21 @@ mod tests {
     }
 
     #[test]
+    fn view_fields_preserve_control_characters_for_k06() {
+        let mut view = view(Vec::new());
+        let raw = "A\u{1b}B\u{07}C\u{7f}D\u{9b}E\u{202e}F\u{2066}G\rH\nI\u{2028}J\tK👨‍👩‍👧‍👦";
+        view.lines[0].spans[0].text = raw.to_owned();
+        view.diagnostics[0].message = raw.to_owned();
+        let encoded = serde_json::to_string(&view).unwrap();
+        let decoded: View = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, view);
+        assert_eq!(decoded.lines[0].spans[0].text, raw);
+        assert_eq!(decoded.diagnostics[0].message, raw);
+        assert!(decoded.media.is_empty());
+        assert!(decoded.lines.iter().all(|line| line.media_id.is_none()));
+    }
+
+    #[test]
     fn line_kinds_render_media_and_styles_follow_wire_shapes() {
         for (kind, wire) in [
             (LineKind::Text, "text"),

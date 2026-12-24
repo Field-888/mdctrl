@@ -168,6 +168,64 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 
 同内容不同路径的模型复用由第 4.3 节“缓存键与并发”覆盖；相对链接是否按各自目录解析属于 server 的契约测试。
 
+### 4.6 K-01～K-06 共享语料与预期
+
+以下样例供 server 与 clients 直接引用，坐标均为 1-based、左闭右开，列以 Unicode 标量计。foundation 参考测试同时固定这些输入，其他方向可在各自测试夹具中复用相同输入与预期。
+
+- **K-01 检索片段**
+  - 单行 CJK：`source_span = [3:1, 3:10)`，`text = "owner: 张三"`，`highlights = [[3:8, 3:10)]`，对应切片为 `"张三"`。
+  - 实体与反斜杠转义：`source_span = [1:1, 1:10)`，`text = r"a&amp;\*b"`，`highlights = [[1:2, 1:7), [1:7, 1:9)]`，对应切片为 `"&amp;"`、`r"\*"`；`text` 保留原始实体与反斜杠，不提前解码。
+  - 跨 LF：`source_span = [1:1, 2:4)`，`text = "第一行\n第二行"`（源为 CRLF 时 `text` 规范化为 LF），`highlights = [[2:1, 2:4)]`，对应切片为 `"第二行"`。
+  - 组合字符与 emoji：`text = "e\u{0301}👨‍👩‍👧‍👦"`，`source_span = [1:1, 1:10)`，`highlights = [[1:1, 1:3), [1:3, 1:10)]`，依次对应 `"e\u{0301}"` 与完整家庭 ZWJ 序列。
+  - 空 `highlights`：`text = "abc"`、`source_span = [1:1, 1:4)`，`highlights = []`，JSON 编解码往返后不变。
+- **K-02 元数据等价**
+  - YAML：
+
+    ```text
+    ---
+    title: 文档
+    tags: [overview, design, custom_tag]
+    lifecycle: draft
+    owner: 张三
+    reviewed_at: 2026-01-02T03:04:05.000Z
+    ---
+    ```
+
+  - TOML：
+
+    ```text
+    +++
+    title = "文档"
+    tags = ["overview", "design", "custom_tag"]
+    lifecycle = "draft"
+    owner = "张三"
+    reviewed_at = "2026-01-02T03:04:05.000Z"
+
+    [extra]
+    items = ["a", "b"]
+    note = """line1
+    line2"""
+    +++
+    ```
+
+  - 预期：两种格式得到相同 `title = "文档"`、内置标签 `overview`、自定义标签 `custom-tag`、`lifecycle = draft`、`owner = "张三"` 与 `reviewed_at`；各自 `frontmatter_span` 覆盖整个定界块，`raw_text` 可恢复含定界符的原文；TOML 额外保留 `extra` 表。
+- **K-03 链接与标签冲突**
+  - 输入：frontmatter 含 `tags: [overview, design]`，正文链接为 `[目标](<a b&amp;c#片段>)`。
+  - 预期：`link.target` 原始区间为 `a b&amp;c#片段`，物化目标为 `a b&c#片段`，锚点原文为 `片段`；`TagSet::classify` 保留内置标签 `overview`，并在 `ignored_builtin` 中列出 `design`；不重新读取文件。
+- **K-04 片段切分**
+  - 输入语料：`a&amp;b\t中文`、`x\.y&#x4e2d;z`、行内代码 `` `a\nb` ``、`x\u{001B}\u{0301}y`、`e&#x301;`、列表标记 `- item`、CRLF/BOM 文档；布局宽度为 `40`、`60`、`80`、`100`、`120`。
+  - 预期：`a&amp;b\t中文` 生成片段文本 `a`、`&`、`b`、Tab 展开空格、`中文`，源码区间分别覆盖 `a`、`&amp;`、`b`、`\t`、`中文`；`x\.y&#x4e2d;z` 的转换单元分别覆盖 `\.` 与 `&#x4e2d;`；生成片段（列表标记、缩进、表格分隔符）`source_span = None`。
+  - 判定：`source_span` 位于同一源码行且列数等于 `text` 标量数时，逐字片段与源码切片逐标量相同；单标量转换单元允许与源码不同（如 ESC → `U+FFFD`）；其他片段只能整体对应；切分不改变断行与行宽。
+- **K-05 宽度一致**
+  - 字素簇宽度：`👨‍👩‍👧‍👦 = 2`、`👍🏽 = 2`、`🇨🇳 = 2`、`e\u{0301} = 1`、`， = 2`、`· = 1`；Tab 固定 stop 为 4：`x\tA` 展开为 `x   A`，`ab\tA` 为 `ab  A`，`abc\tA` 为 `abc A`。
+  - 预期：字素簇宽度之和等于片段 `display_width`，片段宽度之和等于行 `display_width`，行宽不超过 `DocLayout.width`；ZWJ 家庭序列不得按首个标量计宽。
+- **K-06 控制字符边界**
+  - 字符集合：ESC `U+001B`、BEL `U+0007`、DEL `U+007F`、C1 `U+009B`、双向控制符 `U+202E` 与 `U+2066`、孤立 CR `U+000D`、LF `U+000A`、`U+2028`/`U+2029`、Tab `U+0009` 与 ZWJ family emoji；分别放入正文、代码块、表格、标题、链接目标和协议文本字段。
+  - 布局预期：C0（不含 CR/LF/Tab）、DEL、C1、双向嵌入/覆盖/隔离控制符与未解析孤立 CR 每个标量替换为一个 `U+FFFD`（宽度 1）并产生 `layout.control_character`；`U+2028`/`U+2029` 替换为空格；Tab 展开为固定 stop 空格；ZWJ 序列保持不变；布局输出片段不含上述控制字符。
+  - 协议预期：协议字段（标题、路径、链接目标、错误消息等）JSON 编解码往返后保留原始控制字符，不被替换或丢弃；clients 对协议字段显示时应用与 layout 一致的替换表与宽度，高亮区间不发生错位。
+
+foundation 参考断言位置：K-01 在 `mdctrl-protocol/src/domain/search.rs`；K-02、K-03 在 `mdctrl-render/tests/doc_model.rs`；K-04～K-06 在 `mdctrl-render/tests/layout.rs` 与 `mdctrl-protocol/src/domain/view.rs`；媒体占位与 View 空媒体形状在 `mdctrl-server/src/media/mod.rs` 与 `mdctrl-protocol/src/domain/view.rs`。
+
 ## 5 验收对应
 
 本节只把 foundation 内部测试与 Issue #14 中 foundation 交付相关验收项对应；server/clients 内部测试由各自方向验收。

@@ -174,6 +174,42 @@ mod tests {
         .unwrap()
     }
 
+    fn multiline_span(
+        start_line: u32,
+        start_column: u32,
+        end_line: u32,
+        end_column: u32,
+    ) -> SourceSpan {
+        SourceSpan::new(
+            SourcePosition::new(start_line, start_column).unwrap(),
+            SourcePosition::new(end_line, end_column).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn highlight_slice(snippet: &SearchSnippet, highlight: SourceSpan) -> String {
+        let offset = |target: SourcePosition| {
+            let mut line = snippet.source_span.start().line();
+            let mut column = snippet.source_span.start().column();
+            for (offset, character) in snippet.text.char_indices() {
+                if line == target.line() && column == target.column() {
+                    return offset;
+                }
+                if character == '\n' {
+                    line += 1;
+                    column = 1;
+                } else {
+                    column += 1;
+                }
+            }
+            snippet.text.len()
+        };
+        let start = offset(highlight.start());
+        let end = offset(highlight.end());
+        assert!(start <= end);
+        snippet.text[start..end].to_owned()
+    }
+
     #[test]
     fn search_requests_keep_optional_path_prefixes_unvalidated() {
         let page = PageRequest {
@@ -237,6 +273,61 @@ mod tests {
         assert!(encoded.contains(
             r#""highlights":[{"start":{"line":3,"column":8},"end":{"line":3,"column":10}}]"#
         ));
+
+        let corpus = [
+            (
+                SearchSnippet {
+                    text: r"a&amp;\*b".to_owned(),
+                    source_span: span(1, 1, 10),
+                    highlights: vec![span(1, 2, 7), span(1, 7, 9)],
+                },
+                vec![r"&amp;", r"\*"],
+            ),
+            (
+                SearchSnippet {
+                    text: "第一行\n第二行".to_owned(),
+                    source_span: multiline_span(1, 1, 2, 4),
+                    highlights: vec![span(2, 1, 4)],
+                },
+                vec!["第二行"],
+            ),
+            (
+                SearchSnippet {
+                    text: "e\u{301}👨‍👩‍👧‍👦".to_owned(),
+                    source_span: span(1, 1, 10),
+                    highlights: vec![span(1, 1, 3), span(1, 3, 10)],
+                },
+                vec!["e\u{301}", "👨‍👩‍👧‍👦"],
+            ),
+            (
+                SearchSnippet {
+                    text: "abc".to_owned(),
+                    source_span: span(1, 1, 4),
+                    highlights: Vec::new(),
+                },
+                Vec::new(),
+            ),
+        ];
+        for (snippet, expected) in corpus {
+            let encoded = serde_json::to_string(&snippet).unwrap();
+            assert_eq!(
+                serde_json::from_str::<SearchSnippet>(&encoded).unwrap(),
+                snippet
+            );
+            let slices: Vec<String> = snippet
+                .highlights
+                .iter()
+                .map(|highlight| highlight_slice(&snippet, *highlight))
+                .collect();
+            assert_eq!(slices, expected);
+            assert!(
+                snippet
+                    .highlights
+                    .iter()
+                    .all(|highlight| highlight.start() >= snippet.source_span.start()
+                        && highlight.end() <= snippet.source_span.end())
+            );
+        }
     }
 
     #[test]
