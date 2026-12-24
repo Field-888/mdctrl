@@ -258,3 +258,221 @@ impl JobPrimitive for IndexUpdatePrimitive {
 impl JobPrimitive for IndexRebuildPrimitive {
     type Result = IndexJobResult;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::{PrimitiveKind, ProtocolVersion};
+    use crate::error::Validate;
+    use crate::ids::ErrorCode;
+    use crate::value::Value;
+
+    fn timestamp(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis).unwrap()
+    }
+
+    fn coverage() -> IndexCoverage {
+        IndexCoverage {
+            complete: true,
+            failed_regions: Vec::new(),
+            updated_at: timestamp(1),
+        }
+    }
+
+    #[test]
+    fn index_requests_round_trip_with_optional_paths() {
+        assert_eq!(serde_json::to_string(&IndexStatusRequest {}).unwrap(), "{}");
+        assert_eq!(
+            serde_json::to_string(&IndexRebuildRequest {}).unwrap(),
+            "{}"
+        );
+        let request = IndexUpdateRequest {
+            paths: Some(vec![DocumentPath::new("docs/a.md").unwrap()]),
+        };
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IndexUpdateRequest>(&encoded).unwrap(),
+            request
+        );
+        let no_paths = IndexUpdateRequest { paths: None };
+        assert!(!serde_json::to_string(&no_paths).unwrap().contains("paths"));
+    }
+
+    #[test]
+    fn index_status_task_progress_is_separate_from_job_progress() {
+        let task = IndexTask {
+            kind: IndexTaskKind::Building,
+            job_id: JobId::new("auto-1").unwrap(),
+            progress: IndexTaskProgress {
+                done: 2,
+                total: Some(5),
+                phase: Some("scan".to_owned()),
+            },
+        };
+        let encoded = serde_json::to_string(&task).unwrap();
+        assert!(encoded.contains(r#""phase":"scan""#));
+        assert_eq!(serde_json::from_str::<IndexTask>(&encoded).unwrap(), task);
+        let without_phase = IndexTask {
+            progress: IndexTaskProgress {
+                phase: None,
+                ..task.progress
+            },
+            ..task
+        };
+        assert!(
+            !serde_json::to_string(&without_phase)
+                .unwrap()
+                .contains("phase")
+        );
+
+        let status = IndexStatus {
+            state: IndexState::Stale,
+            task: Some(without_phase),
+            index_version: IndexVersion(3),
+            documents: 5,
+            updated_at: timestamp(2),
+            coverage: coverage(),
+            last_error: Some(ErrorInfo {
+                code: ErrorCode::new("internal").unwrap(),
+                message: "failed".to_owned(),
+                retryable: false,
+                details: None,
+                hint: None,
+            }),
+        };
+        assert!(status.validate().is_ok());
+        let encoded = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IndexStatus>(&encoded).unwrap(),
+            status
+        );
+        let no_task = IndexStatus {
+            task: None,
+            ..status
+        };
+        assert!(
+            !serde_json::to_string(&no_task)
+                .unwrap()
+                .contains("\"task\"")
+        );
+        let invalid = IndexStatus {
+            last_error: Some(ErrorInfo {
+                code: ErrorCode::new("internal").unwrap(),
+                message: "failed".to_owned(),
+                retryable: false,
+                details: Some(Value::Integer(1 << 53)),
+                hint: None,
+            }),
+            ..no_task
+        };
+        assert!(invalid.validate().is_err());
+        assert_eq!(
+            serde_json::to_string(&IndexTaskKind::Rebuilding).unwrap(),
+            "\"rebuilding\""
+        );
+    }
+
+    #[test]
+    fn index_job_result_and_events_round_trip() {
+        let result = IndexJobResult {
+            state: IndexState::Ready,
+            index_version: IndexVersion(4),
+            updated: 2,
+            skipped: 1,
+            errors: 0,
+            coverage: coverage(),
+        };
+        let encoded = serde_json::to_string(&result).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IndexJobResult>(&encoded).unwrap(),
+            result
+        );
+
+        let updated = IndexUpdatedEvent {
+            index_version: IndexVersion(4),
+            state: IndexState::Ready,
+            coverage: coverage(),
+            updated_at: timestamp(3),
+        };
+        let encoded = serde_json::to_string(&updated).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IndexUpdatedEvent>(&encoded).unwrap(),
+            updated
+        );
+        let failed = IndexFailedEvent {
+            job_id: None,
+            error: ErrorInfo {
+                code: ErrorCode::new("index.failed").unwrap(),
+                message: "failed".to_owned(),
+                retryable: false,
+                details: None,
+                hint: None,
+            },
+        };
+        assert!(failed.validate().is_ok());
+        let encoded = serde_json::to_string(&failed).unwrap();
+        assert!(!encoded.contains("job_id"));
+        assert_eq!(
+            serde_json::from_str::<IndexFailedEvent>(&encoded).unwrap(),
+            failed
+        );
+    }
+
+    #[test]
+    fn index_constants_and_descriptors_follow_contract() {
+        for code in [
+            errors::UNAVAILABLE,
+            errors::BUSY,
+            errors::FAILED,
+            errors::PATH_REJECTED,
+            errors::PERMISSION_DENIED,
+            errors::LIMIT_EXCEEDED,
+            errors::INTERNAL,
+            warnings::PINYIN_UNSUPPORTED,
+        ] {
+            assert_eq!(ErrorCode::new(code.as_ref()).unwrap(), code);
+        }
+        assert_eq!(topics::UPDATED.as_ref(), "index.updated");
+        assert_eq!(topics::FAILED.as_ref(), "index.failed");
+
+        let descriptors = descriptors();
+        assert_eq!(descriptors.len(), 3);
+        for descriptor in descriptors {
+            assert_eq!(descriptor.kind, PrimitiveKind::Service);
+            assert!(descriptor.validate().is_ok());
+            assert_eq!(descriptor.since, ProtocolVersion::CURRENT);
+        }
+        let status = descriptors
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "index.status")
+            .unwrap();
+        assert_eq!(status.access, Some(Access::Read));
+        assert_eq!(status.execution, Execution::Unary);
+        assert!(!status.errors.contains(&errors::UNAVAILABLE));
+        let update = descriptors
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "index.update")
+            .unwrap();
+        assert_eq!(update.access, Some(Access::Write));
+        assert_eq!(update.execution, Execution::Job);
+        assert!(update.errors.contains(&errors::BUSY));
+        assert!(update.errors.contains(&errors::FAILED));
+        assert!(update.errors.contains(&errors::PATH_REJECTED));
+        assert!(!update.errors.contains(&errors::UNAVAILABLE));
+        assert_eq!(update.events, [topics::UPDATED, topics::FAILED]);
+        let rebuild = descriptors
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "index.rebuild")
+            .unwrap();
+        assert_eq!(rebuild.access, Some(Access::Write));
+        assert_eq!(rebuild.execution, Execution::Job);
+        assert!(rebuild.errors.contains(&errors::BUSY));
+        assert!(rebuild.errors.contains(&errors::FAILED));
+        assert!(!rebuild.errors.contains(&errors::PATH_REJECTED));
+        assert!(!rebuild.errors.contains(&errors::UNAVAILABLE));
+
+        fn assert_job<P: JobPrimitive<Result = IndexJobResult>>() {}
+        assert_job::<IndexUpdatePrimitive>();
+        assert_job::<IndexRebuildPrimitive>();
+    }
+}

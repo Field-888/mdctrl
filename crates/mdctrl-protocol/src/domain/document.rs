@@ -458,3 +458,313 @@ primitives! {
         &[LimitKind::PathBytes, LimitKind::ResultCount],
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::{Access, PrimitiveKind, SourcePosition};
+    use crate::error::Validate;
+    use crate::ids::ErrorCode;
+
+    fn timestamp(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis).unwrap()
+    }
+
+    fn position(line: u32, column: u32) -> SourcePosition {
+        SourcePosition::new(line, column).unwrap()
+    }
+
+    fn span(line: u32, start: u32, end: u32) -> SourceSpan {
+        SourceSpan::new(position(line, start), position(line, end)).unwrap()
+    }
+
+    fn summary() -> DocumentSummary {
+        DocumentSummary {
+            path: DocumentPath::new("docs/a.md").unwrap(),
+            title: Some("标题".to_owned()),
+            state: DocumentState::Present,
+            version: Some(DocumentVersion {
+                fingerprint: crate::base::DocumentFingerprint::new("fp-1").unwrap(),
+                revision: crate::base::DocumentRevision(1),
+            }),
+            size: Some(ByteSize(12)),
+            modified_at: Some(timestamp(3)),
+            lifecycle: DocumentLifecycle {
+                state: DocumentLifecycleState::Review,
+                reviewed_at: Some(timestamp(2)),
+                owner: Some("owner".to_owned()),
+            },
+            tags: vec!["design".to_owned(), "custom".to_owned()],
+        }
+    }
+
+    #[test]
+    fn document_requests_keep_optional_prefixes_and_view_exclusivity() {
+        let list = DocumentListRequest {
+            prefix: Some("../docs/".to_owned()),
+            page: PageRequest {
+                offset: 0,
+                limit: 10,
+            },
+        };
+        assert!(list.validate().is_ok());
+        let encoded = serde_json::to_string(&list).unwrap();
+        assert!(encoded.contains(r#""prefix":"../docs/""#));
+        assert_eq!(
+            serde_json::from_str::<DocumentListRequest>(&encoded).unwrap(),
+            list
+        );
+        let no_prefix = DocumentListRequest {
+            prefix: None,
+            ..list
+        };
+        assert!(
+            !serde_json::to_string(&no_prefix)
+                .unwrap()
+                .contains("prefix")
+        );
+
+        let viewport = Viewport {
+            start_line: 0,
+            height: 24,
+            width: 80,
+        };
+        let path = DocumentPath::new("docs/a.md").unwrap();
+        let valid_position = DocumentViewRequest {
+            path: path.clone(),
+            viewport,
+            version: None,
+            theme_mode: Some(ThemeMode::Dark),
+            source_position: Some(position(1, 1)),
+            source_span: None,
+        };
+        assert!(valid_position.validate().is_ok());
+        let valid_span = DocumentViewRequest {
+            source_position: None,
+            source_span: Some(span(1, 1, 3)),
+            ..valid_position.clone()
+        };
+        assert!(valid_span.validate().is_ok());
+        let both = DocumentViewRequest {
+            source_position: Some(position(1, 1)),
+            source_span: Some(span(1, 1, 3)),
+            ..valid_position
+        };
+        assert!(both.validate().is_err());
+        let minimal: DocumentViewRequest = serde_json::from_str(
+            r#"{"path":"docs/a.md","viewport":{"start_line":0,"height":1,"width":80}}"#,
+        )
+        .unwrap();
+        assert!(minimal.version.is_none());
+        assert!(minimal.theme_mode.is_none());
+        assert!(minimal.source_position.is_none());
+        assert!(minimal.source_span.is_none());
+
+        let metadata = DocumentMetadataRequest { path: path.clone() };
+        assert_eq!(
+            serde_json::from_str::<DocumentMetadataRequest>(
+                &serde_json::to_string(&metadata).unwrap()
+            )
+            .unwrap(),
+            metadata
+        );
+        assert_eq!(metadata.path.as_str(), "docs/a.md");
+        let outline = DocumentOutlineRequest { path: path.clone() };
+        assert_eq!(
+            serde_json::from_str::<DocumentOutlineRequest>(
+                &serde_json::to_string(&outline).unwrap()
+            )
+            .unwrap(),
+            outline
+        );
+        let page = PageRequest {
+            offset: 0,
+            limit: 5,
+        };
+        for request in [
+            serde_json::to_string(&DocumentLinksRequest {
+                path: path.clone(),
+                page,
+            })
+            .unwrap(),
+            serde_json::to_string(&DocumentBacklinksRequest { path, page }).unwrap(),
+        ] {
+            assert!(request.contains(r#""page":"#));
+        }
+    }
+
+    #[test]
+    fn document_summary_and_metadata_validate_nested_values() {
+        let summary = summary();
+        let encoded = serde_json::to_string(&summary).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DocumentSummary>(&encoded).unwrap(),
+            summary
+        );
+
+        let unknown = serde_json::from_str::<DocumentState>("\"future\"").unwrap();
+        assert_eq!(unknown, DocumentState::Unknown);
+        let lifecycle = serde_json::from_str::<DocumentLifecycleState>("\"future\"").unwrap();
+        assert_eq!(lifecycle, DocumentLifecycleState::Unknown);
+
+        let metadata = DocumentMetadata {
+            summary: summary.clone(),
+            frontmatter: BTreeMap::from([("title".to_owned(), Value::String("标题".to_owned()))]),
+        };
+        assert!(metadata.validate().is_ok());
+        let encoded = serde_json::to_string(&metadata).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DocumentMetadata>(&encoded).unwrap(),
+            metadata
+        );
+
+        let invalid = DocumentMetadata {
+            summary,
+            frontmatter: BTreeMap::from([("bad".to_owned(), Value::Integer(1 << 53))]),
+        };
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn outline_links_and_changed_events_round_trip() {
+        let outline = DocumentOutline {
+            version: DocumentVersion {
+                fingerprint: crate::base::DocumentFingerprint::new("fp-1").unwrap(),
+                revision: crate::base::DocumentRevision(2),
+            },
+            nodes: vec![OutlineNode {
+                level: 1,
+                title: "标题".to_owned(),
+                anchor: AnchorId::new("标题").unwrap(),
+                block_id: Some(BlockId::new("b1").unwrap()),
+                source_span: span(1, 1, 4),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<DocumentOutline>(&serde_json::to_string(&outline).unwrap())
+                .unwrap(),
+            outline
+        );
+
+        let link = DocumentLink {
+            target: "docs/b.md#part".to_owned(),
+            kind: LinkKind::Document,
+            anchor: Some(AnchorId::new("part").unwrap()),
+            source_span: span(2, 2, 8),
+            resolved_path: Some(DocumentPath::new("docs/b.md").unwrap()),
+        };
+        let links = DocumentLinks {
+            links: vec![link.clone()],
+            page: PageInfo {
+                truncated: false,
+                total: Some(1),
+            },
+            index_version: IndexVersion(4),
+        };
+        assert_eq!(
+            serde_json::from_str::<DocumentLinks>(&serde_json::to_string(&links).unwrap()).unwrap(),
+            links
+        );
+        let backlinks = DocumentBacklinks {
+            backlinks: vec![Backlink {
+                source: DocumentPath::new("docs/b.md").unwrap(),
+                source_span: span(5, 1, 5),
+                anchor: Some(AnchorId::new("标题").unwrap()),
+            }],
+            page: PageInfo {
+                truncated: false,
+                total: Some(1),
+            },
+            index_version: IndexVersion(4),
+        };
+        assert_eq!(
+            serde_json::from_str::<DocumentBacklinks>(&serde_json::to_string(&backlinks).unwrap())
+                .unwrap(),
+            backlinks
+        );
+
+        let event = DocumentChangedEvent {
+            path: DocumentPath::new("docs/a.md").unwrap(),
+            version: Some(DocumentVersion {
+                fingerprint: crate::base::DocumentFingerprint::new("fp-2").unwrap(),
+                revision: crate::base::DocumentRevision(3),
+            }),
+            state: DocumentState::Present,
+            reason: DocumentChangedReason::Restored,
+            history_state: HistoryState::Lagged,
+            changed_at: timestamp(8),
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert!(encoded.contains(r#""reason":"restored""#));
+        assert!(encoded.contains(r#""history_state":"lagged""#));
+        assert_eq!(
+            serde_json::from_str::<DocumentChangedEvent>(&encoded).unwrap(),
+            event
+        );
+    }
+
+    #[test]
+    fn document_error_constants_and_descriptors_follow_contract() {
+        for code in [
+            errors::NOT_FOUND,
+            errors::UNREADABLE,
+            errors::STATE_UNKNOWN,
+            errors::VERSION_MISMATCH,
+            errors::PATH_REJECTED,
+            errors::INDEX_UNAVAILABLE,
+            errors::PERMISSION_DENIED,
+            errors::LIMIT_EXCEEDED,
+            errors::INTERNAL,
+        ] {
+            assert_eq!(ErrorCode::new(code.as_ref()).unwrap(), code);
+        }
+        assert_eq!(topics::CHANGED.as_ref(), "document.changed");
+
+        let descriptors = descriptors();
+        assert_eq!(descriptors.len(), 6);
+        let mut ids: Vec<_> = descriptors
+            .iter()
+            .map(|descriptor| descriptor.id.to_string())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                "document.backlinks",
+                "document.links",
+                "document.list",
+                "document.metadata",
+                "document.outline",
+                "document.view",
+            ]
+        );
+        for descriptor in descriptors {
+            assert_eq!(descriptor.kind, PrimitiveKind::Service);
+            assert_eq!(descriptor.access, Some(Access::Read));
+            assert_eq!(descriptor.execution, Execution::Unary);
+            assert!(descriptor.validate().is_ok());
+            assert!(descriptor.input.is_some());
+            assert!(descriptor.output.is_some());
+        }
+        let view = descriptors
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "document.view")
+            .unwrap();
+        assert!(view.errors.contains(&crate::base::error::INVALID_MESSAGE));
+        assert!(view.errors.contains(&crate::runtime::errors::TIMEOUT));
+        assert!(view.errors.contains(&crate::runtime::errors::CANCELLED));
+        let links = descriptors
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "document.links")
+            .unwrap();
+        assert!(links.errors.contains(&errors::INDEX_UNAVAILABLE));
+        assert!(links.errors.contains(&errors::NOT_FOUND));
+        let list = descriptors
+            .iter()
+            .find(|descriptor| descriptor.id.as_ref() == "document.list")
+            .unwrap();
+        assert!(list.errors.contains(&errors::PATH_REJECTED));
+        assert!(list.errors.contains(&errors::LIMIT_EXCEEDED));
+        assert_eq!(list.limits, [LimitKind::PathBytes, LimitKind::ResultCount]);
+    }
+}
