@@ -19,6 +19,10 @@ use crate::dispatch::{CommandBody, Internal, QueryOutput, ReportError, internal}
 /// Routes by primitive.
 pub(crate) type RouteTable = BTreeMap<PrimitiveId, Box<dyn Route>>;
 
+/// Kind of every handler that was registered for a primitive. The bus keeps queries and commands
+/// apart, so it accepts one of each under the same name.
+type Handlers = BTreeMap<PrimitiveId, Vec<Execution>>;
+
 type Register = Box<dyn FnOnce(&mut RegistrationScope<'_, '_>) -> Result<(), BusError>>;
 
 /// What one service contributes: its routes and its bus handlers.
@@ -65,7 +69,7 @@ impl ServiceSpec {
 /// wrapped here and nowhere else.
 pub(crate) struct RegistrationScope<'a, 'bus> {
     registrar: &'a mut Registrar<'bus>,
-    primitives: &'a mut BTreeSet<PrimitiveId>,
+    primitives: &'a mut Handlers,
 }
 
 impl RegistrationScope<'_, '_> {
@@ -79,7 +83,7 @@ impl RegistrationScope<'_, '_> {
             QueryId::new(id.as_ref())?,
             move |query: ProtocolQuery<P>| handler(query).map_err(wrap),
         )?;
-        self.primitives.insert(id.clone());
+        self.record(id, Execution::Unary);
         Ok(())
     }
 
@@ -94,8 +98,15 @@ impl RegistrationScope<'_, '_> {
             .register_command(CommandId::new(id.as_ref())?, move |job: ProtocolJob<P>| {
                 handler(job).map_err(wrap)
             })?;
-        self.primitives.insert(id.clone());
+        self.record(id, Execution::Job);
         Ok(())
+    }
+
+    fn record(&mut self, id: &PrimitiveId, execution: Execution) {
+        self.primitives
+            .entry(id.clone())
+            .or_default()
+            .push(execution);
     }
 
     /// Handles a command that only the server itself issues.
@@ -135,7 +146,7 @@ fn wrap(report: ErrorReport) -> BusError {
 struct Registering<'a> {
     id: ServiceId,
     register: Cell<Option<Register>>,
-    primitives: RefCell<&'a mut BTreeSet<PrimitiveId>>,
+    primitives: RefCell<&'a mut Handlers>,
 }
 
 impl Service for Registering<'_> {
@@ -160,7 +171,7 @@ pub(crate) fn register_services(
     catalog: &PrimitiveRegistry,
 ) -> Result<RouteTable, ErrorReport> {
     let mut routes = RouteTable::new();
-    let mut handled = BTreeSet::new();
+    let mut handled = Handlers::new();
     let mut problems = Vec::new();
     for service in services {
         bus.register_service(&Registering {
@@ -182,13 +193,13 @@ pub(crate) fn register_services(
     let all: BTreeSet<_> = declared
         .keys()
         .chain(routes.keys())
-        .chain(&handled)
+        .chain(handled.keys())
         .collect();
     for id in all {
         let missing: Vec<_> = [
             (declared.contains_key(id), "descriptor"),
             (routes.contains_key(id), "route"),
-            (handled.contains(id), "handler"),
+            (handled.contains_key(id), "handler"),
         ]
         .into_iter()
         .filter_map(|(is_present, part)| (!is_present).then_some(part))
@@ -200,6 +211,15 @@ pub(crate) fn register_services(
             && route.is_read_only() != (*execution == Execution::Unary)
         {
             problems.push(format!("{id} has a route of another kind"));
+        }
+        let handlers = handled.get(id).map(Vec::as_slice).unwrap_or_default();
+        if handlers.len() > 1 {
+            problems.push(format!("{id} has two handlers"));
+        }
+        if let (Some(execution), [handler]) = (declared.get(id), handlers)
+            && handler != execution
+        {
+            problems.push(format!("{id} has a handler of another kind"));
         }
     }
     if problems.is_empty() {

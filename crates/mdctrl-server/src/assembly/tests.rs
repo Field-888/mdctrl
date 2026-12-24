@@ -316,7 +316,32 @@ fn every_difference_between_catalog_routes_and_handlers_is_named() {
             .query::<WorkspaceStatusPrimitive>()
     };
     let nothing = |_: &mut RegistrationScope<'_, '_>| Ok(());
-    let cases: [(Vec<ServiceSpec>, &str); 6] = [
+    let cases: [(Vec<ServiceSpec>, &str); 8] = [
+        (
+            vec![
+                workspace(),
+                ServiceSpec::new("index", |scope| {
+                    scope.job::<IndexStatusPrimitive>(|_| {
+                        Err(ErrorReport::new(WorkspaceError::NotInitialized))
+                    })
+                })
+                .query::<IndexStatusPrimitive>(),
+            ],
+            "index.status has a handler of another kind",
+        ),
+        (
+            vec![
+                workspace(),
+                ServiceSpec::new("index", |scope| {
+                    unavailable::<IndexStatusPrimitive>(scope)?;
+                    scope.job::<IndexStatusPrimitive>(|_| {
+                        Err(ErrorReport::new(WorkspaceError::NotInitialized))
+                    })
+                })
+                .query::<IndexStatusPrimitive>(),
+            ],
+            "index.status has two handlers",
+        ),
         (
             vec![workspace()],
             "index.status has no route and no handler",
