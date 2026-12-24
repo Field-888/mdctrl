@@ -1197,6 +1197,30 @@ mod unix {
         }
     }
 
+    /// A copied worktree names the same Git directory as the original.
+    #[test]
+    fn worktrees_with_shared_rules_apply_them_to_their_own_directory() {
+        let directory = workspace();
+        let outer = TempDir::new();
+        outer.write("main/.git/info/exclude", "/draft.md\n");
+        outer.write("main/.git/worktrees/tree/commondir", "../..\n");
+        let place = outer.path().join("main/.git/worktrees/tree");
+        for tree in ["one", "two"] {
+            let pointer = format!("gitdir: {}\n", place.display());
+            directory.write(&format!("{tree}/.git"), pointer);
+            for name in ["a.md", "draft.md", "sub/draft.md"] {
+                directory.write(&format!("{tree}/{name}"), "");
+            }
+        }
+        let expected = [
+            "one/a.md",
+            "one/sub/draft.md",
+            "two/a.md",
+            "two/sub/draft.md",
+        ];
+        assert_eq!(listed(&handle(&directory)), expected);
+    }
+
     #[test]
     fn a_worktree_uses_the_rules_of_its_repository() {
         let outer = TempDir::new();

@@ -49,9 +49,14 @@ impl RuleFile {
     }
 }
 
+/// Directory to which the rules are relative, and the file that contains them. Several worktrees
+/// share one `info/exclude`, and in each of them it applies to another directory.
+type RuleKey = (PathBuf, PathBuf);
+type RuleEntries = HashMap<RuleKey, (FileStamp, Arc<RuleFile>)>;
+
 /// Rule files that were compiled since the last scan began.
 #[derive(Debug, Default)]
-pub(super) struct RuleCache(Mutex<HashMap<PathBuf, (FileStamp, Arc<RuleFile>)>>);
+pub(super) struct RuleCache(Mutex<RuleEntries>);
 
 /// Rules of one directory.
 struct Level {
@@ -78,7 +83,7 @@ impl RuleCache {
         self.entries().clear();
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, (FileStamp, Arc<RuleFile>)>> {
+    fn entries(&self) -> std::sync::MutexGuard<'_, RuleEntries> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -92,7 +97,8 @@ impl RuleCache {
             Err(_) => return RuleFile::empty(GitRules::Unreadable),
         };
         let stamp = FileStamp::from(&metadata);
-        if let Some((known, rules)) = self.entries().get(path)
+        let key = (directory.to_path_buf(), path.to_path_buf());
+        if let Some((known, rules)) = self.entries().get(&key)
             && *known == stamp
         {
             return Arc::clone(rules);
@@ -102,8 +108,7 @@ impl RuleCache {
             Err(error) if is_missing(&error) => return RuleFile::empty(GitRules::Usable),
             Err(_) => return RuleFile::empty(GitRules::Unreadable),
         };
-        self.entries()
-            .insert(path.to_path_buf(), (stamp, Arc::clone(&rules)));
+        self.entries().insert(key, (stamp, Arc::clone(&rules)));
         rules
     }
 }
