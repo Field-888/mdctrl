@@ -12,9 +12,9 @@ mod output;
 pub(crate) mod testing;
 mod worker;
 
-pub(crate) use self::context::{CancelToken, JobTicket, RequestMessage};
-#[cfg(test)]
-pub(crate) use self::context::{DispatchContext, JobOutcome, JobSink, ReplySink};
+pub(crate) use self::context::{
+    CancelToken, DispatchContext, JobOutcome, JobSink, JobTicket, ReplySink, RequestMessage,
+};
 pub(crate) use self::core::{CoreMessage, CoreSetup, DispatchError, ServerCore};
 pub use self::error::report_to_error_info;
 pub(crate) use self::error::{

@@ -7,10 +7,30 @@
 
 mod app;
 mod backend;
+mod event;
+#[allow(
+    dead_code,
+    reason = "internal modules are exercised by unit tests and upcoming TUI tasks"
+)]
+mod input;
+#[allow(
+    dead_code,
+    reason = "internal modules are exercised by unit tests and upcoming TUI tasks"
+)]
+mod pane;
+#[allow(
+    dead_code,
+    reason = "internal modules are exercised by unit tests and upcoming TUI tasks"
+)]
+mod raster;
 mod state;
 mod terminal;
 #[cfg(test)]
 mod testkit;
+#[allow(
+    dead_code,
+    reason = "internal modules are exercised by unit tests and upcoming TUI tasks"
+)]
 mod theme;
 
 pub use app::{TuiError, TuiOptions, TuiOutcome, run, run_with_terminal};
@@ -19,5 +39,5 @@ pub use backend::{
     UiResponse,
 };
 pub use state::PaneId;
-pub use terminal::TerminalIo;
+pub use terminal::{TerminalCapabilities, TerminalIo};
 pub use theme::{ColorChoice, ThemeName};

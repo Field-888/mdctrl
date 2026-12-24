@@ -143,7 +143,7 @@ MVP1 无 `media.*` 事件；`View.media` 固定为空数组，媒体内容由 se
 | `index.pinyin_unsupported` 警告码与触发语义 | `mdctrl-protocol`（`domain::index::warnings`）、`mdctrl-server` | 搜索、查找与状态查询 | 已按 #23 P5 确认；clients 通用展示，不作为错误 |
 | 文档/搜索/索引协议处理器与服务注册 | `mdctrl-server` services（`document`、`view`、`index`、`model`） | 通过 `PrimitiveRegistry` 与 Bus 对外提供 | 依赖 server 阶段设计 #15/#22 |
 | 共享宽度/字素簇规则与测试夹具 | `mdctrl-render`/foundation | TUI 本地 UI 宽度与 View 校验一致 | 与 Field-888 确认 ambiguous-width 策略 |
-| 版本/依赖/CI 工具链 | workspace / CI | `cargo fmt/clippy/test/doc` 与文档链接检查 | 依赖已确认（[#17](https://github.com/Field-888/mdctrl/issues/17)）；`signal-hook` 为新增候选依赖，待人工确认，见 [CLI 信号处理](cli.md#45-信号处理) |
+| 版本/依赖/CI 工具链 | workspace / CI | `cargo fmt/clippy/test/doc` 与文档链接检查 | 依赖已确认（[#17](https://github.com/Field-888/mdctrl/issues/17)）；`signal-hook 0.3` 已确认接入 `mdctrl-cli`（2026-12-24），见 [CLI 信号处理](cli.md#45-信号处理) |
 
 ## 4 接口协商与兼容规则
 

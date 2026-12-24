@@ -9,7 +9,7 @@ use mdctrl_protocol::{
 };
 
 /// Identity and capabilities of a session. This is the only definition.
-#[allow(dead_code, reason = "built and read by the handshake, clients task 2")]
+#[allow(dead_code, reason = "fields are read by modules added in later tasks")]
 pub(crate) struct SessionContext {
     pub session_id: SessionId,
     pub workspace_id: WorkspaceId,
@@ -23,10 +23,6 @@ pub(crate) struct SessionContext {
 
 /// Why a primitive may not be called.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "built for active sessions, clients task 2")
-)]
 pub(crate) enum PolicyError {
     #[error("unsupported primitive: {id}")]
     UnknownPrimitive { id: PrimitiveId },
@@ -50,10 +46,6 @@ pub(crate) enum PolicyError {
 
 /// Checks sessions against the declared policies.
 pub(crate) struct PolicyChecker {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by authorize, clients task 2")
-    )]
     registry: Arc<PrimitiveRegistry>,
 }
 
@@ -63,10 +55,6 @@ impl PolicyChecker {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called for active sessions, clients task 2")
-)]
 impl PolicyChecker {
     /// Allows or denies a call. Approval and ownership are always denied until a later stage
     /// can verify them.

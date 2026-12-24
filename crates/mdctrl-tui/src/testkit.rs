@@ -4,10 +4,12 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::Duration;
 
+use crossterm::event::Event;
 use mdctrl_protocol::RequestId;
+use ratatui::buffer::Buffer;
 
 use crate::backend::{Backend, BackendError, BackendMessage, UiRequest};
-use crate::terminal::TerminalIo;
+use crate::terminal::{TerminalCapabilities, TerminalIo};
 
 /// Records requests and returns the queued messages in order. Never waits.
 #[derive(Debug, Default)]
@@ -15,7 +17,7 @@ pub(crate) struct ScriptedBackend {
     pub sent: Vec<UiRequest>,
     pub cancelled: Vec<RequestId>,
     pub incoming: VecDeque<BackendMessage>,
-    closed: bool,
+    pub closed: bool,
 }
 
 impl Backend for ScriptedBackend {
@@ -42,25 +44,86 @@ impl Backend for ScriptedBackend {
     }
 }
 
-/// Counts the calls that change the terminal.
-#[derive(Debug, Default, Eq, PartialEq)]
+/// Records terminal calls and serves a scripted event queue.
+#[derive(Debug)]
 pub(crate) struct MemoryTerminal {
     pub entered: u32,
     pub restored: u32,
+    pub size: (u16, u16),
+    pub events: VecDeque<Event>,
+    pub drawn: Vec<Buffer>,
+    pub cursor_calls: Vec<Option<(u16, u16)>>,
+    pub fail_enter: bool,
+    pub fail_restore: bool,
+}
+
+impl Default for MemoryTerminal {
+    fn default() -> Self {
+        Self {
+            entered: 0,
+            restored: 0,
+            size: (80, 24),
+            events: VecDeque::new(),
+            drawn: Vec::new(),
+            cursor_calls: Vec::new(),
+            fail_enter: false,
+            fail_restore: false,
+        }
+    }
+}
+
+impl MemoryTerminal {
+    pub(crate) fn with_size(width: u16, height: u16) -> Self {
+        Self {
+            size: (width, height),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn push_event(&mut self, event: Event) {
+        self.events.push_back(event);
+    }
 }
 
 impl TerminalIo for MemoryTerminal {
     fn enter(&mut self) -> io::Result<()> {
+        if self.fail_enter {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "memory terminal refused enter",
+            ));
+        }
         self.entered += 1;
         Ok(())
     }
 
     fn restore(&mut self) -> io::Result<()> {
+        if self.fail_restore {
+            return Err(io::Error::other("memory terminal refused restore"));
+        }
         self.restored += 1;
         Ok(())
     }
 
     fn size(&self) -> io::Result<(u16, u16)> {
-        Ok((80, 24))
+        Ok(self.size)
+    }
+
+    fn poll(&mut self, _timeout: Duration) -> io::Result<Option<Event>> {
+        Ok(self.events.pop_front())
+    }
+
+    fn draw(&mut self, frame: &Buffer) -> io::Result<()> {
+        self.drawn.push(frame.clone());
+        Ok(())
+    }
+
+    fn set_cursor(&mut self, position: Option<(u16, u16)>) -> io::Result<()> {
+        self.cursor_calls.push(position);
+        Ok(())
+    }
+
+    fn capabilities(&self) -> TerminalCapabilities {
+        TerminalCapabilities::plain(self.size.0, self.size.1)
     }
 }

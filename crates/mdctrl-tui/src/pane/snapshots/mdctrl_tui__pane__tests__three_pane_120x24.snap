@@ -1,0 +1,43 @@
+---
+source: crates/mdctrl-tui/src/pane/mod.rs
+expression: computed
+---
+PaneLayout {
+    mode: ThreePane,
+    file_tree: Some(
+        Rect {
+            x: 0,
+            y: 0,
+            width: 28,
+            height: 23,
+        },
+    ),
+    document: Rect {
+        x: 28,
+        y: 0,
+        width: 60,
+        height: 23,
+    },
+    context: Some(
+        Rect {
+            x: 88,
+            y: 0,
+            width: 32,
+            height: 23,
+        },
+    ),
+    status: Some(
+        Rect {
+            x: 0,
+            y: 23,
+            width: 120,
+            height: 1,
+        },
+    ),
+    overlay: None,
+    visible_tabs: [
+        FileTree,
+        Document,
+        Context,
+    ],
+}

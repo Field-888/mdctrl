@@ -1,12 +1,17 @@
 //! Embedded transport: one in-process session without a thread of its own.
 //!
 //! The dispatcher delivers replies and events through the sinks defined in
-//! [`dispatch`](crate::dispatch), and the client takes them on its own thread. Clients task 2 adds
-//! the handshake and the request table, task 3 adds subscriptions, event queues and session jobs.
+//! [`dispatch`](crate::dispatch), and the client takes them on its own thread. The endpoint owns
+//! the handshake, request and job tables, subscriptions and the bounded event queue.
 
 mod embedded;
 mod endpoint;
 mod error;
+mod event;
+mod job;
+mod request;
+mod session;
+mod subscription;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,15 +19,17 @@ use std::time::Instant;
 use mdctrl_core::ErrorReport;
 
 pub use embedded::{EmbeddedClient, ServerMessage};
-use endpoint::{Endpoint, EventForwarder};
+use endpoint::Endpoint;
 pub use error::ClientError;
+use event::EventForwarder;
 
 use crate::dispatch::{DispatchError, ServerCore, ServerError, internal};
 
 /// Connects a client to the server core. The client starts before its handshake.
 pub(crate) fn start(core: ServerCore) -> Result<(TransportHandle, EmbeddedClient), ErrorReport> {
-    let endpoint = Arc::new(Endpoint::new(&core));
-    core.attach_events(Box::new(EventForwarder))
+    let endpoint = Arc::new_cyclic(|weak| Endpoint::new(core.clone(), weak.clone()));
+    let forwarder = EventForwarder::new(Arc::downgrade(&endpoint));
+    core.attach_events(Box::new(forwarder))
         .map_err(|error| match error {
             DispatchError::Closed => ErrorReport::new(ServerError::SessionClosed),
             DispatchError::Overloaded => internal(error),

@@ -87,10 +87,6 @@ pub(crate) struct RequestMessage {
     reply: ReplyGuard,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by active sessions, clients task 2")
-)]
 impl RequestMessage {
     pub(super) fn new(
         request: WireRequest,
