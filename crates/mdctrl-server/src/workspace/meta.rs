@@ -8,7 +8,7 @@ use mdctrl_core::{ErrorReport, WorkspaceError};
 use mdctrl_protocol::{WorkspaceId, WorkspaceSchemaVersion};
 use serde::Deserialize;
 
-use super::fs::{Fs, FsMetadata, probe, read_direct};
+use super::fs::{Fs, probe, read_direct};
 use super::leftovers;
 use super::root::unchecked;
 use crate::dispatch::internal;
@@ -71,7 +71,7 @@ impl WorkspaceMeta {
         let (bytes, opened) =
             read_direct(fs, &path, MAX_BYTES).map_err(|_| unchecked(META_FILE))?;
         // Two workspaces with one identity would mix their history and index.
-        if !has_one_name(fs, &path, &opened).map_err(|_| unchecked(META_FILE))? {
+        if !leftovers::has_one_name(fs, &path, &opened).map_err(|_| unchecked(META_FILE))? {
             return Err(state_invalid(
                 "`.mdctrl/meta.toml` is a hard link, so another workspace may share it",
             ));
@@ -102,29 +102,6 @@ impl WorkspaceMeta {
             "{HEADER}workspace_id = \"{}\"\nschema_version = {}\n",
             self.workspace_id, self.schema_version.0
         )
-    }
-
-    /// Returns whether an interrupted write of a new file can have left these bytes.
-    pub(super) fn is_beginning(bytes: &[u8]) -> bool {
-        // `?` stands for a digit of the identifier.
-        let digits = "?".repeat(ID_DIGITS);
-        let version = SCHEMA.0;
-        let form = format!("{HEADER}workspace_id = \"ws-{digits}\"\nschema_version = {version}\n");
-        bytes.len() <= form.len()
-            && bytes.iter().zip(form.bytes()).all(|(found, expected)| {
-                *found == expected || expected == b'?' && found.is_ascii_hexdigit()
-            })
-    }
-}
-
-/// Returns whether nothing but unfinished writes of this file share its content.
-///
-/// A new file gets its name before the temporary name is removed. An interruption in between is
-/// harmless, and the next completion removes the temporary name.
-fn has_one_name(fs: &dyn Fs, path: &Path, opened: &FsMetadata) -> std::io::Result<bool> {
-    match opened.links {
-        None | Some(1) => Ok(true),
-        Some(links) => Ok(links == 1 + leftovers::count_names(fs, path, opened)?),
     }
 }
 

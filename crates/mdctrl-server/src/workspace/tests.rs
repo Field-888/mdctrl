@@ -14,7 +14,6 @@ use mdctrl_core::{ConfigAssembly, ConfigLayer, ConfigOverrides, EffectiveConfig,
 use mdctrl_protocol::domain::workspace::WorkspaceState;
 use mdctrl_protocol::{ErrorInfo, Value};
 
-use super::boundary_tests::LEFTOVERS;
 use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::lock::{LockError, WorkspaceLock};
 use super::open::{Host, OpenedWorkspace, initialize, open};
@@ -25,7 +24,7 @@ use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::dispatch::report_to_error_info;
 use crate::logging::Log;
 use crate::util::testing::TempDir;
-use crate::util::{Fallback, ManualClock};
+use crate::util::{Fallback, ManualClock, create_with};
 
 const ALL_ITEMS: [InitItem; 5] = [
     InitItem::LocalStateDir,
@@ -270,6 +269,8 @@ fn links_never_move_the_state_out_of_the_workspace() {
 /// Real file system that ends the process after a number of changes.
 struct AbortingFs {
     remaining: AtomicUsize,
+    /// Counts every step of a creation, and whether hard links exist.
+    links: Option<bool>,
 }
 
 impl AbortingFs {
@@ -298,7 +299,18 @@ impl Fs for AbortingFs {
         self.count(RealFs.create_dir(path))
     }
     fn create_exclusive(&self, path: &Path, bytes: &[u8], fallback: Fallback) -> io::Result<()> {
-        self.count(RealFs.create_exclusive(path, bytes, fallback))
+        let Some(has_links) = self.links else {
+            return self.count(RealFs.create_exclusive(path, bytes, fallback));
+        };
+        let link = |from: &Path, to: &Path| {
+            if has_links {
+                fs::hard_link(from, to)
+            } else {
+                Err(io::ErrorKind::Unsupported.into())
+            }
+        };
+        let step = || drop(self.count(Ok(())));
+        create_with(path, bytes, fallback, link, &step)
     }
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.count(RealFs.replace(path, bytes))
@@ -341,25 +353,49 @@ fn an_interrupted_initialization_can_be_completed() {
     assert_eq!(aborted, 11);
 }
 
+/// Ends the process between the steps of every creation, with and without hard links.
 #[test]
-fn leftovers_of_interrupted_writes_are_removed() {
-    let directory = TempDir::new();
-    let content = LEFTOVERS[0].1;
-    let others = [
-        ("mdctrl.toml.tmp-x-0", content),
-        ("mdctrl.toml.tmp-1", content),
-        ("a.tmp-1-1", content),
-        ("mdctrl.toml.tmp-1-1", "x"),
-    ];
-    for (name, content) in LEFTOVERS.iter().chain(&others) {
-        directory.write(name, content);
-    }
-    init(directory.path()).unwrap();
-    for (name, _) in LEFTOVERS {
-        assert!(!directory.path().join(name).exists(), "{name}");
-    }
-    for (name, _) in others {
-        assert!(directory.path().join(name).exists(), "{name}");
+fn an_initialization_can_be_completed_after_every_step_of_a_creation() {
+    for links in ["linked", "unlinked"] {
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            let directory = TempDir::new();
+            directory.write(".gitignore", "target/");
+            let action = format!("abort-{links} {steps}");
+            let mut child = TestChild::spawn(directory.path(), &action);
+            let success = child.process.wait().unwrap().success();
+            let meta = directory.path().join(META);
+            // The identity is missing or complete, never empty.
+            let has_meta = meta.exists();
+            assert!(
+                !has_meta
+                    || fs::read_to_string(&meta)
+                        .unwrap()
+                        .contains("schema_version = 1")
+            );
+            let written = files(directory.path());
+            let first = init(directory.path()).unwrap();
+            assert_eq!(first.created.contains(&InitItem::MetaFile), !has_meta);
+            let second = init(directory.path()).unwrap();
+            assert!(second.created.is_empty(), "{action}");
+            assert_eq!(second.workspace_id, first.workspace_id);
+            let (_lock, opened) = start(directory.path(), StartupMode::Full).unwrap();
+            assert_eq!(*opened.workspace.id(), first.workspace_id);
+            // At most the file of the interrupted write is left, as it was.
+            let is_temporary = |name: &Path| name.to_str().unwrap().contains(".tmp-");
+            let left = files(directory.path());
+            let left: Vec<_> = left.iter().filter(|(name, _)| is_temporary(name)).collect();
+            assert!(left.len() <= 1, "{action}: {left:?}");
+            for (name, content) in left {
+                assert_eq!(written.get(name), Some(content), "{action}");
+            }
+            if success {
+                break;
+            }
+        }
+        // Seven directories, one line, and three files with up to three steps each.
+        assert!(steps > 7 + 1 + 3 * 2, "{steps}");
     }
 }
 
@@ -901,10 +937,16 @@ fn child_process() {
         return;
     };
     let root = PathBuf::from(root);
-    if let Some(steps) = action.strip_prefix("abort ") {
+    if let Some((action, steps)) = action.split_once(' ') {
+        let links = match action {
+            "abort-linked" => Some(true),
+            "abort-unlinked" => Some(false),
+            _ => None,
+        };
         let host = Host {
             fs: Arc::new(AbortingFs {
                 remaining: AtomicUsize::new(steps.parse().unwrap()),
+                links,
             }),
             ..Host::default()
         };

@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 
 use super::anchor::Anchor;
 use super::fs::{Fs, read_direct};
-use super::leftovers;
 use crate::logging::Log;
 use crate::util::Clock;
 
@@ -154,7 +153,7 @@ impl ServerFile {
     }
 }
 
-/// Removes what a crashed server left behind. Call this only while the lock is held.
+/// Removes the file of a crashed server. Call this only while the lock is held.
 pub(super) fn remove_stale(fs: &dyn Fs, anchor: &Anchor, log: &Log) {
     let removed = anchor
         .check_state(fs)
@@ -168,16 +167,6 @@ pub(super) fn remove_stale(fs: &dyn Fs, anchor: &Anchor, log: &Log) {
         }
         _ => {}
     }
-    leftovers::remove_of_server_file(fs, anchor, log);
-}
-
-/// Returns whether an interrupted write can have left these bytes.
-pub(super) fn is_beginning(bytes: &[u8]) -> bool {
-    let start = format!("{{\n  \"format\": {FORMAT},\n  \"instance_id\": \"");
-    bytes
-        .iter()
-        .zip(start.bytes())
-        .all(|(found, expected)| *found == expected)
 }
 
 /// Describes the holder of a lock. `None` when the file is missing, damaged or of another

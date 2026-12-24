@@ -56,60 +56,142 @@ fn a_linked_state_directory_is_refused_before_anything_is_deleted() {
     }
 }
 
+/// Neither the name nor the content proves who wrote a file. All of these may belong to the user.
 #[test]
-fn files_of_the_user_survive_even_if_they_are_named_like_leftovers() {
-    let directory = TempDir::new();
-    for (name, _) in LEFTOVERS {
-        directory.write(name, "my own notes");
-    }
-    directory.write("mdctrl.toml.tmp-1-1", "");
-    let before = files(directory.path());
-    init(directory.path()).unwrap();
-    start(directory.path(), StartupMode::Full).unwrap();
-    let after = files(directory.path());
-    for (name, content) in before {
-        assert_eq!(after.get(&name), Some(&content), "{name:?}");
+fn files_that_are_only_named_or_filled_like_leftovers_survive() {
+    let filled = TempDir::new();
+    init(filled.path()).unwrap();
+    for (name, beginning) in LEFTOVERS {
+        let target = name.split_once(".tmp-").unwrap().0;
+        let complete = match fs::read_to_string(filled.path().join(target)) {
+            Ok(content) => content,
+            Err(_) => format!("{beginning}ance_id\": \"1-2\"\n}}"),
+        };
+        let first = complete[..1].to_owned();
+        let longer = format!("{complete}and my own notes\n");
+        let other = format!("{beginning} but not the same");
+        let contents = [
+            "",
+            "my own notes",
+            &first,
+            beginning,
+            &other,
+            &complete,
+            &longer,
+        ];
+        let directory = TempDir::new();
+        for (number, content) in contents.iter().enumerate() {
+            directory.write(&format!("{target}.tmp-123-{number}"), content);
+        }
+        for name in [
+            "tmp-x-0",
+            "tmp-1",
+            "tmp-1-",
+            "tmp--1",
+            "tmp-1-1-1",
+            "tmp-1-1x",
+        ] {
+            directory.write(&format!("{target}.{name}"), beginning);
+        }
+        let before = files(directory.path());
+        for _ in 0..2 {
+            init(directory.path()).unwrap();
+            for mode in [StartupMode::Inspect, StartupMode::Full] {
+                start(directory.path(), mode).unwrap();
+            }
+        }
+        let after = files(directory.path());
+        for (name, content) in before {
+            assert_eq!(after.get(&name), Some(&content), "{name:?}");
+        }
     }
 }
 
-/// The directory is exchanged after a leftover was read and before it is deleted.
+/// Only a second name of an installed file is removed, so no content is ever lost.
 #[cfg(unix)]
 #[test]
-fn a_directory_that_is_exchanged_during_the_cleanup_is_not_touched() {
-    use std::os::unix::fs::symlink;
-    let (name, content) = LEFTOVERS[4];
-    let outside = TempDir::new();
-    outside.write("local.toml.tmp-9-1", content);
-    let directory = TempDir::new();
-    init(directory.path()).unwrap();
-    directory.write(name, content);
-    let (config, target) = (
-        directory.path().join(".mdctrl/config"),
-        outside.path().to_path_buf(),
-    );
-    let host = Host {
-        fs: HookedFs::shared(move |access, path| {
-            // The first look at the state directory after the file was opened.
-            let was_read = access == Access::Metadata && path.ends_with(".mdctrl/lock");
-            if was_read && !config.is_symlink() && IS_OPEN.with(std::cell::Cell::get) {
-                fs::rename(&config, config.with_file_name("moved"))?;
-                symlink(&target, &config)?;
+fn second_names_of_installed_files_are_removed_unless_there_are_others() {
+    let targets = [
+        "mdctrl.toml",
+        ".gitignore",
+        META,
+        ".mdctrl/config/local.toml",
+    ];
+    for target in targets {
+        for is_shared in [false, true] {
+            let directory = TempDir::new();
+            let id = init(directory.path()).unwrap().workspace_id;
+            let before = files(directory.path());
+            let (first, second) = (format!("{target}.tmp-4-0"), format!("{target}.tmp-5-12"));
+            for name in [&first, &second] {
+                fs::hard_link(directory.path().join(target), directory.path().join(name)).unwrap();
             }
-            if access == Access::Open && path.ends_with("local.toml.tmp-9-1") {
-                IS_OPEN.set(true);
+            if is_shared {
+                fs::hard_link(directory.path().join(target), directory.path().join("own")).unwrap();
             }
-            Ok(())
-        }),
-        ..Host::default()
-    };
-    let _ = init_with(&host, directory.path());
-    assert!(directory.path().join(".mdctrl/config").is_symlink());
-    assert_eq!(outside.names(), ["local.toml.tmp-9-1"]);
+            if is_shared && target == META {
+                assert_eq!(code(init(directory.path())), "workspace.state_invalid");
+            } else {
+                assert_eq!(init(directory.path()).unwrap().workspace_id, id);
+            }
+            let after = files(directory.path());
+            assert_eq!(after.get(Path::new(target)), before.get(Path::new(target)));
+            assert_eq!(after.len(), before.len() + if is_shared { 3 } else { 0 });
+        }
+    }
 }
 
+/// The second name, or the installed file, is exchanged between the first look and the deletion.
 #[cfg(unix)]
-thread_local! {
-    static IS_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[test]
+fn a_file_that_takes_a_temporary_name_during_the_cleanup_survives() {
+    use std::os::unix::fs::MetadataExt;
+    let name = "mdctrl.toml.tmp-4-0";
+    for exchanged in [name, "mdctrl.toml"] {
+        for at in 0.. {
+            let directory = TempDir::new();
+            init(directory.path()).unwrap();
+            let target = directory.path().join(exchanged);
+            fs::hard_link(
+                directory.path().join("mdctrl.toml"),
+                directory.path().join(name),
+            )
+            .unwrap();
+            let content = fs::read(&target).unwrap();
+            let looks = std::sync::atomic::AtomicUsize::new(0);
+            let is_exchanged = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (path, done) = (target.clone(), is_exchanged.clone());
+            let host = Host {
+                fs: HookedFs::shared(move |access, found| {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    // Every look at one of the two names, as long as both exist.
+                    let is_look = access == Access::Metadata
+                        && (found.ends_with(name) || found == path)
+                        && fs::metadata(path.with_file_name(name)).is_ok_and(|it| it.nlink() == 2);
+                    if is_look && looks.fetch_add(1, Relaxed) == at {
+                        let other = path.with_file_name("other");
+                        fs::write(&other, "my own notes")?;
+                        fs::rename(&other, &path)?;
+                        done.store(true, Relaxed);
+                    }
+                    Ok(())
+                }),
+                ..Host::default()
+            };
+            let _ = init_with(&host, directory.path());
+            if !is_exchanged.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(at > 1);
+                break;
+            }
+            // Both contents still exist.
+            assert_eq!(fs::read(&target).unwrap(), b"my own notes", "look {at}");
+            let contents = files(directory.path());
+            assert!(
+                contents.values().any(|found| *found == content),
+                "look {at}"
+            );
+        }
+    }
 }
 
 /// A new file has two names for a moment. An interruption then must not look like an alias.

@@ -19,7 +19,7 @@ use crate::util::Fallback;
 pub(crate) const LOCAL_CONFIG: &str = ".mdctrl/config/local.toml";
 pub(super) const GIT_IGNORE: &str = ".gitignore";
 /// Content of a new `.gitignore`.
-pub(super) const IGNORE_LINE: &str = ".mdctrl/\n";
+const IGNORE_LINE: &str = ".mdctrl/\n";
 /// Largest `.gitignore` that gains a line.
 const GIT_IGNORE_LIMIT: u64 = 1024 * 1024;
 /// Largest rule file that is read: the limit and the longest line that can be added to it, so that
@@ -36,12 +36,12 @@ const LOCAL_DIRS: [&str; 6] = [
     ".mdctrl/logs",
 ];
 
-pub(super) const LOCAL_TEMPLATE: &str = "\
+const LOCAL_TEMPLATE: &str = "\
 # Local mdctrl settings for this machine. This file is not shared.
 # Values here override mdctrl.toml where a key may be set locally.
 ";
 
-pub(super) const SHARED_TEMPLATE: &str = "\
+const SHARED_TEMPLATE: &str = "\
 # Shared mdctrl settings. Commit this file.
 #
 # Example:
