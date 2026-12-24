@@ -159,10 +159,10 @@ fn size_is_checked_before_parsing_and_normal_markdown_parses() {
 }
 
 #[test]
-fn unsupported_content_is_rejected_instead_of_dropped() {
+fn invalid_ast_is_rejected_instead_of_dropped() {
     let nodes = vec![
         node(NodeKind::Document, vec![1]),
-        node(NodeKind::Paragraph, Vec::new()),
+        node(NodeKind::Text, Vec::new()),
     ];
     assert_eq!(
         build_doc_model(output("a", nodes)),
