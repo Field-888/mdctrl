@@ -211,6 +211,11 @@ mod tests {
             generation: None,
             response: subscribed(EventScope::Workspace, "s-2"),
         });
+        backend.incoming.push_back(BackendMessage::Response {
+            id: mdctrl_protocol::RequestId::new("r-6").unwrap(),
+            generation: None,
+            response: subscribed(EventScope::Document("docs/a.md".parse().unwrap()), "s-3"),
+        });
         backend
             .incoming
             .push_back(BackendMessage::Closed { error: None });
@@ -226,6 +231,9 @@ mod tests {
                 UiRequest::IndexStatus => "index",
                 UiRequest::DocumentList { .. } => "list",
                 UiRequest::DocumentView { .. } => "view",
+                UiRequest::DocumentOutline { .. } => "outline",
+                UiRequest::DocumentBacklinks { .. } => "backlinks",
+                UiRequest::DocumentMetadata { .. } => "metadata",
                 _ => "other",
             })
             .collect();
@@ -237,6 +245,10 @@ mod tests {
                 "workspace",
                 "index",
                 "list",
+                "subscribe",
+                "outline",
+                "backlinks",
+                "metadata",
                 "view"
             ]
         );

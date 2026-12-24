@@ -1,14 +1,24 @@
 //! View state. The interface owns focus, modes, selection, and cached views.
 
+pub(crate) mod context;
+pub(crate) mod navigation;
+pub(crate) mod tree;
+
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use mdctrl_protocol::domain::document::DocumentSummary;
 use mdctrl_protocol::domain::index::IndexStatus;
 use mdctrl_protocol::domain::view::View;
 use mdctrl_protocol::domain::workspace::WorkspaceStatus;
 use mdctrl_protocol::runtime::JobInfo;
-use mdctrl_protocol::{DocumentPath, ErrorInfo, JobId, SubscriptionId, ViewGeneration, Warning};
+use mdctrl_protocol::{
+    DocumentPath, ErrorInfo, JobId, SubscriptionId, ViewGeneration, Viewport, Warning,
+};
+
+use context::ContextState;
+pub(crate) use navigation::Location;
+use navigation::NavigationStack;
+use tree::FileTreeState;
 
 use crate::input::{InputMode, TextInput};
 
@@ -111,6 +121,8 @@ pub(crate) struct DocumentViewState {
     pub scroll: u32,
     pub selected_link: Option<usize>,
     pub stale: bool,
+    /// Recently accepted views for local scroll cache hits.
+    pub cache: Vec<View>,
 }
 
 impl DocumentViewState {
@@ -123,7 +135,34 @@ impl DocumentViewState {
             scroll: 0,
             selected_link: None,
             stale: false,
+            cache: Vec::new(),
         }
+    }
+
+    /// Stores a view in the bounded viewport cache.
+    pub(crate) fn cache_view(&mut self, view: View) {
+        let version_changed = self
+            .view
+            .as_ref()
+            .is_some_and(|current| current.version != view.version);
+        if version_changed {
+            self.cache.clear();
+        }
+        self.cache
+            .retain(|cached| cached.viewport != view.viewport || cached.version != view.version);
+        self.cache.push(view);
+        if self.cache.len() > 8 {
+            self.cache.remove(0);
+        }
+    }
+
+    /// Looks up a cached view for the requested viewport.
+    pub(crate) fn cached_view(&self, viewport: Viewport) -> Option<View> {
+        let version = self.view.as_ref().map(|view| &view.version)?;
+        self.cache
+            .iter()
+            .find(|cached| &cached.version == version && cached.viewport == viewport)
+            .cloned()
     }
 
     /// Number of lines in the whole document, or zero before the first view.
@@ -197,14 +236,16 @@ pub(crate) struct ViewSession {
     pub subscriptions: Vec<SubscriptionId>,
     pub workspace_status: Option<WorkspaceStatus>,
     pub index_status: Option<IndexStatus>,
-    pub documents: Vec<DocumentSummary>,
+    pub tree: FileTreeState,
+    pub context: ContextState,
+    pub navigation: NavigationStack,
     pub warnings: Vec<Warning>,
     pub status_message: Option<String>,
     pub toasts: Vec<Toast>,
     pub manual_jobs: BTreeMap<JobId, JobInfo>,
-    pub navigation_back: Vec<DocumentPath>,
-    pub navigation_forward: Vec<DocumentPath>,
     pub scroll_offset: usize,
+    pub tree_scroll: usize,
+    pub context_scroll: usize,
     pub search_selection: usize,
     pub generation_counter: u64,
     overlay_stack: Vec<(InputMode, PaneId)>,
@@ -223,14 +264,16 @@ impl ViewSession {
             subscriptions: Vec::new(),
             workspace_status: None,
             index_status: None,
-            documents: Vec::new(),
+            tree: FileTreeState::default(),
+            context: ContextState::default(),
+            navigation: NavigationStack::default(),
             warnings: Vec::new(),
             status_message: None,
             toasts: Vec::new(),
             manual_jobs: BTreeMap::new(),
-            navigation_back: Vec::new(),
-            navigation_forward: Vec::new(),
             scroll_offset: 0,
+            tree_scroll: 0,
+            context_scroll: 0,
             search_selection: 0,
             generation_counter: 0,
             overlay_stack: Vec::new(),
