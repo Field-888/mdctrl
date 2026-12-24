@@ -374,6 +374,58 @@ fn reference_targets_preserve_label_spans() {
 }
 
 #[test]
+fn link_definitions_survive_inside_containers_and_before_paragraph_text() {
+    let source = "[ref]: /url\ntext\n\n[ref]\n";
+    let output = parse_ok(source, &options());
+    let definitions = find(&output, NodeKind::LinkReferenceDefinition);
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(raw(&output, definitions[0].span), "[ref]: /url");
+    let paragraph = find(&output, NodeKind::Paragraph)[0];
+    assert_eq!(raw(&output, paragraph.span), "text");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+
+    let quoted = parse_ok("> [q]: /url\n>\n> [q]\n", &options());
+    let definition = find(&quoted, NodeKind::LinkReferenceDefinition)[0];
+    assert_eq!(raw(&quoted, definition.span), "[q]: /url");
+    let quote = find(&quoted, NodeKind::BlockQuote)[0];
+    assert!(
+        quote.children.iter().any(
+            |child| quoted.ast.nodes[*child as usize].kind == NodeKind::LinkReferenceDefinition
+        )
+    );
+    assert!(quoted.diagnostics.is_empty(), "{:?}", quoted.diagnostics);
+
+    let listed = parse_ok("- [q]: /url\n  text\n\n[q]\n", &options());
+    let definition = find(&listed, NodeKind::LinkReferenceDefinition)[0];
+    assert_eq!(raw(&listed, definition.span), "[q]: /url");
+    assert_eq!(
+        find(&listed, NodeKind::Paragraph)[0].span,
+        bytes(14, 18),
+        "paragraph spans follow the definition after blanking"
+    );
+    assert!(listed.diagnostics.is_empty(), "{:?}", listed.diagnostics);
+}
+
+#[test]
+fn unreferenced_and_duplicate_footnote_definitions_are_retained() {
+    let unreferenced = parse_ok("[^u]: unused\n", &options());
+    let definition = find(&unreferenced, NodeKind::FootnoteDefinition)[0];
+    assert_eq!(
+        raw(&unreferenced, definition.attributes.footnote_label.unwrap()),
+        "u"
+    );
+    assert!(unreferenced.diagnostics.is_empty());
+
+    let duplicates = parse_ok("[^u]: one\n[^u]: two\n", &options());
+    assert_eq!(find(&duplicates, NodeKind::FootnoteDefinition).len(), 2);
+    assert!(
+        codes(&duplicates).contains(&"parse.duplicate_footnote_definition"),
+        "{:?}",
+        duplicates.diagnostics
+    );
+}
+
+#[test]
 fn reference_definition_title_can_follow_the_next_line() {
     let output = parse_ok("[a]: /url\n  \"Title\"\n\n[a]\n", &options());
     let definition = find(&output, NodeKind::LinkReferenceDefinition)[0];
@@ -381,6 +433,20 @@ fn reference_definition_title_can_follow_the_next_line() {
     assert_eq!(raw(&output, reference.target), "/url");
     assert_eq!(raw(&output, reference.title.unwrap()), "Title");
     assert_eq!(raw(&output, definition.span), "[a]: /url\n  \"Title\"");
+
+    let quoted = parse_ok("> [a]: /url\n> \"Title\"\n>\n> [a]\n", &options());
+    let definition = find(&quoted, NodeKind::LinkReferenceDefinition)[0];
+    let reference = definition.attributes.reference.as_ref().unwrap();
+    assert_eq!(raw(&quoted, reference.title.unwrap()), "Title");
+    assert!(quoted.diagnostics.is_empty(), "{:?}", quoted.diagnostics);
+}
+
+#[test]
+fn definitions_inside_code_blocks_are_not_reference_definitions() {
+    let output = parse_ok("```\n[a]: /url\n```\n\n[a]\n", &options());
+    assert_eq!(find(&output, NodeKind::LinkReferenceDefinition).len(), 0);
+    assert_eq!(find(&output, NodeKind::CodeBlock).len(), 1);
+    assert!(codes(&output).contains(&"parse.missing_link_reference"));
 }
 
 #[test]
@@ -432,6 +498,26 @@ fn fatal_limits_do_not_return_partial_output() {
     assert!(matches!(
         parse(Arc::from("> # a"), &options),
         Err(ParseError::DepthLimitExceeded {
+            limit: 1,
+            span: Some(_)
+        })
+    ));
+
+    let mut options = self::options();
+    options.limits.max_depth = 0;
+    assert!(matches!(
+        parse(Arc::from("[a]: /url"), &options),
+        Err(ParseError::DepthLimitExceeded {
+            limit: 0,
+            span: Some(_)
+        })
+    ));
+
+    let mut options = self::options();
+    options.limits.max_nodes = 1;
+    assert!(matches!(
+        parse(Arc::from("[a]: /url"), &options),
+        Err(ParseError::NodeLimitExceeded {
             limit: 1,
             span: Some(_)
         })
@@ -547,6 +633,8 @@ fn child_spans_stay_within_parent_spans() {
         "- a\n- b\n\n1. c\n",
         "| a | b |\n|---|---|\n| 1 | 2 |\n",
         "[^a]: note\n\n[^a]\n",
+        "> [a]: /url\n>\n> [a]\n",
+        "- [a]: /url\n  text\n\n[a]\n",
         "```rust\nfn main() {}\n```\n",
         "$$\nx\n$$\n",
     ];

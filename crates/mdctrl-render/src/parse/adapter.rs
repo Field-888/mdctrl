@@ -8,7 +8,8 @@ use comrak::nodes::{
     AstNode as ComrakNode, LineColumn, ListType, NodeCode, NodeCodeBlock, NodeMath, NodeValue,
     Sourcepos, TableAlignment as ComrakTableAlignment,
 };
-use comrak::{Arena, Options, parse_document};
+use comrak::options::BrokenLinkReference;
+use comrak::{Arena, Options, ResolvedReference, parse_document};
 
 use super::diagnostic::{self, ParseIssue};
 use super::options::ParseOptions;
@@ -1313,6 +1314,7 @@ fn comrak_options(source: &str, content_start: usize, options: &ParseOptions) ->
     comrak.extension.math_code = extensions.math;
     comrak.extension.math_latex = extensions.math;
     comrak.extension.wikilinks_title_after_pipe = extensions.wikilinks;
+    comrak.parse.leave_footnote_definitions = true;
     if extensions.frontmatter {
         let rest = source.get(content_start..).unwrap_or("");
         if rest.starts_with("---") {
@@ -1525,21 +1527,98 @@ fn parse_definition_title_line(
     Some((span_opt(title_start, title_end)?, close_end))
 }
 
-fn add_link_reference_definitions(
+fn strip_content_markers(source: &str, mut start: usize, line_end: usize) -> usize {
+    let bytes = source.as_bytes();
+    loop {
+        let mut cursor = start;
+        let mut spaces = 0;
+        while cursor < line_end && bytes.get(cursor) == Some(&b' ') && spaces < 4 {
+            cursor += 1;
+            spaces += 1;
+        }
+        if spaces > 3 {
+            break;
+        }
+        if cursor < line_end && bytes.get(cursor) == Some(&b'>') {
+            cursor += 1;
+            if cursor < line_end && bytes.get(cursor) == Some(&b' ') {
+                cursor += 1;
+            }
+            start = cursor;
+            continue;
+        }
+        let mut next_start = None;
+        if cursor < line_end && matches!(bytes.get(cursor), Some(b'-' | b'+' | b'*')) {
+            let after = cursor + 1;
+            if after < line_end && matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                next_start = Some(after + 1);
+            }
+        } else {
+            let mut digits = cursor;
+            let mut count = 0usize;
+            while digits < line_end
+                && bytes.get(digits).is_some_and(u8::is_ascii_digit)
+                && count < 10
+            {
+                digits += 1;
+                count += 1;
+            }
+            if count > 0 && digits < line_end && matches!(bytes.get(digits), Some(b'.' | b')')) {
+                let after = digits + 1;
+                if after < line_end && matches!(bytes.get(after), Some(b' ' | b'\t')) {
+                    next_start = Some(after + 1);
+                }
+            }
+        }
+        if let Some(next) = next_start {
+            start = next;
+            continue;
+        }
+        break;
+    }
+    start
+}
+
+fn scan_link_definitions<'b>(
     source: &str,
-    source_map: &SourceMap,
     lines: &LineIndex,
     content_start: usize,
-    ast: &mut Ast,
-    diagnostics: &mut Vec<ParseDiagnostic>,
-    options: &ParseOptions,
-) -> Result<HashMap<String, ByteSpan>, ParseError> {
-    let covered: Vec<ByteSpan> = ast.nodes[ast.root as usize]
-        .children
-        .iter()
-        .map(|id| ast.nodes[*id as usize].span)
-        .collect();
+    root: &'b ComrakNode<'b>,
+) -> Result<Vec<ParsedDefinition>, ParseError> {
+    let mut hard_blockers = Vec::new();
+    let mut paragraphs = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let data = node.data();
+        let is_paragraph = matches!(&data.value, NodeValue::Paragraph);
+        let is_hard_blocker = matches!(
+            &data.value,
+            NodeValue::CodeBlock(_)
+                | NodeValue::HtmlBlock(_)
+                | NodeValue::FrontMatter(_)
+                | NodeValue::Heading(_)
+                | NodeValue::Table(_)
+                | NodeValue::ThematicBreak
+                | NodeValue::FootnoteDefinition(_)
+        );
+        if is_paragraph || is_hard_blocker {
+            let node_span = sourcepos_span(source, content_start, lines, data.sourcepos)?;
+            if is_paragraph {
+                paragraphs.push(node_span);
+            } else {
+                hard_blockers.push(node_span);
+            }
+        }
+        drop(data);
+        let mut children: Vec<&'b ComrakNode<'b>> = node.children().collect();
+        for child in children.drain(..).rev() {
+            stack.push(child);
+        }
+    }
+
     let mut definitions = Vec::new();
+    let mut last_extracted_paragraph: Option<ByteSpan> = None;
+    let mut last_extracted_end_line: Option<usize> = None;
     let mut line = 0usize;
     while line < lines.line_count() {
         let (Some(raw_start), Some(line_end)) = (lines.start(line), lines.content_end(line)) else {
@@ -1547,19 +1626,34 @@ fn add_link_reference_definitions(
             continue;
         };
         let line_start = raw_start.max(content_start);
-        let is_covered = |start: usize| {
-            covered.iter().any(|node_span| {
-                node_span.start() as usize <= start && start < node_span.end() as usize
-            })
+        let candidate = strip_content_markers(source, line_start, line_end);
+        let Some(mut definition) = parse_definition_line(source, candidate, line_end) else {
+            line += 1;
+            continue;
         };
-        if is_covered(line_start) {
+        let definition_start = definition.span.start() as usize;
+        if hard_blockers.iter().any(|node_span| {
+            (node_span.start() as usize) <= definition_start
+                && definition_start < (node_span.end() as usize)
+        }) {
             line += 1;
             continue;
         }
-        let Some(mut definition) = parse_definition_line(source, line_start, line_end) else {
-            line += 1;
-            continue;
-        };
+        let containing_paragraph = paragraphs.iter().copied().find(|node_span| {
+            (node_span.start() as usize) <= definition_start
+                && definition_start < (node_span.end() as usize)
+        });
+        if let Some(paragraph) = containing_paragraph {
+            let starts_paragraph = definition_start == paragraph.start() as usize;
+            let follows_definition = last_extracted_paragraph == Some(paragraph)
+                && last_extracted_end_line
+                    .is_some_and(|end_line| end_line.saturating_add(1) == line);
+            if !starts_paragraph && !follows_definition {
+                line += 1;
+                continue;
+            }
+        }
+        let mut definition_end_line = line;
         if definition.title.is_none()
             && definition.title_continuation
             && let Some(next_line) = line.checked_add(1)
@@ -1568,21 +1662,153 @@ fn add_link_reference_definitions(
                 (lines.start(next_line), lines.content_end(next_line))
         {
             let next_start = next_raw_start.max(content_start);
-            if !is_covered(next_start)
+            let next_candidate = strip_content_markers(source, next_start, next_end);
+            let next_blocked = hard_blockers.iter().any(|node_span| {
+                (node_span.start() as usize) <= next_candidate
+                    && next_candidate < (node_span.end() as usize)
+            });
+            if !next_blocked
                 && let Some((title, close_end)) =
-                    parse_definition_title_line(source, next_start, next_end)
+                    parse_definition_title_line(source, next_candidate, next_end)
                 && let Some(full_span) = span_opt(definition.span.start() as usize, close_end)
             {
                 definition.title = Some(title);
                 definition.span = full_span;
-                definitions.push(definition);
-                line += 2;
-                continue;
+                definition_end_line = next_line;
             }
         }
         definitions.push(definition);
-        line += 1;
+        last_extracted_paragraph = containing_paragraph;
+        last_extracted_end_line = Some(definition_end_line);
+        line = definition_end_line.saturating_add(1);
     }
+    Ok(definitions)
+}
+
+fn build_reference_callback_map(
+    source: &str,
+    source_map: &SourceMap,
+    definitions: &[ParsedDefinition],
+) -> Result<HashMap<String, ResolvedReference>, ParseError> {
+    let mut map: HashMap<String, ResolvedReference> = HashMap::new();
+    for definition in definitions {
+        let key = normalized_span_label(source_map, definition.label)?;
+        if let Entry::Vacant(entry) = map.entry(key) {
+            let url = source
+                .get(definition.target.start() as usize..definition.target.end() as usize)
+                .unwrap_or("")
+                .to_owned();
+            let title = definition
+                .title
+                .and_then(|title| source.get(title.start() as usize..title.end() as usize))
+                .unwrap_or("")
+                .to_owned();
+            entry.insert(ResolvedReference { url, title });
+        }
+    }
+    Ok(map)
+}
+
+fn install_reference_callback(
+    options: &mut Options<'static>,
+    references: HashMap<String, ResolvedReference>,
+) {
+    let references = Arc::new(references);
+    options.parse.broken_link_callback = Some(Arc::new(move |broken: BrokenLinkReference<'_>| {
+        references.get(broken.normalized).cloned()
+    }));
+}
+
+fn blank_definitions(source: &str, definitions: &[ParsedDefinition]) -> Result<String, ParseError> {
+    let mut bytes = source.as_bytes().to_vec();
+    for definition in definitions {
+        let start = definition.span.start() as usize;
+        let end = definition.span.end() as usize;
+        let Some(full_slice) = source.as_bytes().get(start..end) else {
+            return Err(failure(
+                "reference definition span is out of bounds",
+                Some(definition.span),
+            ));
+        };
+        if bytes.get(start..end).is_none() {
+            return Err(failure(
+                "reference definition span is out of bounds",
+                Some(definition.span),
+            ));
+        }
+        let mut cursor = start;
+        let mut first_segment = true;
+        while cursor < end {
+            let mut segment_end = cursor;
+            while segment_end < end
+                && !matches!(full_slice.get(segment_end - start), Some(b'\r' | b'\n'))
+            {
+                segment_end += 1;
+            }
+            let blank_start = if first_segment {
+                cursor
+            } else {
+                strip_content_markers(source, cursor, segment_end)
+            };
+            if blank_start < segment_end
+                && let Some(slice) = bytes.get_mut(blank_start..segment_end)
+            {
+                for byte in slice {
+                    if !matches!(*byte, b'\r' | b'\n') {
+                        *byte = b' ';
+                    }
+                }
+            }
+            first_segment = false;
+            if segment_end >= end {
+                break;
+            }
+            if full_slice.get(segment_end - start) == Some(&b'\r')
+                && full_slice.get(segment_end - start + 1) == Some(&b'\n')
+            {
+                cursor = segment_end + 2;
+            } else {
+                cursor = segment_end + 1;
+            }
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| failure("failed to blank reference definitions", None))
+}
+
+fn definition_parent(ast: &Ast, definition_span: ByteSpan) -> (AstNodeId, usize) {
+    let mut best = (ast.root, 0usize);
+    let mut stack = vec![(ast.root, 0usize)];
+    while let Some((id, depth)) = stack.pop() {
+        let Some(node) = ast.nodes.get(id as usize) else {
+            continue;
+        };
+        if matches!(
+            node.kind,
+            NodeKind::Document
+                | NodeKind::BlockQuote
+                | NodeKind::ListItem
+                | NodeKind::Callout
+                | NodeKind::FootnoteDefinition
+        ) && node.span.start() <= definition_span.start()
+            && definition_span.end() <= node.span.end()
+            && (id == ast.root || depth > best.1)
+        {
+            best = (id, depth);
+        }
+        for child in node.children.iter().rev() {
+            stack.push((*child, depth.saturating_add(1)));
+        }
+    }
+    best
+}
+
+fn insert_link_reference_definitions(
+    source_map: &SourceMap,
+    ast: &mut Ast,
+    diagnostics: &mut Vec<ParseDiagnostic>,
+    options: &ParseOptions,
+    definitions: Vec<ParsedDefinition>,
+) -> Result<HashMap<String, ByteSpan>, ParseError> {
     let mut first: HashMap<String, ByteSpan> = HashMap::new();
     for definition in definitions {
         let key = normalized_span_label(source_map, definition.label)?;
@@ -1595,7 +1821,9 @@ fn add_link_reference_definitions(
                 Some(definition.label),
             )),
         }
-        if options.limits.max_depth < 1 {
+        let (parent, parent_depth) = definition_parent(ast, definition.span);
+        let node_depth = parent_depth.saturating_add(1);
+        if node_depth > options.limits.max_depth {
             return Err(ParseError::DepthLimitExceeded {
                 limit: options.limits.max_depth,
                 span: Some(definition.span),
@@ -1623,7 +1851,13 @@ fn add_link_reference_definitions(
             children: Vec::new(),
             attributes,
         });
-        ast.nodes[ast.root as usize].children.push(id);
+        let Some(parent_node) = ast.nodes.get_mut(parent as usize) else {
+            return Err(failure(
+                "reference definition parent is missing",
+                Some(definition.span),
+            ));
+        };
+        parent_node.children.push(id);
     }
     Ok(first)
 }
@@ -2160,6 +2394,33 @@ fn diagnose_long_lines(
     }
 }
 
+struct Converted {
+    ast: Ast,
+    diagnostics: Vec<ParseDiagnostic>,
+    footnote_labels: Vec<ByteSpan>,
+    text_spans: Vec<ByteSpan>,
+}
+
+enum FirstPass {
+    Ready(Converted),
+    Definitions(Vec<ParsedDefinition>),
+}
+
+fn convert_parsed<'b>(
+    source: &str,
+    options: &ParseOptions,
+    root: &'b ComrakNode<'b>,
+) -> Result<Converted, ParseError> {
+    let mut converter = Converter::new(source, options);
+    let ast = converter.convert_root(root)?;
+    Ok(Converted {
+        ast,
+        diagnostics: converter.diagnostics,
+        footnote_labels: converter.footnote_labels,
+        text_spans: converter.text_spans,
+    })
+}
+
 /// Parses Markdown through `comrak` and converts it into the render AST.
 pub(super) fn parse(
     source: Arc<str>,
@@ -2172,17 +2433,45 @@ pub(super) fn parse(
         0
     };
     let lines = LineIndex::new(&source);
-    let comrak_options = comrak_options(&source, content_start, options);
+    let first_comrak_options = comrak_options(&source, content_start, options);
 
-    let (mut ast, mut diagnostics, footnote_labels, text_spans) = {
-        let mut converter = Converter::new(&source, options);
+    let first_pass = {
         let arena = Arena::new();
-        let root = parse_document(&arena, &source, &comrak_options);
-        let ast = converter.convert_root(root)?;
-        let diagnostics = std::mem::take(&mut converter.diagnostics);
-        let footnote_labels = std::mem::take(&mut converter.footnote_labels);
-        let text_spans = std::mem::take(&mut converter.text_spans);
-        (ast, diagnostics, footnote_labels, text_spans)
+        let root = parse_document(&arena, &source, &first_comrak_options);
+        let definitions = scan_link_definitions(&source, &lines, content_start, root)?;
+        if definitions.is_empty() {
+            FirstPass::Ready(convert_parsed(&source, options, root)?)
+        } else {
+            FirstPass::Definitions(definitions)
+        }
+    };
+
+    let (mut ast, mut diagnostics, footnote_labels, text_spans, definitions) = match first_pass {
+        FirstPass::Ready(converted) => (
+            converted.ast,
+            converted.diagnostics,
+            converted.footnote_labels,
+            converted.text_spans,
+            Vec::new(),
+        ),
+        FirstPass::Definitions(definitions) => {
+            let callback_map = build_reference_callback_map(&source, &source_map, &definitions)?;
+            let blanked = blank_definitions(&source, &definitions)?;
+            let mut second_options = comrak_options(&blanked, content_start, options);
+            install_reference_callback(&mut second_options, callback_map);
+            let converted = {
+                let arena = Arena::new();
+                let root = parse_document(&arena, &blanked, &second_options);
+                convert_parsed(&blanked, options, root)?
+            };
+            (
+                converted.ast,
+                converted.diagnostics,
+                converted.footnote_labels,
+                converted.text_spans,
+                definitions,
+            )
+        }
     };
 
     diagnose_long_lines(&lines, content_start, &mut diagnostics);
@@ -2195,14 +2484,12 @@ pub(super) fn parse(
         options,
         &mut diagnostics,
     );
-    let link_definitions = add_link_reference_definitions(
-        &source,
+    let link_definitions = insert_link_reference_definitions(
         &source_map,
-        &lines,
-        content_start,
         &mut ast,
         &mut diagnostics,
         options,
+        definitions,
     )?;
     let footnote_definitions =
         diagnose_footnote_definitions(&source_map, footnote_labels, &mut diagnostics)?;
