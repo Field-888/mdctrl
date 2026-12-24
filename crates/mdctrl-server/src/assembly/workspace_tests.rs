@@ -690,6 +690,118 @@ fn run_until(fixture: &mut Fixture, name: &str) {
     }
 }
 
+/// The root is replaced after the walk and before the documents are read.
+#[test]
+fn documents_of_a_directory_that_replaced_the_root_are_never_published() {
+    for is_known in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let directory = TempDir::new();
+        init(&directory);
+        directory.write("a.md", "old");
+        directory.write("b.md", "old");
+        if !is_known {
+            gate.set(Some("mdctrl-io"));
+        }
+        let mut fixture = Fixture::start_on(directory, gated(&gate));
+        if is_known {
+            fixture.settle();
+            gate.set(Some("mdctrl-io"));
+            for name in ["a.md", "b.md", "c.md"] {
+                fixture.directory.write(name, "changed");
+            }
+            fixture.clock.advance(Duration::from_secs(10));
+            fixture.links.follow_ups.push(Reconcile);
+            fixture.runtime.advance();
+        }
+        run_until(&mut fixture, "workspace.scan_finished");
+
+        let place = TempDir::new();
+        let place = place.path().join("moved");
+        std::fs::create_dir_all(place.parent().unwrap()).unwrap();
+        let root = fixture.directory.path().to_path_buf();
+        std::fs::rename(&root, &place).unwrap();
+        for name in [".mdctrl/lock", "a.md", "b.md", "c.md"] {
+            fixture.directory.write(name, "from another workspace");
+        }
+        gate.set(None);
+        fixture.settle();
+        let list = fixture.list();
+        assert!(!list.scan_complete);
+        let known: &[&str] = if is_known { &["a.md", "b.md"] } else { &[] };
+        assert_eq!(names(&list), known);
+        for document in &list.documents {
+            assert_eq!(document.state, DocumentState::Unknown);
+            assert_eq!(document.size, Some(ByteSize(3)));
+        }
+        assert_eq!(fixture.status().scan_summary.state, ScanState::Error);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::rename(&place, &root).unwrap();
+        fixture.reconcile();
+        let list = fixture.list();
+        assert!(list.scan_complete);
+        assert_eq!(names(&list).len(), if is_known { 3 } else { 2 });
+        for document in &list.documents {
+            assert_eq!(document.state, DocumentState::Present);
+            assert_ne!(document.size, Some(ByteSize(22)));
+        }
+    }
+}
+
+/// File system that panics in one kind of thread, at a path with this name.
+fn panicking(thread: &'static str, name: &'static str, is_active: &Arc<AtomicBool>) -> Arc<dyn Fs> {
+    let is_active = Arc::clone(is_active);
+    HookedFs::shared(move |_, path| {
+        let current = std::thread::current();
+        let is_thread = current
+            .name()
+            .is_some_and(|found| found.starts_with(thread));
+        if is_thread && path.ends_with(name) && is_active.load(Ordering::SeqCst) {
+            panic!("a file system of the test panics");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_panic_during_a_read_ends_only_that_read() {
+    let is_active = Arc::new(AtomicBool::new(true));
+    let directory = TempDir::new();
+    init(&directory);
+    // More failures than there are reader threads.
+    for name in ["1/bad.md", "2/bad.md", "3/bad.md", "4/bad.md", "good.md"] {
+        directory.write(name, "text");
+    }
+    let mut fixture = Fixture::start_on(directory, panicking("mdctrl-io", "bad.md", &is_active));
+    fixture.settle();
+    assert_eq!(fixture.names().len(), 5);
+    assert_eq!(fixture.find("good.md").state, DocumentState::Present);
+    assert_eq!(fixture.find("1/bad.md").state, DocumentState::Unknown);
+    is_active.store(false, Ordering::SeqCst);
+    fixture.reconcile();
+    assert_eq!(fixture.find("4/bad.md").state, DocumentState::Present);
+    assert!(fixture.list().scan_complete);
+}
+
+#[test]
+fn a_panic_during_a_scan_ends_only_that_scan() {
+    let is_active = Arc::new(AtomicBool::new(false));
+    let directory = TempDir::new();
+    init(&directory);
+    directory.write("a.md", "text");
+    let mut fixture = Fixture::start_on(directory, panicking("mdctrl-scan", "a.md", &is_active));
+    fixture.settle();
+    is_active.store(true, Ordering::SeqCst);
+    fixture.reconcile();
+    assert_eq!(fixture.names(), ["a.md"]);
+    assert_eq!(fixture.find("a.md").state, DocumentState::Unknown);
+    assert_eq!(fixture.status().scan_summary.state, ScanState::Error);
+    is_active.store(false, Ordering::SeqCst);
+    fixture.reconcile();
+    assert_eq!(fixture.find("a.md").state, DocumentState::Present);
+    assert!(fixture.list().scan_complete);
+}
+
 /// The rules change after the walk and before the document is read.
 #[test]
 fn a_document_that_is_ignored_before_its_read_is_not_listed() {

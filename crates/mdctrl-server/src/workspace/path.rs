@@ -64,6 +64,18 @@ impl WorkspaceHandle {
     /// Checks a path from a request. Only a path of the document list passes.
     #[cfg_attr(not(test), expect(dead_code, reason = "called by views, SV-06"))]
     pub(crate) fn resolve(&self, path: &DocumentPath) -> Result<ResolvedPath, ErrorReport> {
+        let resolved = self.resolve_here(path);
+        // Asked at the end, because nothing that was found in another directory counts.
+        if self.is_root_available() {
+            resolved
+        } else {
+            Err(ErrorReport::new(DocumentError::StateUnknown {
+                path: path.clone(),
+            }))
+        }
+    }
+
+    fn resolve_here(&self, path: &DocumentPath) -> Result<ResolvedPath, ErrorReport> {
         let not_found = || ErrorReport::new(DocumentError::NotFound { path: path.clone() });
         let unknown = || ErrorReport::new(DocumentError::StateUnknown { path: path.clone() });
         let resolved = self.check_boundary(path).map_err(|refusal| match refusal {

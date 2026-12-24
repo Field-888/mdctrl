@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
@@ -65,6 +66,8 @@ pub(crate) struct Coverage {
     pub has_other_gap: bool,
     /// The root itself could not be read, or it is not the opened directory any more.
     pub is_root_lost: bool,
+    /// The walk ended early because of a defect. What it did not report is not known.
+    pub is_aborted: bool,
 }
 
 /// The walk of a scan has ended.
@@ -93,6 +96,10 @@ pub(crate) enum Absence {
 pub(crate) struct ScanConfirmed {
     pub scan_id: u64,
     pub results: Vec<(DocumentPath, Absence)>,
+    /// The root is not the opened directory any more.
+    pub is_root_lost: bool,
+    /// The search ended early because of a defect.
+    pub is_aborted: bool,
 }
 
 impl CommandBody for ScanConfirmed {
@@ -116,7 +123,8 @@ pub(crate) enum ScanTask {
 }
 
 impl ScanTask {
-    /// A cancelled task reports nothing, because nobody waits for it any more.
+    /// Every task reports its end, also after a panic. Otherwise the scan would never end. Only a
+    /// cancelled task reports nothing, because nobody waits for it any more.
     pub(crate) fn run(self, inbox: &WorkerInbox, log: &Log) {
         match self {
             Self::Enumerate {
@@ -131,7 +139,16 @@ impl ScanTask {
                     let batch = Box::new(ScanBatch { scan_id, entries });
                     !cancel.is_cancelled() && inbox.send(WorkerMessage::Command(batch))
                 };
-                if let Some(coverage) = enumerate(&workspace, log, &mut send) {
+                let walk = || enumerate(&workspace, log, &mut send);
+                let coverage = catch_unwind(AssertUnwindSafe(walk)).unwrap_or_else(|_| {
+                    log.error("a scan panicked");
+                    Some(Coverage {
+                        is_root_lost: !workspace.is_root_available(),
+                        is_aborted: true,
+                        ..Coverage::default()
+                    })
+                });
+                if let Some(coverage) = coverage {
                     let finished = Box::new(ScanFinished { scan_id, coverage });
                     inbox.send(WorkerMessage::Command(finished));
                 }
@@ -142,10 +159,22 @@ impl ScanTask {
                 cancel,
                 paths,
             } => {
-                let Some(results) = confirm(&workspace, paths, &cancel) else {
-                    return;
+                let search = || confirm(&workspace, paths.clone(), &cancel);
+                let (results, is_aborted) = match catch_unwind(AssertUnwindSafe(search)) {
+                    Ok(Some(results)) => (results, false),
+                    Ok(None) => return,
+                    Err(_) => {
+                        log.error("the search for missing documents panicked");
+                        let unknown = paths.into_iter().map(|path| (path, Absence::Unknown));
+                        (unknown.collect(), true)
+                    }
                 };
-                let confirmed = Box::new(ScanConfirmed { scan_id, results });
+                let confirmed = Box::new(ScanConfirmed {
+                    scan_id,
+                    results,
+                    is_root_lost: !workspace.is_root_available(),
+                    is_aborted,
+                });
                 inbox.send(WorkerMessage::Command(confirmed));
             }
         }

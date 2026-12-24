@@ -5,6 +5,7 @@
 //! are read. The scan is complete when every new document has its first observation.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,6 +56,8 @@ pub(super) struct ReadDone {
     pub path: DocumentPath,
     pub outcome: ReadOutcome,
     pub read_at: Timestamp,
+    /// The root is not the opened directory any more.
+    pub is_root_lost: bool,
 }
 
 impl CommandBody for ReadDone {
@@ -84,6 +87,12 @@ impl ReadQueue {
 
     fn is_pending(&self, path: &DocumentPath) -> bool {
         self.waiting.contains_key(path) || self.running.contains_key(path)
+    }
+
+    /// Drops every read.
+    fn discard_all(&mut self) {
+        self.waiting.clear();
+        self.unwanted.extend(self.running.keys().cloned());
     }
 
     /// Drops every read of a document.
@@ -131,6 +140,10 @@ struct ActiveScan {
     /// Set when the walk has ended.
     coverage: Option<Coverage>,
     is_confirmed: bool,
+    /// The root was replaced while the scan was running.
+    is_root_lost: bool,
+    /// A part of the scan ended because of a defect.
+    is_aborted: bool,
     /// New documents without an observation.
     first_reads: BTreeSet<DocumentPath>,
     /// Documents that were read while the scan was running.
@@ -181,7 +194,7 @@ impl WorkspaceState {
             &context.inbox,
             move |task: ScanTask, inbox| task.run(inbox, &log),
         )?;
-        let clock = Arc::clone(&host.clock);
+        let (clock, log) = (Arc::clone(&host.clock), host.log.clone());
         // Inspection never reads a document.
         let read_threads = match context.mode {
             StartupMode::Full => READ_THREADS,
@@ -194,11 +207,21 @@ impl WorkspaceState {
             MAX_READS,
             &context.inbox,
             move |task: ReadTask, inbox| {
-                let (outcome, read_at) = task.workspace.read(&task.path, clock.as_ref());
+                let read = || task.workspace.read(&task.path, clock.as_ref());
+                // Without a report the document would count as being read for ever.
+                let (outcome, read_at) =
+                    catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|_| {
+                        log.error("reading a document panicked");
+                        let outcome = ReadOutcome::Unknown(CoverageReason::ReadFailed);
+                        (outcome, clock.now())
+                    });
+                let is_root_lost = matches!(outcome, ReadOutcome::Unknown(_))
+                    && !task.workspace.is_root_available();
                 inbox.send(WorkerMessage::Command(Box::new(ReadDone {
                     path: task.path,
                     outcome,
                     read_at,
+                    is_root_lost,
                 })));
             },
         )?;
@@ -249,6 +272,8 @@ impl WorkspaceState {
             seen: BTreeSet::new(),
             coverage: None,
             is_confirmed: false,
+            is_root_lost: false,
+            is_aborted: false,
             first_reads: BTreeSet::new(),
             read_meanwhile: BTreeSet::new(),
             counted: 0,
@@ -265,6 +290,9 @@ impl WorkspaceState {
         let Some(scan) = self.active.as_mut().filter(|scan| scan.id == batch.scan_id) else {
             return;
         };
+        if scan.is_root_lost {
+            return;
+        }
         if self.mode == StartupMode::Inspect {
             scan.counted += u64::try_from(batch.entries.len()).unwrap_or_default();
             return;
@@ -299,15 +327,21 @@ impl WorkspaceState {
             return;
         };
         let coverage = finished.coverage;
+        scan.is_aborted |= coverage.is_aborted;
+        if coverage.is_root_lost || scan.is_root_lost {
+            scan.coverage = Some(coverage);
+            self.lose_root();
+            self.settle();
+            return;
+        }
         let mut unproven = Vec::new();
         let mut unseen = Vec::new();
         for path in self.catalog.existing() {
-            if coverage.is_root_lost || is_uncovered(path, &coverage) {
-                // The walk may have met it before the failure.
-                if coverage.is_root_lost || !scan.seen.contains(path) {
-                    unproven.push(path.clone());
-                }
-            } else if !scan.seen.contains(path) {
+            if scan.seen.contains(path) {
+                // The walk met it, perhaps before a failure.
+            } else if coverage.is_aborted || is_uncovered(path, &coverage) {
+                unproven.push(path.clone());
+            } else {
                 unseen.push(path.clone());
             }
         }
@@ -340,6 +374,12 @@ impl WorkspaceState {
             return;
         };
         scan.is_confirmed = true;
+        scan.is_aborted |= confirmed.is_aborted;
+        if confirmed.is_root_lost || scan.is_root_lost {
+            self.lose_root();
+            self.settle();
+            return;
+        }
         let source = scan.source;
         let now = self.clock.now();
         for (path, absence) in confirmed.results {
@@ -353,6 +393,31 @@ impl WorkspaceState {
         }
         self.start_reads();
         self.settle();
+    }
+
+    /// Marks every document as unknown, because the root is not the opened directory any more.
+    ///
+    /// Reads in progress are given up. Their results may come from another directory, and new
+    /// documents would only be published to say that nothing is known about them.
+    fn lose_root(&mut self) {
+        self.reads.discard_all();
+        self.unstable.clear();
+        let source = match &mut self.active {
+            Some(scan) => {
+                scan.is_root_lost = true;
+                // Nothing is left to find out, whether the search was started or not.
+                scan.is_confirmed = true;
+                scan.first_reads.clear();
+                scan.source
+            }
+            None => ObservationSource::Reconcile,
+        };
+        let now = self.clock.now();
+        let known: Vec<_> = self.catalog.existing().cloned().collect();
+        for path in known {
+            self.catalog
+                .publish(&path, Observed::Unknown, now.clone(), source);
+        }
     }
 
     /// Publishes what the scan found out about a document that it did not meet.
@@ -390,8 +455,16 @@ impl WorkspaceState {
             path,
             outcome,
             read_at,
+            is_root_lost,
         } = done;
-        if self.reads.finish(&path) {
+        let is_wanted = self.reads.finish(&path);
+        if is_wanted && is_root_lost {
+            self.lose_root();
+            // Only a scan can report the state, and only a scan notices when the root is back.
+            if self.active.is_none() {
+                self.scan();
+            }
+        } else if is_wanted {
             self.observe(&path, outcome, read_at);
             if let Some(scan) = &mut self.active {
                 scan.first_reads.remove(&path);
@@ -457,7 +530,7 @@ impl WorkspaceState {
         });
         if is_done && let Some(scan) = self.active.take() {
             let coverage = scan.coverage.unwrap_or_default();
-            let state = if coverage.is_root_lost {
+            let state = if scan.is_root_lost || scan.is_aborted {
                 ScanState::Error
             } else if coverage.has_other_gap || !coverage.failed_regions.is_empty() {
                 ScanState::Incomplete

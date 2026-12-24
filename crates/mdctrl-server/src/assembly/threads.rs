@@ -166,6 +166,9 @@ impl Threads {
 /// Threads that take tasks from one bounded queue.
 ///
 /// Owned by the dispatcher. Dropping the pool ends its threads after their current task.
+///
+/// `work` must report the end of every task, also after a panic. A panic that leaves `work` ends
+/// the thread, which the dispatcher logs.
 pub(crate) struct WorkerPool<T> {
     sender: SyncSender<T>,
     backlog: VecDeque<T>,
@@ -206,11 +209,18 @@ impl<T: Send + 'static> WorkerPool<T> {
     /// Moves waiting tasks into the queue, as far as it has space. Called after a thread has reported a result.
     pub(crate) fn pump(&mut self) {
         while let Some(task) = self.backlog.pop_front() {
-            if let Err(TrySendError::Full(task) | TrySendError::Disconnected(task)) =
-                self.sender.try_send(task)
-            {
-                self.backlog.push_front(task);
-                return;
+            match self.sender.try_send(task) {
+                Ok(()) => {}
+                Err(TrySendError::Full(task)) => {
+                    self.backlog.push_front(task);
+                    return;
+                }
+                // Nobody will ever take a task again, so keeping them would only use memory. The
+                // end of the threads was logged.
+                Err(TrySendError::Disconnected(_)) => {
+                    self.backlog.clear();
+                    return;
+                }
             }
         }
     }

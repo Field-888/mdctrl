@@ -259,6 +259,8 @@ pub(crate) struct Coverage {
     pub has_other_gap: bool,
     /// The root itself could not be read, or it is not the opened directory any more.
     pub is_root_lost: bool,
+    /// The walk ended early because of a defect. What it did not report is not known.
+    pub is_aborted: bool,
 }
 ```
 
@@ -267,6 +269,10 @@ pub(crate) struct Coverage {
 规则文件打不开、超过大小上限，或者注释以外的行不是 UTF-8 时，该目录记为 `rule_unavailable`，能求值的规则仍然生效，其中的文档照常列出。规则文件是管道或设备时不打开它，也不进入该目录。影响整个工作区的规则无法求值时没有对应的目录，只置 `has_other_gap`，扫描同样为 `Incomplete`。
 
 枚举前后都检查根：标识与打开时相同，并且仍含 `.mdctrl/`。根被删除、替换，或挂载点变空时都不会被当作空工作区。
+
+每次读取、缺失确认和 `resolve` 的前后也核对根。只要有一处发现根已被替换，这次扫描就以 `Error` 结束：已列出的文档转为 `Unknown` 并保留旧内容，尚未发布的路径不加入清单，其余读取的结果全部丢弃。原目录移回后，下一次对账恢复正常。不在扫描期间发现时，立即补做一次扫描来更新状态。
+
+枚举、缺失确认和单次读取中的 panic 在各自线程内捕获，并且总会送回一条结束消息，否则扫描会一直停留在 `Scanning`。读取中的 panic 只使该文档成为 `Unknown`。枚举或缺失确认中的 panic 使扫描以 `Error` 结束，没有遇到的文档为 `Unknown`，不会被当作已删除。下一次对账照常进行。
 
 `scan_id` 单调递增。规则变化时旧扫描收到取消信号，带旧编号的批次丢弃。扫描进行中收到的多次对账请求合并为结束后的一次扫描。
 

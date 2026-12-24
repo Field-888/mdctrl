@@ -938,6 +938,28 @@ fn a_full_worker_queue_never_blocks_and_keeps_the_order() {
     assert_eq!(results, expected);
 }
 
+/// Without its threads a pool can only drop tasks. Keeping them would use more and more memory.
+#[test]
+fn a_pool_without_threads_keeps_no_tasks() {
+    let (core, inbox) = ServerCore::new(crate::dispatch::testing::TestCore::setup(
+        StartupMode::Full,
+        16,
+    ));
+    let threads = Threads::default();
+    let work = |_: u32, _: &WorkerInbox| panic!("a worker of the test panics");
+    let mut pool = WorkerPool::start(&threads, "test", 1, 1, &core.worker_inbox(), work).unwrap();
+    pool.submit(0);
+    let stopped = inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(
+        stopped,
+        CoreMessage::Worker(WorkerMessage::Stopped)
+    ));
+    let outcome = threads.wait(Instant::now() + Duration::from_secs(10));
+    assert_eq!(outcome.panicked, ["test-1"]);
+    (1..100).for_each(|task| pool.submit(task));
+    assert_eq!(pool.backlog(), 0);
+}
+
 struct Touch;
 
 impl CommandBody for Touch {
