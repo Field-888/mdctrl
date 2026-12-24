@@ -110,12 +110,6 @@ fn read_layer(
             .map_err(|path| fail(Some(path), "the number is outside the supported range"))?;
         values.insert(key, value);
     }
-    // Core cannot map sections yet and rejects every entry, including the empty `[workspace]` of a
-    // new file. Every other entry still reaches core, which alone knows the valid sections.
-    // Remove this with FD-04, and check that a new workspace still opens.
-    if matches!(values.get("workspace"), Some(Value::Object(section)) if section.is_empty()) {
-        values.remove("workspace");
-    }
     Ok(Some(ConfigLayer {
         kind,
         fingerprint: ConfigFingerprint::new(fingerprint(&bytes)).map_err(internal)?,

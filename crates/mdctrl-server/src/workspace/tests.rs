@@ -667,7 +667,6 @@ fn invalid_configuration_stops_the_start_and_names_its_layer() {
     }
 }
 
-/// Only the empty section of the template is left out until FD-04. Core decides about the rest.
 #[test]
 fn a_syntax_error_names_its_line() {
     let directory = TempDir::new();
@@ -737,7 +736,7 @@ fn a_key_with_an_absolute_path_is_not_sent_to_clients() {
     }
 }
 
-/// Stands in for the section mapping of FD-04 and understands one key.
+/// Stands in for the section mapping of core and understands one key.
 fn assemble_exclude(
     layers: &[ConfigLayer],
     _: &ConfigOverrides,

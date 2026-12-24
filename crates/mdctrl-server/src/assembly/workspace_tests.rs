@@ -301,7 +301,7 @@ fn the_first_scan_publishes_every_document_and_one_event() {
     assert_eq!(status.scan_summary.state, ScanState::Ready);
     assert_eq!(status.scan_summary.documents, 2);
     assert_eq!(status.scan_summary.updated_at, after.scan_updated_at);
-    assert_eq!(status.config_summary.sections, [""; 0]);
+    assert_eq!(status.config_summary.sections, ["workspace"]);
     assert_eq!(status.lock.unwrap().pid, std::process::id());
 }
 

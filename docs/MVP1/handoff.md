@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01 至 SV-04 已实现，接着做 SV-05，实现观察与解析 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01、SV-02 以及 SV-03、SV-04 的主体已实现。先用真实 transport 补齐 SV-03、SV-04 的用例，再做 SV-05，实现观察与解析 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2，实现握手、请求表与取消 |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -24,7 +24,7 @@
 | --- | --- | --- | --- |
 | FS-01、FS-02、FS-04 | `protocol/src/base/`、`ids.rs`、`value.rs`、`validate.rs`、`runtime/` | 实现 | `protocol/tests/contract.rs` 与单元测试 |
 | FS-03 | `protocol/src/registry.rs`、`codec.rs`、`domain/` | 实现 | 同上，`server/src/assembly/catalog.rs` |
-| FS-05 | `core/src/workspace/` | 部分，配置组装见 FD-04 | `core/tests/domain.rs` |
+| FS-05 | `core/src/workspace/` | 实现 | `core/tests/domain.rs`、`config.rs` |
 | FS-06、FS-07、FS-09 | `core/src/document/`、`history/`、`error.rs` | 实现 | `core/tests/domain.rs` |
 | FS-08 | `core/src/bus/` | 实现 | `core/tests/bus.rs` |
 | FS-10 | `render/src/parse/`、`doc_model/` | 签名 | `render/tests/pipeline.rs`、`server/src/media/mod.rs` |
@@ -47,7 +47,7 @@
 | SC-13～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore` |
-| SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，等待会话调用 | 同上，`server/src/assembly/tests.rs` |
+| SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，已由会话调用 | 同上，`server/src/assembly/tests.rs` |
 | SX-03 | `server/src/assembly/catalog.rs`、`route.rs` | 实现 | `server/src/assembly/catalog.rs`、`tests.rs` |
 | SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 契约已定义，会话侧未实现 | `transport/tests.rs`，用记录器 |
 
@@ -61,7 +61,6 @@
 
 | 位置 | 当前行为 | 替换任务 |
 | --- | --- | --- |
-| `core/src/workspace/config.rs` | 任何非空配置都返回 `workspace.config_invalid` | FD-04 |
 | `render/src/source/text.rs` | 只解码数字实体和少量命名实体，其余按原文保留 | FD-08 |
 | `render/src/parse/mod.rs` | 检查大小与源码后返回 `ParserFailure` | FD-08 |
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
