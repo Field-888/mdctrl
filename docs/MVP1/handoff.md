@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
 | ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01 至 SV-04 已实现，接着做 SV-05，实现观察与解析 |
-| silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2，实现握手、请求表与取消 |
+| silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 第二轮任务 4、6、7、8 与 9、10（`feat/1-clients`）；`start_embedded` 开放后补真实 server 联调 |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
 
@@ -33,25 +33,25 @@
 | FS-13 | `render/src/keys.rs` | 实现 | `server/src/media/mod.rs` |
 | FS-14、SX-07 | `server/src/media/mod.rs` | 实现文本占位，降级诊断随 FD-10 | 同文件 |
 | FC-01、FC-02 | `protocol/src/runtime/`、`domain/`、`base/error.rs` | 实现 | `cli/src/tui_backend.rs`、`tui/src/backend.rs` |
-| FC-03、FC-04、FC-06 | `protocol/src/domain/view.rs`、`base/range.rs`、`domain/search.rs` | 类型已实现，尚无栅格化与跳转 | 消费方测试尚未覆盖 |
-| FC-05、FC-07 | 无 | 未实现，属 FD-10 与 clients 4、5 | 尚未覆盖 |
+| FC-03、FC-04、FC-06 | `protocol/src/domain/view.rs`、`base/range.rs`、`domain/search.rs` | 部分：TUI 栅格化、显示安全与基础跳转已实现；检索命中的完整 `JumpCheck` 与元数据命中待补 | `tui/src/raster/`、`tui/src/event.rs` |
+| FC-05、FC-07 | 无 | 实现（clients 4、5） | `tui/src/raster/width.rs`、`tui/src/event.rs`、`cli/src/output/sanitize.rs` |
 | SC-01 | `server/src/assembly/start.rs`、`options.rs`，`workspace/` | 实现 | `server/tests/public_api.rs`、`cli/tests/public_contract.rs`、`server/src/workspace/tests.rs` |
 | SC-02、SC-03 | `server/src/assembly/start.rs`，目录在 `catalog.rs` | 部分，启动流程与两种目录已实现，公共入口仍返回 `internal`，见第 3 节 | `server/tests/public_api.rs`、`server/src/assembly/workspace_tests.rs`、`catalog.rs` |
 | SC-04、SX-08 | `server/src/assembly/shutdown.rs`、`transport/mod.rs` | 实现，包括线程、`server.json` 与工作区锁 | `server/src/assembly/tests.rs`、`workspace_tests.rs`、`transport/tests.rs` |
-| SC-05 | `server/src/transport/` | 部分，关闭与排空已实现，握手未实现 | `transport/tests.rs` |
-| SC-06、SC-07、SC-09 | `server/src/transport/embedded.rs` | 签名 | `transport/tests.rs`、`cli/tests/public_contract.rs` |
-| SC-08、SX-04 | `server/src/policy/mod.rs` | 实现，等待会话调用 | 同文件 |
+| SC-05 | `server/src/transport/` | 实现（clients 2） | `transport/tests.rs`、`cli/tests/public_contract.rs` |
+| SC-06、SC-07、SC-09 | `server/src/transport/{embedded,endpoint,request,event,job}.rs` | 实现（clients 2、3）；`start_embedded` 仍返回 `internal` | `transport/tests.rs`、`cli/src/tui_backend.rs` 脚本化测试 |
+| SC-08、SX-04 | `server/src/policy/mod.rs` | 实现，已由会话调用 | 同文件 |
 | SC-10 | `server/src/dispatch/error.rs` | 实现 | 同文件 |
 | SC-11 | `server/src/workspace/service.rs` | 实现，历史与索引的警告随对应任务加入 | `server/src/assembly/workspace_tests.rs` |
 | SC-12 | `server/src/document/` | 部分，标题与标签见 SV-05 | 同上 |
 | SC-13～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
-| SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
+| SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 实现；`CliBackend` 以脚本化会话测试为主 | `cli/src/error.rs`、`cli/tests/cli.rs`、`tui/src/backend.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore` |
 | SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，等待会话调用 | 同上，`server/src/assembly/tests.rs` |
 | SX-03 | `server/src/assembly/catalog.rs`、`route.rs` | 实现 | `server/src/assembly/catalog.rs`、`tests.rs` |
-| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 契约已定义，会话侧未实现 | `transport/tests.rs`，用记录器 |
+| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现（clients 2、3）；Job 的执行、进度与终态由 SV-10、SV-15 接入 | `transport/tests.rs`，用记录器 |
 
-`Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，只用脚本化会话测试过。
+`Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，目前主要用脚本化会话测试；`start_embedded` 开放后需补真实会话复核。
 
 测试替身：`server/src/dispatch/testing.rs` 提供内存 `ServerCore` 与回复、事件、Job 记录器，`tui/src/testkit.rs` 提供脚本化后端与内存终端。二者只在单元测试中编译，通过不代表真实联调通过。
 
@@ -67,26 +67,24 @@
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
 | `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
 | `server/src/assembly/start.rs` | 目录中的原语全部有实现之前，`start_embedded` 返回 `internal`，不访问文件，不启动线程 | `Full` 到 SV-16，`Inspect` 到 SV-10 |
-| `server/src/transport/embedded.rs` | `hello` 返回 `InvalidState`，其余请求返回 `runtime.handshake_required` | clients 2、3 |
-| `server/src/transport/endpoint.rs` | 没有订阅，事件全部丢弃 | clients 3 |
-| `tui/src/app.rs` | 除中断外返回 `TuiError::Terminal` | clients 5 |
-| `cli/src/lib.rs` | 五个命令按未知参数处理，退出码为 1 | clients 4、8 |
+| `cli/src/lib.rs` | 仅 `open` 生命周期仍返回占位错误；`init`/`status`/`search`/`find` 已实现（`status`/`search`/`find` 的 server 成功路径待 `start_embedded` 开放） | clients 8 |
 
-接通后会用到、目前没有生产调用方的内部项带有 `expect(dead_code)`，并注明任务。接通后编译器会提示这些标注已多余，此时删除。`policy` 的 `SessionContext` 使用 `allow`，需要手动删除。
+clients 相关模块当前没有残留的 `expect(dead_code)`/`allow(dead_code)` 标注；后续接通临时项时若编译器提示标注多余，需一并清理。
 
 ## 4 待确认与后续补充
 
 需要双方确认：
 
-- **Job 失败事件**：[tui-interaction](design/clients/tui-interaction.md) 要求收到 `runtime.job.failed` 时显示 `ErrorInfo`，但 [protocol 5.6](design/foundation/protocol.md#56-index) 没有为 Job 载荷定义错误字段。当前六个 `runtime.job.*` 事件都只携带 `JobInfo`，没有增加字段，错误详情从 `index.failed` 或 `IndexStatus.last_error` 取得。由 Field-888 与 silkage15 确认。
+- **Job 失败事件（已确认）**：`runtime.job.failed` 保持只携带 `JobInfo`，不扩展协议字段；失败详情从 `index.failed` 或 `IndexStatus.last_error` 获取，无法确认错误归属当前任务时 TUI 只提示任务失败。Field-888 在 #33 描述中确认，silkage15 与 ylgd0915 一致，详见 [interfaces.md 8.4](interfaces.md#84-设计歧义与文档差异)。
 - **事件 topic 前缀**：core 长期文档与 P4 不一致，代码按 P4 实现。
 
 由各方向补充：
 
-- clients 5：`TerminalIo` 目前只有进入、恢复与尺寸，输入与绘制方法随终端依赖一起加入。`ThemeName` 暂为 `Light` 与 `Dark`。
-- clients 4：server 不导出 `ErrorReport`，CLI 不能在函数签名中写出它，须在 `map_err` 中直接调用 `report_to_error_info`。
+- clients 4/5：`TerminalIo` 的 `poll`/`draw`/`set_cursor`/`capabilities`、主题、输入与栅格化已随 `c45cab8` 合入；CLI 通过 `report_to_error_info` 映射服务端错误，不依赖 `ErrorReport` 公开导出。
+- clients 6/7/8：任务 8 的 CLI `open`、TUI 真实 server 联调，以及任务 6/7 的完整 `JumpCheck`、元数据命中切换与多片段折行链接分组等细节仍待收敛，见 #27。
+- clients 10：固定语料用例已决定纳入 CI，工作流使用完整历史 checkout，并单独运行 `the_fixed_corpus`（ignored）用例，见 `.github/workflows/ci.yml`。
 
-真实联调尚未进行，包括 embedded 握手与请求、事件与 Job、关闭与锁、终端界面。
+`init_workspace` 已接入真实实现；embedded 握手、请求、事件、关闭与锁的 server 侧真实 transport 用例已在 `feat/1-server` 后续提交中补充，尚未合入本分支。`start_embedded` 仍返回 `internal`，CLI `status`/`search`/`find` 与 TUI 成功路径当前主要依赖脚本化后端，待 `Inspect`（SV-10）与 `Full`（SV-16）开放后补真实联调。
 
 ## 5 依赖
 
@@ -98,5 +96,10 @@
 | `ignore` 0.4 | 扫描目录与匹配忽略规则 | Unlicense OR MIT |
 | `sha2` 0.11 | 内容指纹与 WorkspaceId | MIT OR Apache-2.0 |
 | `toml` 1.2 | 读取配置与 `meta.toml` | MIT OR Apache-2.0 |
+| `ratatui` 0.30 | 终端后端与缓冲区适配 | MIT |
+| `crossterm` 0.29 | 终端原始模式、输入事件与恢复 | MIT |
+| `unicode-width` 0.2 | 本地 UI 文本宽度与 Cell 计算 | MIT OR Apache-2.0 |
+| `unicode-segmentation` 1 | 字素簇切分与组合字符处理 | MIT OR Apache-2.0 |
+| `signal-hook` 0.3 | SIGINT/SIGTERM 处理与有序关闭 | MIT OR Apache-2.0 |
 
-对二进制体积的影响尚未测量。其余已批准的依赖由使用它们的任务加入，见 [interfaces.md 第 8.2 节](interfaces.md#82-接口与依赖决策)。
+开发依赖：`insta`（Apache-2.0）、`proptest`（MIT OR Apache-2.0），仅用于测试构建。clients 第一轮记录 release 体积基线：TUI 依赖接入后为 333 KiB，`signal-hook` 接入后为 341 KiB（+8 KiB）；其余依赖（含 `libsimple`）待相关任务合并后复测。其余已批准的依赖由使用它们的任务加入，见 [interfaces.md 第 8.2 节](interfaces.md#82-接口与依赖决策)。
