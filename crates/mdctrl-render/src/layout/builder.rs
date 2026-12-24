@@ -28,10 +28,17 @@ struct PrefixPart {
 }
 
 #[derive(Clone)]
+enum SourcePrefix {
+    Quote,
+    Spaces(usize),
+}
+
+#[derive(Clone)]
 struct PrefixLayer {
     first: Vec<PrefixPart>,
     rest: Vec<PrefixPart>,
     used: bool,
+    source_prefix: Option<SourcePrefix>,
 }
 
 struct LayoutBuilder<'a> {
@@ -282,7 +289,13 @@ impl<'a> LayoutBuilder<'a> {
         let reserved = segments
             .iter()
             .flat_map(|segment| segment.iter())
-            .map(|atom| if atom.tab { 1 } else { atom.width })
+            .map(|atom| {
+                if atom.tab {
+                    width::TAB_STOP
+                } else {
+                    atom.width
+                }
+            })
             .max()
             .unwrap_or(0)
             .min(self.width);
@@ -395,15 +408,11 @@ impl<'a> LayoutBuilder<'a> {
                         format!("[^{label}]")
                     };
                     let style = Self::base_style(base_token);
-                    let transformed = self
-                        .model
-                        .source_map
-                        .slice(item.span)
-                        .map_or(true, |raw| raw != text_value);
-                    let atom =
-                        text::atom_unit(&text_value, Some(item.span), transformed, style, None);
+                    let (atoms, controls) =
+                        text::atoms_from_text(&text_value, Some(item.span), true, style, None);
+                    self.record_control_spans(&controls)?;
                     if let Some(current) = segments.last_mut() {
-                        current.push(atom);
+                        current.extend(atoms);
                     }
                 }
                 InlineKind::Html { raw_span } => {
@@ -513,7 +522,7 @@ impl<'a> LayoutBuilder<'a> {
         style: ResolvedStyle,
     ) -> Result<Vec<Atom>, LayoutError> {
         let (text_value, span) = self.media_source_text(block_id, media_id)?;
-        let (atoms, controls) = text::atoms_from_text(&text_value, Some(span), false, style, link);
+        let (atoms, controls) = text::atoms_from_text(&text_value, Some(span), true, style, link);
         self.record_control_spans(&controls)?;
         Ok(atoms)
     }
@@ -595,6 +604,7 @@ impl<'a> LayoutBuilder<'a> {
                         style,
                     }],
                     used: false,
+                    source_prefix: Some(SourcePrefix::Quote),
                 });
                 let result = self.layout_blocks(children, StyleToken::Quote, true);
                 self.prefixes.pop();
@@ -648,7 +658,7 @@ impl<'a> LayoutBuilder<'a> {
                 WrapMode::Text,
             ),
             (BlockKind::FootnoteDefinition { label }, BlockContent::Blocks(children)) => {
-                let marker = format!("[^{label}] ");
+                let marker = self.sanitized_prefix_text(&format!("[^{label}] "), block.span)?;
                 let width = width::text_width(&marker);
                 let style = Self::marker_style();
                 self.prefixes.push(PrefixLayer {
@@ -661,6 +671,7 @@ impl<'a> LayoutBuilder<'a> {
                         style,
                     }],
                     used: false,
+                    source_prefix: None,
                 });
                 let result = self.layout_blocks(children, base_token, true);
                 self.prefixes.pop();
@@ -725,6 +736,7 @@ impl<'a> LayoutBuilder<'a> {
             } else {
                 "- ".to_owned()
             };
+            let source_indent = width::text_width(&marker) as usize;
             if let Some(done) = task {
                 marker.push_str(if done { "[x] " } else { "[ ] " });
             }
@@ -740,6 +752,7 @@ impl<'a> LayoutBuilder<'a> {
                     style,
                 }],
                 used: false,
+                source_prefix: Some(SourcePrefix::Spaces(source_indent)),
             });
             let before = self.lines.len();
             let mut result = match &item.content {
@@ -778,12 +791,98 @@ impl<'a> LayoutBuilder<'a> {
         }
         let style = Self::base_style(token);
         for line_span in lines {
+            let line_span = self.strip_source_prefixes(line_span)?;
             let pieces = text::raw_pieces(&self.model.source_map, line_span)?;
             let (atoms, controls) = text::atoms_from_pieces(pieces, style, None);
             self.record_control_spans(&controls)?;
             self.emit_flow(block.id, kind, vec![atoms], mode, Some(line_span))?;
         }
         Ok(())
+    }
+
+    fn strip_source_prefixes(&self, mut span: ByteSpan) -> Result<ByteSpan, LayoutError> {
+        for layer in &self.prefixes {
+            let Some(kind) = &layer.source_prefix else {
+                continue;
+            };
+            let raw = self.model.source_map.slice(span)?;
+            let bytes = raw.as_bytes();
+            let consumed = match kind {
+                SourcePrefix::Quote => {
+                    let mut index = 0usize;
+                    let mut spaces = 0usize;
+                    while index < bytes.len() && bytes[index] == b' ' && spaces < 3 {
+                        index += 1;
+                        spaces += 1;
+                    }
+                    if bytes.get(index) != Some(&b'>') {
+                        0
+                    } else {
+                        index += 1;
+                        if bytes
+                            .get(index)
+                            .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+                        {
+                            index += 1;
+                        }
+                        index
+                    }
+                }
+                SourcePrefix::Spaces(count) => {
+                    let available = bytes.iter().take_while(|byte| **byte == b' ').count();
+                    if available >= *count { *count } else { 0 }
+                }
+            };
+            if consumed > 0 {
+                let consumed =
+                    u32::try_from(consumed).map_err(|_| LayoutError::LineCountOverflow)?;
+                let start = span
+                    .start()
+                    .checked_add(consumed)
+                    .ok_or(LayoutError::LineCountOverflow)?;
+                span = ByteSpan::new(start, span.end())?;
+            }
+        }
+        Ok(span)
+    }
+
+    fn strip_source_prefix_text<'b>(&self, mut line: &'b str) -> &'b str {
+        for layer in &self.prefixes {
+            let Some(kind) = &layer.source_prefix else {
+                continue;
+            };
+            let bytes = line.as_bytes();
+            let consumed = match kind {
+                SourcePrefix::Quote => {
+                    let mut index = 0usize;
+                    let mut spaces = 0usize;
+                    while index < bytes.len() && bytes[index] == b' ' && spaces < 3 {
+                        index += 1;
+                        spaces += 1;
+                    }
+                    if bytes.get(index) != Some(&b'>') {
+                        0
+                    } else {
+                        index += 1;
+                        if bytes
+                            .get(index)
+                            .is_some_and(|byte| matches!(byte, b' ' | b'\t'))
+                        {
+                            index += 1;
+                        }
+                        index
+                    }
+                }
+                SourcePrefix::Spaces(count) => {
+                    let available = bytes.iter().take_while(|byte| **byte == b' ').count();
+                    if available >= *count { *count } else { 0 }
+                }
+            };
+            if consumed > 0 {
+                line = &line[consumed..];
+            }
+        }
+        line
     }
 
     fn split_source_lines(&self, span: ByteSpan) -> Vec<ByteSpan> {
@@ -827,7 +926,44 @@ impl<'a> LayoutBuilder<'a> {
         }
         let style = Self::base_style(StyleToken::Muted);
         let atom = text::generated_atom(&"─".repeat(available as usize), style, None);
-        self.emit_line_atoms(block.id, LineKind::Rule, vec![atom], None)
+        self.emit_line_atoms(block.id, LineKind::Rule, vec![atom], Some(block.span))
+    }
+
+    fn sanitized_prefix_text(
+        &mut self,
+        text: &str,
+        source: ByteSpan,
+    ) -> Result<String, LayoutError> {
+        let mut sanitized = String::with_capacity(text.len());
+        let mut controls = Vec::new();
+        for character in text.chars() {
+            let (replacement, is_control) = width::sanitize_char(character);
+            if is_control {
+                controls.push(Some(source));
+            }
+            sanitized.push(if replacement == '\n' {
+                ' '
+            } else {
+                replacement
+            });
+        }
+        self.record_control_spans(&controls)?;
+        Ok(sanitized)
+    }
+
+    fn callout_header_span(&self, block: &DocBlock) -> ByteSpan {
+        let start = block.span.start() as usize;
+        let end = block.span.end() as usize;
+        let first_line_len = self
+            .model
+            .source_map
+            .as_str()
+            .get(start..end)
+            .and_then(|raw| raw.find(['\r', '\n']))
+            .and_then(|length| u32::try_from(length).ok());
+        first_line_len
+            .and_then(|length| ByteSpan::new(block.span.start(), block.span.start() + length).ok())
+            .unwrap_or(block.span)
     }
 
     fn layout_callout(
@@ -842,14 +978,21 @@ impl<'a> LayoutBuilder<'a> {
             header.push(' ');
             header.push_str(title);
         }
+        let header_span = self.callout_header_span(block);
         let style = Self::base_style(StyleToken::Quote);
         let (atoms, controls) = text::atoms_from_text(&header, None, false, style, None);
         let controls: Vec<Option<ByteSpan>> = controls
             .into_iter()
-            .map(|span| span.or(Some(block.span)))
+            .map(|span| span.or(Some(header_span)))
             .collect();
         self.record_control_spans(&controls)?;
-        self.emit_flow(block.id, LineKind::Text, vec![atoms], WrapMode::Text, None)?;
+        self.emit_flow(
+            block.id,
+            LineKind::Text,
+            vec![atoms],
+            WrapMode::Text,
+            Some(header_span),
+        )?;
         let style = Self::base_style(StyleToken::Quote);
         self.prefixes.push(PrefixLayer {
             first: vec![PrefixPart {
@@ -861,6 +1004,7 @@ impl<'a> LayoutBuilder<'a> {
                 style,
             }],
             used: false,
+            source_prefix: None,
         });
         let result = self.layout_blocks(children, StyleToken::Quote, true);
         self.prefixes.pop();
@@ -883,7 +1027,7 @@ impl<'a> LayoutBuilder<'a> {
             lines.pop();
         }
         if lines.is_empty() {
-            let (atoms, controls) = text::atoms_from_text("", Some(span), false, style, None);
+            let (atoms, controls) = text::atoms_from_text("", Some(span), true, style, None);
             self.record_control_spans(&controls)?;
             self.emit_flow(
                 block.id,
@@ -895,7 +1039,8 @@ impl<'a> LayoutBuilder<'a> {
             return Ok(());
         }
         for line in lines {
-            let (atoms, controls) = text::atoms_from_text(line, Some(span), false, style, None);
+            let line = self.strip_source_prefix_text(line);
+            let (atoms, controls) = text::atoms_from_text(line, Some(span), true, style, None);
             self.record_control_spans(&controls)?;
             self.emit_flow(
                 block.id,
@@ -1040,11 +1185,22 @@ impl<'a> LayoutBuilder<'a> {
                 Vec::new(),
             ));
         }
+        let prefix_width = self.compressed_prefix_width();
+        let mut column_starts = Vec::with_capacity(columns);
+        let mut column_start = prefix_width;
+        for width in &widths {
+            column_starts.push(column_start);
+            column_start = column_start.saturating_add(*width).saturating_add(3);
+        }
         for (row_index, row) in rows.iter().enumerate() {
             let mut wrapped_cells: Vec<Vec<Vec<Atom>>> = Vec::with_capacity(columns);
             for (column, width) in widths.iter().enumerate() {
                 let segments = &cell_data[row_index][column];
-                wrapped_cells.push(self.wrap_cell_segments(segments, *width)?);
+                wrapped_cells.push(self.wrap_cell_segments(
+                    segments,
+                    *width,
+                    column_starts[column],
+                )?);
             }
             let row_height = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1);
             for line_index in 0..row_height {
@@ -1104,6 +1260,7 @@ impl<'a> LayoutBuilder<'a> {
         &mut self,
         segments: &[Vec<Atom>],
         width: u32,
+        start_column: u32,
     ) -> Result<Vec<Vec<Atom>>, LayoutError> {
         let mut lines = Vec::new();
         for segment in segments {
@@ -1111,7 +1268,8 @@ impl<'a> LayoutBuilder<'a> {
                 lines.push(Vec::new());
                 continue;
             }
-            let wrapped = text::wrap_atoms(segment.clone(), width.max(1), 0, WrapMode::Text);
+            let wrapped =
+                text::wrap_atoms(segment.clone(), width.max(1), start_column, WrapMode::Text);
             self.record_wrap_diagnostics(wrapped.diagnostics)?;
             if wrapped.lines.is_empty() {
                 lines.push(Vec::new());
@@ -1206,7 +1364,7 @@ impl<'a> LayoutBuilder<'a> {
             .model
             .footnotes
             .iter()
-            .filter(|note| note.number.is_some())
+            .filter(|note| note.number.is_some() && !note.blocks.is_empty())
             .collect();
         notes.sort_by_key(|note| note.number);
         if notes.is_empty() {
@@ -1230,6 +1388,7 @@ impl<'a> LayoutBuilder<'a> {
                     style,
                 }],
                 used: false,
+                source_prefix: None,
             });
             let result = self.layout_blocks(&note.blocks, StyleToken::Text, true);
             self.prefixes.pop();
@@ -1331,19 +1490,17 @@ fn min_fragment_width(segments: &[Vec<Atom>]) -> u32 {
 }
 
 fn natural_width(segments: &[Vec<Atom>]) -> u32 {
-    let atom_width = |atom: &Atom| {
-        if atom.tab {
-            width::TAB_STOP
-        } else {
-            atom.width
-        }
-    };
     segments
         .iter()
         .map(|atoms| {
-            atoms
-                .iter()
-                .fold(0u32, |total, atom| total.saturating_add(atom_width(atom)))
+            atoms.iter().fold(0u32, |column, atom| {
+                if atom.tab {
+                    let spaces = width::TAB_STOP - (column % width::TAB_STOP);
+                    column.saturating_add(spaces.max(1))
+                } else {
+                    column.saturating_add(atom.width)
+                }
+            })
         })
         .max()
         .unwrap_or(0)

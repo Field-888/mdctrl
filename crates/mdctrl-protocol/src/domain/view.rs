@@ -1,6 +1,6 @@
 //! Semantic view of a document.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::common::{LinkKind, Severity};
 use crate::base::{DocumentPath, DocumentVersion, SourceSpan, Viewport};
@@ -121,7 +121,19 @@ pub struct ViewDiagnostic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_span: Option<SourceSpan>,
     /// Related source ranges.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_related",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub related: Vec<SourceSpan>,
+}
+
+fn deserialize_related<'de, D>(deserializer: D) -> Result<Vec<SourceSpan>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<SourceSpan>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Media referenced by a view.
@@ -335,11 +347,13 @@ mod tests {
         let mut view = view(Vec::new());
         let raw = "A\u{1b}B\u{07}C\u{7f}D\u{9b}E\u{202e}F\u{2066}G\rH\nI\u{2028}J\tK👨‍👩‍👧‍👦";
         view.lines[0].spans[0].text = raw.to_owned();
+        view.lines[0].spans[0].link.as_mut().unwrap().target = raw.to_owned();
         view.diagnostics[0].message = raw.to_owned();
         let encoded = serde_json::to_string(&view).unwrap();
         let decoded: View = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, view);
         assert_eq!(decoded.lines[0].spans[0].text, raw);
+        assert_eq!(decoded.lines[0].spans[0].link.as_ref().unwrap().target, raw);
         assert_eq!(decoded.diagnostics[0].message, raw);
         assert!(decoded.media.is_empty());
         assert!(decoded.lines.iter().all(|line| line.media_id.is_none()));
@@ -409,6 +423,20 @@ mod tests {
         for token in tokens {
             assert_eq!(StyleToken::new(token.as_ref()).unwrap(), token);
         }
+    }
+
+    #[test]
+    fn view_diagnostic_related_is_optional_on_the_wire() {
+        let missing: ViewDiagnostic =
+            serde_json::from_str(r#"{"severity":"warning","code":"x.y","message":"m"}"#).unwrap();
+        assert!(missing.related.is_empty());
+        let empty: ViewDiagnostic = serde_json::from_str(
+            r#"{"severity":"warning","code":"x.y","message":"m","related":null}"#,
+        )
+        .unwrap();
+        assert!(empty.related.is_empty());
+        let encoded = serde_json::to_string(&missing).unwrap();
+        assert!(!encoded.contains("\"related\""), "{encoded}");
     }
 
     #[test]

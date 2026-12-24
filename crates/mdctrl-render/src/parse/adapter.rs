@@ -604,13 +604,23 @@ fn looks_like_closing_fence(
     fence_length: usize,
 ) -> bool {
     let mut index = line_start;
-    let mut spaces = 0;
-    while index < line_end && bytes.get(index) == Some(&b' ') && spaces < 4 {
-        index += 1;
-        spaces += 1;
-    }
-    if spaces > 3 {
-        return false;
+    loop {
+        let mut spaces = 0;
+        while index < line_end && bytes.get(index) == Some(&b' ') && spaces < 4 {
+            index += 1;
+            spaces += 1;
+        }
+        if index < line_end && bytes.get(index) == Some(&b'>') {
+            index += 1;
+            if index < line_end && bytes.get(index) == Some(&b' ') {
+                index += 1;
+            }
+            continue;
+        }
+        if spaces > 3 {
+            return false;
+        }
+        break;
     }
     let mut run = 0;
     while index < line_end && bytes.get(index) == Some(&fence_char) {
@@ -646,7 +656,7 @@ fn frontmatter_layout(
     let first_line = lines.index_at(start)?;
     let first_end = lines.content_end(first_line)?;
     let opening = source.get(start..first_end)?;
-    if opening.trim_end_matches([' ', '\t']) != delimiter {
+    if opening != delimiter {
         return None;
     }
     let content_start = lines.next_start(first_line)?;
@@ -657,10 +667,7 @@ fn frontmatter_layout(
     while line <= last_line {
         let line_start = lines.start(line)?;
         let line_end = lines.content_end(line)?;
-        if source
-            .get(line_start..line_end)
-            .is_some_and(|text| text.trim_end_matches([' ', '\t']) == delimiter)
-        {
+        if source.get(line_start..line_end) == Some(delimiter) {
             closing_start = Some(line_start);
             break;
         }
@@ -780,6 +787,7 @@ struct Job<'a> {
     depth: usize,
     parent: AstNodeId,
     scan_refs: bool,
+    footnote_only: bool,
 }
 
 struct Converter<'a> {
@@ -792,6 +800,7 @@ struct Converter<'a> {
     warned_depth: bool,
     footnote_labels: Vec<ByteSpan>,
     text_spans: Vec<ByteSpan>,
+    footnote_text_spans: Vec<ByteSpan>,
 }
 
 impl<'a> Converter<'a> {
@@ -811,6 +820,7 @@ impl<'a> Converter<'a> {
             warned_depth: false,
             footnote_labels: Vec::new(),
             text_spans: Vec::new(),
+            footnote_text_spans: Vec::new(),
         }
     }
 
@@ -863,6 +873,7 @@ impl<'a> Converter<'a> {
                 depth: 1,
                 parent: 0,
                 scan_refs: true,
+                footnote_only: false,
             });
         }
         while let Some(job) = stack.pop() {
@@ -906,6 +917,8 @@ impl<'a> Converter<'a> {
                         kind,
                         NodeKind::Link | NodeKind::Image | NodeKind::WikiLink | NodeKind::Autolink
                     );
+                let child_footnote_only =
+                    job.footnote_only || (job.scan_refs && matches!(kind, NodeKind::Link));
                 let mut children: Vec<&ComrakNode<'_>> = job
                     .node
                     .children()
@@ -920,11 +933,14 @@ impl<'a> Converter<'a> {
                         depth: job.depth + 1,
                         parent: id,
                         scan_refs: child_scan,
+                        footnote_only: child_footnote_only,
                     });
                 }
             }
             if job.scan_refs && collect_text {
                 self.text_spans.push(node_span);
+            } else if job.footnote_only && collect_text {
+                self.footnote_text_spans.push(node_span);
             }
         }
         Ok(Ast {
@@ -1587,10 +1603,12 @@ fn scan_link_definitions<'b>(
 ) -> Result<Vec<ParsedDefinition>, ParseError> {
     let mut hard_blockers = Vec::new();
     let mut paragraphs = Vec::new();
+    let mut footnote_spans = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let data = node.data();
         let is_paragraph = matches!(&data.value, NodeValue::Paragraph);
+        let is_footnote = matches!(&data.value, NodeValue::FootnoteDefinition(_));
         let is_hard_blocker = matches!(
             &data.value,
             NodeValue::CodeBlock(_)
@@ -1599,12 +1617,13 @@ fn scan_link_definitions<'b>(
                 | NodeValue::Heading(_)
                 | NodeValue::Table(_)
                 | NodeValue::ThematicBreak
-                | NodeValue::FootnoteDefinition(_)
         );
-        if is_paragraph || is_hard_blocker {
+        if is_paragraph || is_hard_blocker || is_footnote {
             let node_span = sourcepos_span(source, content_start, lines, data.sourcepos)?;
             if is_paragraph {
                 paragraphs.push(node_span);
+            } else if is_footnote {
+                footnote_spans.push(node_span);
             } else {
                 hard_blockers.push(node_span);
             }
@@ -1627,10 +1646,26 @@ fn scan_link_definitions<'b>(
         };
         let line_start = raw_start.max(content_start);
         let candidate = strip_content_markers(source, line_start, line_end);
-        let Some(mut definition) = parse_definition_line(source, candidate, line_end) else {
+        let mut parsed = parse_definition_line(source, candidate, line_end)
+            .map(|definition| (definition, candidate));
+        if parsed.is_none()
+            && footnote_spans.iter().any(|span| {
+                (span.start() as usize) <= line_start && line_start < (span.end() as usize)
+            })
+            && let Some(offset) = source
+                .get(line_start..line_end)
+                .and_then(|text| text.find(|character| !matches!(character, ' ' | '\t')))
+        {
+            let trimmed = line_start + offset;
+            let candidate = strip_content_markers(source, trimmed, line_end);
+            parsed = parse_definition_line(source, candidate, line_end)
+                .map(|definition| (definition, candidate));
+        }
+        let Some((mut definition, definition_candidate)) = parsed else {
             line += 1;
             continue;
         };
+        let container_prefix = &source[line_start..definition_candidate];
         let definition_start = definition.span.start() as usize;
         if hard_blockers.iter().any(|node_span| {
             (node_span.start() as usize) <= definition_start
@@ -1663,11 +1698,14 @@ fn scan_link_definitions<'b>(
         {
             let next_start = next_raw_start.max(content_start);
             let next_candidate = strip_content_markers(source, next_start, next_end);
+            let next_prefix = &source[next_start..next_candidate];
+            let next_text = source.get(next_start..next_end).unwrap_or("");
             let next_blocked = hard_blockers.iter().any(|node_span| {
                 (node_span.start() as usize) <= next_candidate
                     && next_candidate < (node_span.end() as usize)
             });
             if !next_blocked
+                && same_container_prefix(container_prefix, next_prefix, next_text)
                 && let Some((title, close_end)) =
                     parse_definition_title_line(source, next_candidate, next_end)
                 && let Some(full_span) = span_opt(definition.span.start() as usize, close_end)
@@ -1685,6 +1723,20 @@ fn scan_link_definitions<'b>(
     Ok(definitions)
 }
 
+fn same_container_prefix(prefix: &str, next_prefix: &str, next_line: &str) -> bool {
+    if prefix == next_prefix {
+        return true;
+    }
+    if prefix.is_empty() || prefix.contains('>') || !next_prefix.is_empty() {
+        return false;
+    }
+    let indent = next_line
+        .bytes()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    indent >= prefix.len()
+}
+
 fn build_reference_callback_map(
     source: &str,
     source_map: &SourceMap,
@@ -1693,17 +1745,26 @@ fn build_reference_callback_map(
     let mut map: HashMap<String, ResolvedReference> = HashMap::new();
     for definition in definitions {
         let key = normalized_span_label(source_map, definition.label)?;
-        if let Entry::Vacant(entry) = map.entry(key) {
-            let url = source
-                .get(definition.target.start() as usize..definition.target.end() as usize)
-                .unwrap_or("")
-                .to_owned();
-            let title = definition
-                .title
-                .and_then(|title| source.get(title.start() as usize..title.end() as usize))
-                .unwrap_or("")
-                .to_owned();
-            entry.insert(ResolvedReference { url, title });
+        let raw_key = source
+            .get(definition.label.start() as usize..definition.label.end() as usize)
+            .map(normalize_label)
+            .filter(|raw_key| raw_key != &key);
+        let url = source
+            .get(definition.target.start() as usize..definition.target.end() as usize)
+            .unwrap_or("")
+            .to_owned();
+        let title = definition
+            .title
+            .and_then(|title| source.get(title.start() as usize..title.end() as usize))
+            .unwrap_or("")
+            .to_owned();
+        for candidate in std::iter::once(key).chain(raw_key) {
+            if let Entry::Vacant(entry) = map.entry(candidate) {
+                entry.insert(ResolvedReference {
+                    url: url.clone(),
+                    title: title.clone(),
+                });
+            }
         }
     }
     Ok(map)
@@ -1900,7 +1961,7 @@ fn find_dollar_close(bytes: &[u8], start: usize, run: usize) -> Option<usize> {
             while end < bytes.len() && bytes[end] == b'$' {
                 end += 1;
             }
-            if end - index == run {
+            if end - index == run && !bytes.get(end).is_some_and(|byte| byte.is_ascii_digit()) {
                 return Some(index);
             }
             index = end;
@@ -2039,6 +2100,10 @@ fn diagnose_text_span(
                 index = end;
                 continue;
             }
+            if run == 1 && bytes.get(end).is_some_and(|byte| byte.is_ascii_digit()) {
+                index = end;
+                continue;
+            }
             if let Some(close) = find_dollar_close(bytes, end, run) {
                 let full = subspan(node_span, index, close + run);
                 let issue = if options.extensions.math {
@@ -2097,13 +2162,25 @@ fn diagnose_text_span(
             if let Some(close) = close {
                 let content = raw.get(index + 1..close).unwrap_or("");
                 if content.starts_with('!') {
-                    let full = subspan(node_span, index, close + 1);
-                    let issue = if options.extensions.callouts {
-                        ParseIssue::InvalidCallout
-                    } else {
-                        ParseIssue::ExtensionDisabled
-                    };
-                    diagnostics.push(diagnostic::diagnostic(issue, full));
+                    let absolute = node_span.start() as usize + index;
+                    let line_start = source
+                        .get(..absolute)
+                        .and_then(|prefix| prefix.rfind(['\r', '\n']))
+                        .map_or(0, |offset| offset + 1);
+                    let line_prefix = source.get(line_start..absolute).unwrap_or("");
+                    let is_quote_callout = line_prefix.contains('>')
+                        && line_prefix
+                            .chars()
+                            .all(|character| character == '>' || character.is_whitespace());
+                    if is_quote_callout {
+                        let full = subspan(node_span, index, close + 1);
+                        let issue = if options.extensions.callouts {
+                            ParseIssue::InvalidCallout
+                        } else {
+                            ParseIssue::ExtensionDisabled
+                        };
+                        diagnostics.push(diagnostic::diagnostic(issue, full));
+                    }
                     index = close + 1;
                     continue;
                 }
@@ -2181,6 +2258,62 @@ fn diagnose_text_span(
 
 fn inner_byte(bytes: &[u8], index: usize) -> Option<u8> {
     bytes.get(index).copied()
+}
+
+fn diagnose_footnote_only_span(
+    source: &str,
+    node_span: ByteSpan,
+    source_map: &SourceMap,
+    footnote_definitions: &HashMap<String, ByteSpan>,
+    options: &ParseOptions,
+    diagnostics: &mut Vec<ParseDiagnostic>,
+) {
+    let Some(raw) = source.get(node_span.start() as usize..node_span.end() as usize) else {
+        return;
+    };
+    let bytes = raw.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index = (index + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[index] == b'[' && bytes.get(index + 1) == Some(&b'^') {
+            let start = index + 2;
+            let line_end = bytes[start..]
+                .iter()
+                .position(|byte| matches!(byte, b'\r' | b'\n'))
+                .map_or(bytes.len(), |offset| start + offset);
+            if let Some(close_offset) = bytes[start..line_end].iter().position(|byte| *byte == b']')
+            {
+                let close = start + close_offset;
+                if close > start {
+                    let full = subspan(node_span, index, close + 1);
+                    if !options.extensions.footnotes {
+                        diagnostics
+                            .push(diagnostic::diagnostic(ParseIssue::ExtensionDisabled, full));
+                    } else if subspan(node_span, start, close).is_some() {
+                        let key = normalized_text_label(
+                            source_map,
+                            node_span,
+                            start,
+                            close,
+                            raw.get(start..close).unwrap_or(""),
+                        );
+                        if !footnote_definitions.contains_key(&key) {
+                            diagnostics.push(diagnostic::diagnostic(
+                                ParseIssue::MissingFootnoteDefinition,
+                                full,
+                            ));
+                        }
+                    }
+                    index = close + 1;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
 }
 
 fn diagnose_text_spans(
@@ -2269,11 +2402,13 @@ fn diagnose_disabled_tables(
             line += 1;
             continue;
         }
-        let Some(header) = source.get(header_start..header_end) else {
+        let header_content = strip_content_markers(source, header_start, header_end);
+        let delimiter_content = strip_content_markers(source, delimiter_start, delimiter_end);
+        let Some(header) = source.get(header_content..header_end) else {
             line += 1;
             continue;
         };
-        let Some(delimiter) = source.get(delimiter_start..delimiter_end) else {
+        let Some(delimiter) = source.get(delimiter_content..delimiter_end) else {
             line += 1;
             continue;
         };
@@ -2304,13 +2439,10 @@ fn diagnose_frontmatter(
     let Some(first_line) = source.get(content_start..first_line_end) else {
         return;
     };
-    let trimmed = first_line.trim_end_matches([' ', '\t']);
-    let delimiter = if trimmed == "---" {
-        Some("---")
-    } else if trimmed == "+++" {
-        Some("+++")
-    } else {
-        None
+    let delimiter = match first_line {
+        "---" => Some("---"),
+        "+++" => Some("+++"),
+        _ => None,
     };
     let looks_malformed = delimiter.is_none()
         && (first_line
@@ -2319,7 +2451,7 @@ fn diagnose_frontmatter(
             .is_some_and(|rest| {
                 !rest.is_empty() && !rest.chars().all(|character| matches!(character, '-' | '+'))
             }));
-    let marker_span = span_opt(content_start, content_start + trimmed.len());
+    let marker_span = span_opt(content_start, first_line_end);
     if looks_malformed {
         if options.extensions.frontmatter {
             diagnostics.push(diagnostic::diagnostic(
@@ -2340,10 +2472,7 @@ fn diagnose_frontmatter(
             line += 1;
             continue;
         };
-        if source
-            .get(line_start..line_end)
-            .is_some_and(|text| text.trim_end_matches([' ', '\t']) == delimiter)
-        {
+        if source.get(line_start..line_end) == Some(delimiter) {
             closing_line = Some(line);
             break;
         }
@@ -2399,6 +2528,7 @@ struct Converted {
     diagnostics: Vec<ParseDiagnostic>,
     footnote_labels: Vec<ByteSpan>,
     text_spans: Vec<ByteSpan>,
+    footnote_text_spans: Vec<ByteSpan>,
 }
 
 enum FirstPass {
@@ -2418,6 +2548,7 @@ fn convert_parsed<'b>(
         diagnostics: converter.diagnostics,
         footnote_labels: converter.footnote_labels,
         text_spans: converter.text_spans,
+        footnote_text_spans: converter.footnote_text_spans,
     })
 }
 
@@ -2446,33 +2577,37 @@ pub(super) fn parse(
         }
     };
 
-    let (mut ast, mut diagnostics, footnote_labels, text_spans, definitions) = match first_pass {
-        FirstPass::Ready(converted) => (
-            converted.ast,
-            converted.diagnostics,
-            converted.footnote_labels,
-            converted.text_spans,
-            Vec::new(),
-        ),
-        FirstPass::Definitions(definitions) => {
-            let callback_map = build_reference_callback_map(&source, &source_map, &definitions)?;
-            let blanked = blank_definitions(&source, &definitions)?;
-            let mut second_options = comrak_options(&blanked, content_start, options);
-            install_reference_callback(&mut second_options, callback_map);
-            let converted = {
-                let arena = Arena::new();
-                let root = parse_document(&arena, &blanked, &second_options);
-                convert_parsed(&blanked, options, root)?
-            };
-            (
+    let (mut ast, mut diagnostics, footnote_labels, text_spans, footnote_text_spans, definitions) =
+        match first_pass {
+            FirstPass::Ready(converted) => (
                 converted.ast,
                 converted.diagnostics,
                 converted.footnote_labels,
                 converted.text_spans,
-                definitions,
-            )
-        }
-    };
+                converted.footnote_text_spans,
+                Vec::new(),
+            ),
+            FirstPass::Definitions(definitions) => {
+                let callback_map =
+                    build_reference_callback_map(&source, &source_map, &definitions)?;
+                let blanked = blank_definitions(&source, &definitions)?;
+                let mut second_options = comrak_options(&blanked, content_start, options);
+                install_reference_callback(&mut second_options, callback_map);
+                let converted = {
+                    let arena = Arena::new();
+                    let root = parse_document(&arena, &blanked, &second_options);
+                    convert_parsed(&blanked, options, root)?
+                };
+                (
+                    converted.ast,
+                    converted.diagnostics,
+                    converted.footnote_labels,
+                    converted.text_spans,
+                    converted.footnote_text_spans,
+                    definitions,
+                )
+            }
+        };
 
     diagnose_long_lines(&lines, content_start, &mut diagnostics);
     diagnose_frontmatter(&source, &lines, content_start, options, &mut diagnostics);
@@ -2502,6 +2637,16 @@ pub(super) fn parse(
         options,
         &mut diagnostics,
     );
+    for span in &footnote_text_spans {
+        diagnose_footnote_only_span(
+            &source,
+            *span,
+            &source_map,
+            &footnote_definitions,
+            options,
+            &mut diagnostics,
+        );
+    }
 
     let starts: Vec<u32> = ast.nodes.iter().map(|node| node.span.start()).collect();
     for node in &mut ast.nodes {

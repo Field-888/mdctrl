@@ -13,7 +13,9 @@ use super::{
     MediaKind, MediaNode, OutlineNode, TextStyle, anchor,
 };
 use crate::parse::{Ast, AstNode, AstNodeId, LinkTarget, NodeKind, ParseOutput};
-use crate::source::text::{code_span_text, info_string_text, normalize_label, plain_text};
+use crate::source::text::{
+    code_span_text, info_string_text, link_target_text, normalize_label, plain_text,
+};
 use crate::source::{ByteSpan, SourceMap};
 
 #[derive(Clone, Copy)]
@@ -553,6 +555,28 @@ impl Builder {
                         },
                     )?;
                 }
+                NodeKind::Text => {
+                    if node.span.is_empty() {
+                        return Err(DocModelError::InvalidAstNode { node: node_id });
+                    }
+                    let block_id = self.alloc_block_id(node_id)?;
+                    push_block(
+                        &mut frames,
+                        DocBlock {
+                            id: block_id,
+                            span: node.span,
+                            kind: BlockKind::Paragraph,
+                            content: BlockContent::Inlines(vec![InlineItem {
+                                span: node.span,
+                                kind: InlineKind::Span(DocSpan {
+                                    span: node.span,
+                                    style: TextStyle::default(),
+                                    link: None,
+                                }),
+                            }]),
+                        },
+                    )?;
+                }
                 _ => return Err(DocModelError::InvalidAstNode { node: node_id }),
             }
         }
@@ -624,18 +648,19 @@ impl Builder {
     }
 
     fn anchor_span(&self, target: ByteSpan) -> Result<Option<ByteSpan>, DocModelError> {
-        let raw = self.source_map.slice(target)?;
-        let Some(index) = raw.find('#') else {
+        let materialized = link_target_text(&self.source_map, target)?;
+        let Some(index) = materialized.text.find('#') else {
             return Ok(None);
         };
-        let start = target
-            .start()
-            .checked_add(
-                u32::try_from(index)
+        let after = index + 1;
+        let start = match &materialized.source_map {
+            Some(source_map) => source_map.source_offset(after),
+            None => target.start().checked_add(
+                u32::try_from(after)
                     .map_err(|_| DocModelError::InvalidAstNode { node: u32::MAX })?,
-            )
-            .and_then(|offset| offset.checked_add(1))
-            .ok_or(DocModelError::InvalidAstNode { node: u32::MAX })?;
+            ),
+        }
+        .ok_or(DocModelError::InvalidAstNode { node: u32::MAX })?;
         if start >= target.end() {
             return Ok(None);
         }
@@ -832,13 +857,18 @@ impl Builder {
         style: TextStyle,
         link: Option<LinkId>,
     ) -> Result<(), DocModelError> {
-        let missing: Vec<ByteSpan> = self
+        let mut references: Vec<ByteSpan> = self
             .missing_footnote_spans
             .iter()
             .copied()
             .filter(|span| span.start() >= node.span.start() && span.end() <= node.span.end())
             .collect();
-        if missing.is_empty() {
+        if !self.footnote_first_nodes.is_empty() {
+            references.extend(self.defined_footnote_refs(node.span)?);
+        }
+        references.sort_by_key(|span| span.start());
+        references.dedup();
+        if references.is_empty() {
             return push_doc_span(
                 items,
                 node.span,
@@ -851,7 +881,7 @@ impl Builder {
             );
         }
         let mut cursor = node.span.start();
-        for span in missing {
+        for span in references {
             if span.start() < cursor {
                 continue;
             }
@@ -892,6 +922,74 @@ impl Builder {
             )?;
         }
         Ok(())
+    }
+
+    fn defined_footnote_refs(&self, span: ByteSpan) -> Result<Vec<ByteSpan>, DocModelError> {
+        let raw = self.source_map.slice(span)?;
+        let bytes = raw.as_bytes();
+        let mut references = Vec::new();
+        let mut index = 0usize;
+        while index < bytes.len() {
+            if bytes[index] == b'\\' {
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[index] == b'[' && bytes.get(index + 1) == Some(&b'^') {
+                let start = index + 2;
+                let mut end = start;
+                let mut close = None;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' {
+                        end = (end + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[end] == b']' {
+                        close = Some(end);
+                        break;
+                    }
+                    if matches!(bytes[end], b'\r' | b'\n') {
+                        break;
+                    }
+                    end += 1;
+                }
+                if let Some(close) = close
+                    && close > start
+                {
+                    let label_start = self.span_offset(span, start)?;
+                    let label_end = self.span_offset(span, close)?;
+                    let label_span = ByteSpan::new(label_start, label_end)
+                        .map_err(|_| DocModelError::InvalidAstNode { node: u32::MAX })?;
+                    let label = plain_text(&self.source_map, label_span)?.text;
+                    if self
+                        .footnote_first_nodes
+                        .contains_key(&normalize_label(&label))
+                    {
+                        let full_start = self.span_offset(span, index)?;
+                        let full_end = self.span_offset(span, close + 1)?;
+                        let full = ByteSpan::new(full_start, full_end)
+                            .map_err(|_| DocModelError::InvalidAstNode { node: u32::MAX })?;
+                        references.push(full);
+                    }
+                    index = close + 1;
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        Ok(references)
+    }
+
+    fn span_offset(&self, span: ByteSpan, relative: usize) -> Result<u32, DocModelError> {
+        let relative = u32::try_from(relative)
+            .map_err(|_| DocModelError::InvalidAstNode { node: u32::MAX })?;
+        let offset = span
+            .start()
+            .checked_add(relative)
+            .ok_or(DocModelError::InvalidAstNode { node: u32::MAX })?;
+        if offset > span.end() {
+            return Err(DocModelError::InvalidAstNode { node: u32::MAX });
+        }
+        Ok(offset)
     }
 
     fn missing_footnote_label(&self, span: ByteSpan) -> Result<String, DocModelError> {

@@ -1,6 +1,6 @@
 //! Full-text search and path lookup.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::base::{
     Access, DocumentPath, Execution, IndexVersion, PageInfo, PageRequest, SourceSpan,
@@ -34,6 +34,23 @@ pub struct SearchQueryReply {
     pub index_version: IndexVersion,
 }
 
+fn serialize_score<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if !value.is_finite() {
+        return Err(serde::ser::Error::custom("score must be finite"));
+    }
+    serializer.serialize_f64(*value)
+}
+
+fn serialize_optional_score<S: Serializer>(
+    value: &Option<f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(score) => serialize_score(score, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
 /// Full-text hit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -43,6 +60,7 @@ pub struct SearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Ranking score.
+    #[serde(serialize_with = "serialize_score")]
     pub score: f64,
     /// Matching source text.
     pub snippet: SearchSnippet,
@@ -92,7 +110,11 @@ pub struct FindHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Ranking score.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_optional_score"
+    )]
     pub score: Option<f64>,
 }
 
@@ -345,6 +367,7 @@ mod tests {
             snippet: snippet.clone(),
         };
         assert!(hit.validate().is_err());
+        assert!(crate::codec::encode_json(&hit).is_err());
         let reply = SearchQueryReply {
             hits: vec![hit],
             page: PageInfo {
@@ -361,6 +384,7 @@ mod tests {
             score: Some(f64::INFINITY),
         };
         assert!(find_hit.validate().is_err());
+        assert!(crate::codec::encode_value(&find_hit).is_err());
         let find_reply = SearchFindReply {
             hits: vec![find_hit],
             page: PageInfo {

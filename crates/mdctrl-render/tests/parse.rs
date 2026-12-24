@@ -654,6 +654,98 @@ fn child_spans_stay_within_parent_spans() {
 }
 
 #[test]
+fn container_code_blocks_and_reference_edges_parse_safely() {
+    let quoted = parse_ok("> ```\n> code\n> ```\n", &options());
+    let code = find(&quoted, NodeKind::CodeBlock);
+    assert_eq!(code.len(), 1);
+    assert_eq!(
+        raw(&quoted, code[0].attributes.code.as_ref().unwrap().content),
+        "> code\n"
+    );
+    assert!(quoted.diagnostics.is_empty(), "{:?}", quoted.diagnostics);
+
+    let listed = parse_ok("- ```\n  code\n  ```\n", &options());
+    let code = find(&listed, NodeKind::CodeBlock);
+    assert_eq!(code.len(), 1);
+    assert_eq!(
+        raw(&listed, code[0].attributes.code.as_ref().unwrap().content),
+        "  code\n"
+    );
+
+    let listed_definition = parse_ok("[a]: /url\n- \"item\"\n", &options());
+    let definitions = find(&listed_definition, NodeKind::LinkReferenceDefinition);
+    assert_eq!(definitions.len(), 1);
+    assert!(
+        definitions[0]
+            .attributes
+            .reference
+            .as_ref()
+            .unwrap()
+            .title
+            .is_none()
+    );
+    assert_eq!(raw(&listed_definition, definitions[0].span), "[a]: /url");
+    assert_eq!(find(&listed_definition, NodeKind::List).len(), 1);
+
+    let quoted_definition = parse_ok("[a]: /url\n> \"Title\"\n", &options());
+    let definitions = find(&quoted_definition, NodeKind::LinkReferenceDefinition);
+    assert_eq!(definitions.len(), 1);
+    assert!(
+        definitions[0]
+            .attributes
+            .reference
+            .as_ref()
+            .unwrap()
+            .title
+            .is_none()
+    );
+    assert_eq!(find(&quoted_definition, NodeKind::BlockQuote).len(), 1);
+    assert!(!find(&quoted_definition, NodeKind::Text).is_empty());
+}
+
+#[test]
+fn frontmatter_trailing_spaces_and_disabled_quoted_tables_are_diagnosed() {
+    let output = parse_ok("---\ntitle: x\n---   \n\nbody\n", &options());
+    assert!(codes(&output).contains(&"parse.invalid_frontmatter"));
+    assert_eq!(find(&output, NodeKind::Frontmatter).len(), 0);
+
+    let mut options = options();
+    options.extensions.tables = false;
+    let output = parse_ok("> | a | b |\n> |---|---|\n> | 1 | 2 |\n", &options);
+    assert!(codes(&output).contains(&"parse.extension_disabled"));
+}
+
+#[test]
+fn ordinary_callout_and_currency_text_do_not_emit_false_diagnostics() {
+    let output = parse_ok("text [!NOTE] inline\n\nprice $5 and $10\n", &options());
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+}
+
+#[test]
+fn missing_footnote_inside_link_is_diagnosed() {
+    let output = parse_ok("[link [^missing]](url)\n", &options());
+    let diagnostic = diagnostic(&output, "parse.missing_footnote_definition");
+    assert_eq!(diagnostic.span, Some(bytes(6, 16)));
+}
+
+#[test]
+fn entity_and_escape_reference_labels_resolve() {
+    for source in [
+        "[a&amp;b]: /url\n\n[a&amp;b]\n",
+        "[a\\*b]: /url\n\n[a\\*b]\n",
+    ] {
+        let output = parse_ok(source, &options());
+        let link = find(&output, NodeKind::Link);
+        assert_eq!(link.len(), 1, "{source:?}");
+        assert!(matches!(
+            link[0].attributes.link.as_ref().unwrap().target,
+            LinkTarget::Reference { .. }
+        ));
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+}
+
+#[test]
 fn output_types_are_shareable() {
     fn assert_shareable<T: Send + Sync>() {}
     assert_shareable::<ParseOutput>();

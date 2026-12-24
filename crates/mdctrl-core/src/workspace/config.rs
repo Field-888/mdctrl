@@ -846,6 +846,7 @@ fn apply_history(
         parser.note_credential(&path);
         match key.as_str() {
             "series" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -867,6 +868,7 @@ fn apply_history(
                 }
             }
             "retention" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -920,6 +922,7 @@ fn apply_index(
                 config.index.include_ignored = parser.bool(&path, &value)?;
             }
             "weights" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -957,9 +960,11 @@ fn apply_health(
         parser.note_credential(&path);
         match key.as_str() {
             "rules" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (rule_id, value) in parser.table(&path, &value)?.clone() {
                     let rule_path = path_join(&path, &rule_id);
                     parser.note_credential(&rule_path);
+                    parser.check_layer(&rule_path, KeyLayer::Shared)?;
                     let target = match rule_id.as_str() {
                         "broken-link" => &mut config.health.rules.broken_link,
                         "orphan" => &mut config.health.rules.orphan,
@@ -1010,6 +1015,7 @@ fn apply_health(
                 config.health.required_metadata = required;
             }
             "stale" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -1068,6 +1074,7 @@ fn apply_media(
         parser.note_credential(&path);
         match key.as_str() {
             "renderer" => {
+                parser.check_layer(&path, KeyLayer::Local)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -1093,6 +1100,7 @@ fn apply_media(
                 config.media.concurrency = parser.u32(&path, &value)?;
             }
             "cache" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -1106,6 +1114,7 @@ fn apply_media(
                 }
             }
             "image" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -1185,6 +1194,7 @@ fn apply_agent(
         parser.note_credential(&path);
         match key.as_str() {
             "provider" => {
+                parser.check_layer(&path, KeyLayer::Local)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -1207,6 +1217,7 @@ fn apply_agent(
                 }
             }
             "context" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -1220,6 +1231,7 @@ fn apply_agent(
                 }
             }
             "workflow" => {
+                parser.check_layer(&path, KeyLayer::Shared)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);
@@ -1239,6 +1251,7 @@ fn apply_agent(
                 }
             }
             "remote_egress" => {
+                parser.check_layer(&path, KeyLayer::Local)?;
                 for (child, value) in parser.table(&path, &value)?.clone() {
                     let child_path = path_join(&path, &child);
                     parser.note_credential(&child_path);

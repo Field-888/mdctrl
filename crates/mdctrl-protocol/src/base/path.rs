@@ -58,7 +58,12 @@ fn check(value: &str) -> Result<(), ValidationError> {
     }
     let bytes = value.as_bytes();
     let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    if has_drive || value.starts_with('/') || value.starts_with("\\\\") {
+    if has_drive || value.contains('\\') {
+        return Err(ValidationError::invalid(
+            "document path must be relative to the workspace",
+        ));
+    }
+    if value.starts_with('/') {
         return Err(ValidationError::invalid(
             "document path must be relative to the workspace",
         ));
@@ -161,6 +166,10 @@ mod tests {
             "C:/a",
             "c:a",
             "\\\\host\\a",
+            "..\\private\\a.md",
+            "\\abs\\a.md",
+            "a\\..\\b",
+            "a\\b",
             "a\0b",
             ".git/config",
             "a/.MDCTRL/x",

@@ -665,6 +665,9 @@ fn links_with_escapes_entities_space_and_anchor_materialize() {
 
     let classification = TagSet::classify(&["overview".to_owned(), "design".to_owned()]);
     assert_eq!(classification.ignored_builtin, [BuiltinTag::Design]);
+    assert_eq!(classification.tags.builtin, Some(BuiltinTag::Overview));
+    assert_eq!(model.metadata.tags.builtin, Some(BuiltinTag::Overview));
+    assert!(model.metadata.tags.custom.is_empty());
     assert_eq!(
         model.metadata.frontmatter.get("tags"),
         Some(&Value::Array(vec![
@@ -812,6 +815,76 @@ fn building_is_deterministic_and_releases_the_ast() {
     let second = build(source);
     assert_eq!(first, second);
     assert_eq!(first.metadata.title.as_deref(), Some("T"));
+}
+
+#[test]
+fn container_code_reference_and_footnote_edges_build() {
+    let quoted = build("> ```\n> code\n> ```\n");
+    assert!(all_blocks(&quoted).iter().any(|block| {
+        matches!(block.kind, BlockKind::Code { .. })
+            && matches!(&block.content, BlockContent::Text(span) if raw(&quoted, *span) == "> code\n")
+    }));
+
+    let definition_list = build("[a]: /url\n- \"item\"\n\n[a]\n");
+    assert_eq!(definition_list.links.len(), 1);
+    assert!(all_blocks(&definition_list).iter().any(|block| {
+        matches!(block.kind, BlockKind::Paragraph)
+            && raw(&definition_list, block.span) == "\"item\""
+    }));
+    let definition_quote = build("[a]: /url\n> \"Title\"\n\n[a]\n");
+    assert_eq!(definition_quote.links.len(), 1);
+    assert!(all_blocks(&definition_quote).iter().any(|block| {
+        matches!(block.kind, BlockKind::Paragraph)
+            && raw(&definition_quote, block.span) == "\"Title\""
+    }));
+
+    for source in [
+        "[a&amp;b]: /url\n\n[a&amp;b]\n",
+        "[a\\*b]: /url\n\n[a\\*b]\n",
+    ] {
+        let model = build(source);
+        assert_eq!(model.links.len(), 1, "{source:?}");
+        assert_eq!(raw(&model, model.links[0].target), "/url");
+    }
+
+    let footnote_definition = build("[^a]:\n    [ref]: /url\n\n[ref]\n");
+    assert_eq!(footnote_definition.links.len(), 1);
+    assert_eq!(
+        raw(&footnote_definition, footnote_definition.links[0].target),
+        "/url"
+    );
+
+    let footnote_label = build("[^a&amp;b]: note\n\n[^a&amp;b]\n");
+    assert_eq!(footnote_label.footnotes[0].number, Some(1));
+    assert!(all_blocks(&footnote_label).iter().any(|block| {
+        inlines(block).iter().any(|item| {
+            matches!(
+                &item.kind,
+                InlineKind::FootnoteRef { label, number: 1 } if label == "a&b"
+            )
+        })
+    }));
+
+    let missing_in_link = build("[link [^missing]](url)\n");
+    assert!(diagnostic_codes(&missing_in_link).contains(&"parse.missing_footnote_definition"));
+    assert!(all_blocks(&missing_in_link).iter().any(|block| {
+        inlines(block).iter().any(|item| {
+            matches!(
+                &item.kind,
+                InlineKind::FootnoteRef { label, number: 1 } if label == "missing"
+            )
+        })
+    }));
+
+    for (source, expected) in [
+        ("[x](foo&#35;bar)\n", "bar"),
+        ("[x](foo&num;bar)\n", "bar"),
+        ("[x](foo\\#bar)\n", "bar"),
+    ] {
+        let model = build(source);
+        let anchor = model.links[0].anchor.unwrap();
+        assert_eq!(raw(&model, anchor), expected, "{source:?}");
+    }
 }
 
 #[test]

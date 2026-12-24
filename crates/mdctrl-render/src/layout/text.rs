@@ -24,6 +24,8 @@ pub(crate) struct Atom {
     pub(crate) opening: bool,
     pub(crate) closing: bool,
     pub(crate) punctuation: bool,
+    pub(crate) glued_prev: bool,
+    pub(crate) glued_next: bool,
 }
 
 impl Atom {
@@ -49,6 +51,8 @@ impl Atom {
             link,
             tab: false,
             whitespace,
+            glued_prev: false,
+            glued_next: false,
         }
     }
 
@@ -66,6 +70,8 @@ impl Atom {
             opening: false,
             closing: false,
             punctuation: false,
+            glued_prev: false,
+            glued_next: false,
         }
     }
 
@@ -83,6 +89,8 @@ impl Atom {
             opening: atom.opening,
             closing: atom.closing,
             punctuation: atom.punctuation,
+            glued_prev: false,
+            glued_next: false,
         }
     }
 }
@@ -180,22 +188,31 @@ pub(crate) fn atoms_from_pieces(
             let rest_text: String = slice[1..].iter().map(|unit| unit.character).collect();
             let rest_width = width::text_width(&rest_text);
             if first_width.saturating_add(rest_width) == grapheme_width {
-                atoms.push(Atom::new(
+                let mut first = Atom::new(
                     first_text,
                     first_width,
                     slice[0].source,
                     slice[0].transformed,
                     style,
                     link,
-                ));
-                atoms.push(Atom::new(
+                );
+                let mut rest = Atom::new(
                     rest_text,
                     rest_width,
                     combined_source(&slice[1..]),
                     slice[1..].iter().any(|unit| unit.transformed),
                     style,
                     link,
-                ));
+                );
+                first.glued_next = true;
+                rest.glued_prev = true;
+                rest.whitespace = first.whitespace;
+                rest.cjk = first.cjk;
+                rest.opening = first.opening;
+                rest.closing = first.closing;
+                rest.punctuation = first.punctuation;
+                atoms.push(first);
+                atoms.push(rest);
                 continue;
             }
         }
@@ -307,24 +324,6 @@ pub(crate) fn generated_atom(text: &str, style: ResolvedStyle, link: Option<Link
         width::text_width(text),
         None,
         false,
-        style,
-        link,
-    )
-}
-
-/// Builds one indivisible atom from text.
-pub(crate) fn atom_unit(
-    text: &str,
-    source: Option<ByteSpan>,
-    transformed: bool,
-    style: ResolvedStyle,
-    link: Option<LinkId>,
-) -> Atom {
-    Atom::new(
-        text.to_owned(),
-        width::text_width(text),
-        source,
-        transformed,
         style,
         link,
     )
@@ -469,13 +468,13 @@ pub(crate) fn wrap_atoms(
                 index += 1;
                 continue;
             }
-            if mode == WrapMode::Text && atom.whitespace {
+            if mode == WrapMode::Text && atom.whitespace && !atom.glued_next {
                 lines.push(line);
                 emitted += 1;
                 index += 1;
                 break;
             }
-            if mode == WrapMode::Code && atom.whitespace {
+            if mode == WrapMode::Code && atom.whitespace && !atom.glued_next {
                 diagnostics.push((LayoutIssue::CodeWrap, atom.source));
                 lines.push(line);
                 emitted += 1;
@@ -513,6 +512,22 @@ pub(crate) fn wrap_atoms(
                     diagnostics.push((LayoutIssue::HardBreak, atom.source));
                 }
             }
+            if mode == WrapMode::Text && line.len() > prefix_len {
+                let mut rollback = line.len();
+                if atom.closing {
+                    rollback -= 1;
+                }
+                while rollback > prefix_len && line[rollback - 1].opening {
+                    rollback -= 1;
+                }
+                if rollback > prefix_len && rollback < line.len() {
+                    line.truncate(rollback);
+                    lines.push(line);
+                    emitted += 1;
+                    index = line_start + (rollback - prefix_len);
+                    break;
+                }
+            }
             lines.push(line);
             emitted += 1;
             break;
@@ -522,6 +537,9 @@ pub(crate) fn wrap_atoms(
 }
 
 pub(crate) fn can_break(previous: &Atom, next: &Atom) -> bool {
+    if previous.glued_next || next.glued_prev {
+        return false;
+    }
     if next.closing || previous.opening {
         return false;
     }

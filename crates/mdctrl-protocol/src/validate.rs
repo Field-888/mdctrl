@@ -112,7 +112,17 @@ mod tests {
             assert!(validate_path_prefix(valid).is_ok(), "{valid}");
             assert_eq!(valid, original);
         }
-        for invalid in ["/docs", "docs//", "../docs", ".git/", "/", "C:/docs"] {
+        for invalid in [
+            "/docs",
+            "docs//",
+            "../docs",
+            "..\\docs",
+            "docs\\..\\x",
+            ".git/",
+            "/",
+            "C:/docs",
+            "C:\\docs",
+        ] {
             assert!(validate_path_prefix(invalid).is_err(), "{invalid}");
         }
         let too_long = "a".repeat(crate::base::MAX_PATH_BYTES + 1);

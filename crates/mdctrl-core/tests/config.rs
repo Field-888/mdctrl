@@ -491,7 +491,20 @@ fn wrong_layer_keys_return_config_forbidden() {
                 "media",
                 object([("renderer", object([("mathjax", string("mathjax"))]))]),
             )]),
-            "media.renderer.mathjax",
+            "media.renderer",
+        ),
+        (
+            ConfigLayerKind::Local,
+            object([(
+                "history",
+                object([("series", Value::Object(BTreeMap::new()))]),
+            )]),
+            "history.series",
+        ),
+        (
+            ConfigLayerKind::Shared,
+            object([("agent", object([("provider", string("not-a-table"))]))]),
+            "agent.provider",
         ),
         (
             ConfigLayerKind::Local,

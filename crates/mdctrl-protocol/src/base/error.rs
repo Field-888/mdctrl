@@ -91,7 +91,17 @@ pub struct Warning {
     pub details: Option<Value>,
 }
 
-validate_fields!(ErrorInfo { details });
+impl crate::error::Validate for ErrorInfo {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(details) = &self.details {
+            if !matches!(details, Value::Object(_)) {
+                return Err(ValidationError::invalid("error details must be an object"));
+            }
+            crate::error::Validate::validate(details)?;
+        }
+        Ok(())
+    }
+}
 validate_fields!(Warning { details });
 
 /// Failure while encoding, decoding or checking a message.
@@ -194,6 +204,32 @@ mod tests {
     }
 
     #[test]
+    fn error_fields_preserve_control_characters_for_k06() {
+        let raw = "A\u{1b}B\u{07}C\u{7f}D\u{9b}E\u{202e}F\u{2066}G\rH\nI\u{2028}J\tK👨‍👩‍👧‍👦";
+        let error = ErrorInfo {
+            code: ErrorCode::new("internal").unwrap(),
+            message: raw.to_owned(),
+            retryable: false,
+            details: None,
+            hint: Some(raw.to_owned()),
+        };
+        let encoded = serde_json::to_string(&error).unwrap();
+        let decoded: ErrorInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.message, raw);
+        assert_eq!(decoded.hint.as_deref(), Some(raw));
+        assert_eq!(decoded.code, error.code);
+
+        let warning = Warning {
+            code: ErrorCode::new("history.lagged").unwrap(),
+            message: raw.to_owned(),
+            details: None,
+        };
+        let decoded: Warning =
+            serde_json::from_str(&serde_json::to_string(&warning).unwrap()).unwrap();
+        assert_eq!(decoded.message, raw);
+    }
+
+    #[test]
     fn related_errors_reject_non_object_details() {
         let primary = error("internal");
         let primary = ErrorInfo {
@@ -217,11 +253,22 @@ mod tests {
             details: Some(Value::Integer(1 << 53)),
         };
         assert!(warning.validate().is_err());
-        let valid = ErrorInfo {
+        let invalid_details = ErrorInfo {
             code: ErrorCode::new("internal").unwrap(),
             message: "failed".to_owned(),
             retryable: false,
             details: Some(Value::Integer(42)),
+            hint: Some("retry".to_owned()),
+        };
+        assert!(invalid_details.validate().is_err());
+        let valid = ErrorInfo {
+            code: ErrorCode::new("internal").unwrap(),
+            message: "failed".to_owned(),
+            retryable: false,
+            details: Some(Value::Object(BTreeMap::from([(
+                "reason".to_owned(),
+                Value::String("failed".to_owned()),
+            )]))),
             hint: Some("retry".to_owned()),
         };
         assert!(valid.validate().is_ok());

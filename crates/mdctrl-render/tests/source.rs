@@ -228,6 +228,9 @@ fn unnamed_and_named_entities_decode_with_source_mapping() {
         Some(multi_start + multi_text.len() as u32)
     );
     assert_eq!(multi_map.source_span(0, multi.text.len()), Some(multi_span));
+    let first_char_end = "≂".len();
+    assert_eq!(multi_map.source_offset(first_char_end), None);
+    assert!(multi_map.source_span(0, first_char_end).is_none());
     for offset in 0..multi.text.len() {
         assert!(multi_map.source_span(offset, offset + 1).is_none());
     }
@@ -272,6 +275,8 @@ fn numeric_entities_and_escapes_cover_boundaries() {
 
 #[test]
 fn helper_code_span_mapping_and_errors() {
+    let cr = convert("a\rb", code_span_text);
+    assert_eq!(cr.text, "a b");
     let crlf = convert("a\r\nb", code_span_text);
     assert_eq!(crlf.text, "a b");
     let crlf_map = crlf.source_map.unwrap();

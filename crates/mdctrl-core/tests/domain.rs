@@ -184,7 +184,14 @@ fn rejected_paths_do_not_reveal_outside_locations() {
     assert_eq!(code(&inside), "path.rejected");
     let details = format!("{:?}", inside.primary().details());
     assert!(details.contains("docs//a.md"));
-    for outside in ["/srv/private/a.md", "../private/a.md", "C:\\private\\a.md"] {
+    for outside in [
+        "/srv/private/a.md",
+        "../private/a.md",
+        "..\\private\\a.md",
+        "\\abs\\a.md",
+        "a\\..\\b",
+        "C:\\private\\a.md",
+    ] {
         let report = validate_document_path(outside).unwrap_err();
         assert_eq!(code(&report), "path.rejected");
         assert!(!format!("{report:?}{:?}", report.primary().details()).contains("private"));

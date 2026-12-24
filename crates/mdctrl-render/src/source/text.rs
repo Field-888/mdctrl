@@ -54,7 +54,14 @@ pub fn code_span_text(source: &SourceMap, span: ByteSpan) -> Result<Materialized
     let raw = source.slice(span)?;
     let mut builder = Builder::new(raw, span.start());
     while let Some((character, length)) = builder.next_character() {
-        builder.push(if character == '\n' { ' ' } else { character }, length);
+        builder.push(
+            if matches!(character, '\n' | '\r') {
+                ' '
+            } else {
+                character
+            },
+            length,
+        );
     }
     let is_padded = builder.text.len() >= 2
         && builder.text.starts_with(' ')
@@ -386,10 +393,12 @@ impl<'a> Builder<'a> {
             return;
         }
         let start = self.source_offset();
-        let span = u32::try_from(source_length).unwrap_or(u32::MAX);
-        for (index, character) in decoded.chars().enumerate() {
-            let offset = start.saturating_add(u32::try_from(index).unwrap_or(u32::MAX).min(span));
-            self.push_mapped(character, offset);
+        let mut characters = decoded.chars();
+        if let Some(character) = characters.next() {
+            self.push_mapped(character, start);
+        }
+        for character in characters {
+            self.push_mapped(character, INTERIOR);
         }
         self.position += source_length;
     }

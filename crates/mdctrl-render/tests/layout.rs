@@ -238,19 +238,34 @@ fn long_urls_hard_break_and_cjk_kinsoku_holds() {
 
 #[test]
 fn control_characters_are_replaced_without_splitting_graphemes() {
-    let direct = "A\u{1b}B\u{7f}C\u{9b}D\u{202e}E\u{2066}F";
+    let direct = "A\u{1b}B\u{07}C\u{7f}D\u{9b}E\u{202e}F\u{2066}G";
     let layout = layout_text(direct, 80);
     assert_line_invariants(&layout);
     let text: String = layout.lines.iter().map(line_text).collect();
     assert!(!text.chars().any(forbidden));
-    assert_eq!(text.matches('\u{FFFD}').count(), 5);
+    assert_eq!(text.matches('\u{FFFD}').count(), 6);
     assert!(
         layout
             .diagnostics
             .iter()
             .filter(|d| d.code == "layout.control_character")
             .count()
-            >= 5
+            >= 6
+    );
+
+    let blocks = "# H\u{1b}\n\n[L\u{07}](url)\n";
+    let layout = layout_text(blocks, 80);
+    assert_line_invariants(&layout);
+    let text: String = layout.lines.iter().map(line_text).collect();
+    assert!(!text.chars().any(forbidden));
+    assert_eq!(text.matches('\u{FFFD}').count(), 2);
+    assert!(
+        layout
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "layout.control_character")
+            .count()
+            >= 2
     );
 
     let entities = "x&#27;y&#x9b;z";
@@ -1107,6 +1122,216 @@ fn physical_limit_and_narrow_decorations_emit_diagnostics() {
             .iter()
             .any(|d| d.code == "layout.physical_limit")
     );
+}
+
+#[test]
+fn container_code_blocks_strip_source_markers_in_layout() {
+    let quoted = layout_text("> ```\n> code\n> ```\n", 80);
+    assert_eq!(line_text(&quoted.lines[0]), "> code");
+    let listed = layout_text("- ```\n  code\n  ```\n", 80);
+    assert_eq!(line_text(&listed.lines[0]), "- code");
+    let indented = layout_text(">     indented\n>     line\n", 80);
+    let texts: Vec<String> = indented.lines.iter().map(line_text).collect();
+    assert_eq!(texts, ["> indented", ">     line"]);
+}
+
+#[test]
+fn k04_shared_corpus_covers_all_widths_and_generated_decorations() {
+    let source = "a&amp;b\t中文 x\\.y&#x4e2d;z `a\nb` x\u{1b}\u{301}y e&#x301;\n\n- item\n\n| a | b |\n|---|---|\n| c | d |\n";
+    let model = build_model(source);
+    for width in [40, 60, 80, 100, 120] {
+        let layout = run_layout(&model, width, &MediaMetrics::default()).unwrap();
+        assert_fragment_contract(&model, &layout);
+        assert!(
+            layout
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| {
+                    span.style.token == StyleToken::Marker && span.source_span.is_none()
+                })
+        );
+        assert!(
+            layout
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| { span.text == " | " && span.source_span.is_none() })
+        );
+    }
+    let crlf = build_model("\u{feff}a&amp;b\t中文\r\n\r\n- item\r\n");
+    for width in [40, 60, 80, 100, 120] {
+        let layout = run_layout(&crlf, width, &MediaMetrics::default()).unwrap();
+        assert_fragment_contract(&crlf, &layout);
+    }
+}
+
+#[test]
+fn footnotes_sanitize_labels_and_keep_reference_content_on_narrow_widths() {
+    let mut source = String::from("1[^a] 2[^b] 3[^c] 4[^d] 5[^e] 6[^f] 7[^g] 8[^h] 9[^i] [^j]\n\n");
+    for label in ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'] {
+        source.push_str(&format!("[^{label}]: note {label}\n"));
+    }
+    let model = build_model(&source);
+    let layout = run_layout(&model, 80, &MediaMetrics::default()).unwrap();
+    assert_fragment_contract(&model, &layout);
+    let text: String = layout.lines.iter().map(line_text).collect();
+    assert!(text.contains("[10]"), "{text:?}");
+
+    let control = build_model("a[^x\u{1b}y]");
+    let layout = run_layout(&control, 80, &MediaMetrics::default()).unwrap();
+    assert_fragment_contract(&control, &layout);
+    let text: String = layout.lines.iter().map(line_text).collect();
+    assert!(!text.chars().any(forbidden));
+    assert!(text.contains('\u{FFFD}'));
+    assert!(
+        layout
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "layout.control_character")
+    );
+
+    let nested = build_model("> [^x\u{1b}]: note\n");
+    let layout = run_layout(&nested, 80, &MediaMetrics::default()).unwrap();
+    assert_fragment_contract(&nested, &layout);
+    let text: String = layout.lines.iter().map(line_text).collect();
+    assert!(!text.chars().any(forbidden));
+    assert!(text.contains('\u{FFFD}'));
+    assert!(
+        layout
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "layout.control_character")
+    );
+
+    let narrow = layout_text("a[^x]\n\n[^x]: note\n", 2);
+    assert_line_invariants(&narrow);
+    let text: String = narrow.lines.iter().map(line_text).collect();
+    assert!(!text.contains('\u{FFFD}'));
+    let blank_index = narrow
+        .lines
+        .iter()
+        .position(|line| line.kind == LineKind::Blank)
+        .unwrap_or(narrow.lines.len());
+    let main: String = narrow.lines[..blank_index].iter().map(line_text).collect();
+    assert_eq!(main, "a[1]");
+}
+
+#[test]
+fn media_fallback_fragments_obey_k04_mapping() {
+    let model = build_model("![a][b]\n\n[b]: bcd\n");
+    let layout = run_layout(&model, 80, &MediaMetrics::default()).unwrap();
+    assert_fragment_contract(&model, &layout);
+    assert_eq!(line_text(&layout.lines[0]), "a (bcd)");
+
+    let model = build_model("$x$");
+    let mut metrics = MediaMetrics::default();
+    for media in &model.media {
+        metrics.entries.insert(
+            media.id,
+            MediaMetric {
+                kind: media.kind,
+                intrinsic: None,
+                displayable: false,
+                fallback: Some(MediaFallback::Text("abc".to_owned())),
+            },
+        );
+    }
+    let layout = run_layout(&model, 80, &metrics).unwrap();
+    assert_fragment_contract(&model, &layout);
+    assert_eq!(line_text(&layout.lines[0]), "abc");
+}
+
+#[test]
+fn kinsoku_holds_at_hard_break_boundaries() {
+    for (source, expected) in [
+        ("abcd）", vec!["abc", "d）"]),
+        ("abcd，", vec!["abc", "d，"]),
+        ("abc(defgh", vec!["abc", "(def", "gh"]),
+        ("abc(中", vec!["abc", "(中"]),
+    ] {
+        let layout = layout_text(source, 4);
+        assert_line_invariants(&layout);
+        let texts: Vec<String> = layout.lines.iter().map(line_text).collect();
+        assert_eq!(texts, expected, "{source:?}");
+    }
+}
+
+#[test]
+fn line_separator_plus_combining_mark_is_not_split_across_lines() {
+    let source = "aa\u{2028}\u{301}bb";
+    for width in [2, 3] {
+        let model = build_model(source);
+        let layout = run_layout(&model, width, &MediaMetrics::default()).unwrap();
+        assert_fragment_contract(&model, &layout);
+        let texts: Vec<String> = layout.lines.iter().map(line_text).collect();
+        assert!(
+            texts.iter().any(|text| text.contains(" \u{301}")),
+            "width {width}: {texts:?}"
+        );
+        for text in &texts {
+            assert!(
+                !text.starts_with('\u{301}'),
+                "combining mark at line start: {texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn table_tabs_use_tab_stops_and_require_no_compression_at_exact_width() {
+    let source = "| a\tb | c |\n|---|---|\n| x | y |\n";
+    let layout = layout_text(source, 9);
+    assert_line_invariants(&layout);
+    assert!(
+        !layout
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "layout.table_compressed")
+    );
+    let rows: Vec<_> = layout
+        .lines
+        .iter()
+        .filter(|line| line.kind == LineKind::TableRow)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].display_width, 9);
+    assert_eq!(line_text(rows[0]), "a   b | c");
+    assert!(rows.iter().all(|line| !line_text(line).contains('\t')));
+}
+
+#[test]
+fn rule_and_callout_headers_keep_source_spans() {
+    let model = build_model("para\n\n---\n\n> [!NOTE] 标题\n> 内容\n");
+    let layout = run_layout(&model, 20, &MediaMetrics::default()).unwrap();
+    let rule = layout
+        .lines
+        .iter()
+        .find(|line| line.kind == LineKind::Rule)
+        .unwrap();
+    assert!(rule.source_span.is_some());
+    let header = layout
+        .lines
+        .iter()
+        .find(|line| line_text(line).ends_with("标题"))
+        .unwrap();
+    assert!(header.source_span.is_some());
+    let rule_source = rule.source_span.unwrap();
+    assert_eq!(rule_source.start().line(), 3);
+    assert!(
+        layout
+            .source_index
+            .line_for_source(rule_source.start())
+            .is_some()
+    );
+}
+
+#[test]
+fn empty_footnote_definition_does_not_leave_a_blank_line() {
+    let layout = layout_text("a[^x]\n\n[^x]:\n", 80);
+    assert_line_invariants(&layout);
+    assert_eq!(line_text(&layout.lines[0]), "a[1]");
+    assert!(layout.lines.iter().all(|line| line.kind != LineKind::Blank));
 }
 
 #[test]

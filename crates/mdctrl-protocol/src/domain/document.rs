@@ -302,8 +302,6 @@ always_valid!(
     DocumentListReply,
     DocumentMetadataRequest,
     DocumentOutlineRequest,
-    DocumentOutline,
-    OutlineNode,
     DocumentLinksRequest,
     DocumentLinks,
     DocumentLink,
@@ -313,6 +311,23 @@ always_valid!(
     DocumentChangedEvent,
 );
 validate_fields!(DocumentMetadata { frontmatter });
+
+impl Validate for DocumentOutline {
+    fn validate(&self) -> Result<(), ValidationError> {
+        self.nodes.validate()
+    }
+}
+
+impl Validate for OutlineNode {
+    fn validate(&self) -> Result<(), ValidationError> {
+        if !(1..=6).contains(&self.level) {
+            return Err(ValidationError::invalid(
+                "outline heading level must be between 1 and 6",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Error codes of the document domain.
 pub mod errors {
@@ -495,6 +510,63 @@ mod tests {
                 owner: Some("owner".to_owned()),
             },
             tags: vec!["design".to_owned(), "custom".to_owned()],
+        }
+    }
+
+    #[test]
+    fn document_fields_preserve_control_characters_for_k06() {
+        let raw = "A\u{1b}B\u{07}C\u{7f}D\u{9b}E\u{202e}F\u{2066}G\rH\nI\u{2028}J\tK👨‍👩‍👧‍👦";
+        let mut summary = summary();
+        summary.title = Some(raw.to_owned());
+        let metadata = DocumentMetadata {
+            summary,
+            frontmatter: BTreeMap::new(),
+        };
+        let decoded: DocumentMetadata =
+            serde_json::from_str(&serde_json::to_string(&metadata).unwrap()).unwrap();
+        assert_eq!(decoded.summary.title.as_deref(), Some(raw));
+
+        let links = DocumentLinks {
+            links: vec![DocumentLink {
+                target: raw.to_owned(),
+                kind: LinkKind::External,
+                anchor: None,
+                source_span: span(1, 1, 2),
+                resolved_path: None,
+            }],
+            page: PageInfo {
+                truncated: false,
+                total: Some(1),
+            },
+            index_version: IndexVersion(1),
+        };
+        let decoded: DocumentLinks =
+            serde_json::from_str(&serde_json::to_string(&links).unwrap()).unwrap();
+        assert_eq!(decoded.links[0].target, raw);
+    }
+
+    #[test]
+    fn outline_levels_must_be_in_range() {
+        let node = OutlineNode {
+            level: 1,
+            title: "标题".to_owned(),
+            anchor: AnchorId::new("标题").unwrap(),
+            block_id: Some(BlockId::new("b0").unwrap()),
+            source_span: SourceSpan::new(position(1, 1), position(1, 4)).unwrap(),
+        };
+        assert!(node.validate().is_ok());
+        for level in [0, 7, 255] {
+            let mut invalid = node.clone();
+            invalid.level = level;
+            assert!(invalid.validate().is_err(), "level {level}");
+            let outline = DocumentOutline {
+                version: DocumentVersion {
+                    fingerprint: crate::base::DocumentFingerprint::new("fp").unwrap(),
+                    revision: crate::base::DocumentRevision(1),
+                },
+                nodes: vec![invalid],
+            };
+            assert!(outline.validate().is_err(), "outline level {level}");
         }
     }
 
