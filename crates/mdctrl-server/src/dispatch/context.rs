@@ -61,7 +61,7 @@ pub(crate) struct JobTicket {
 }
 
 /// Receives job progress. Calls may arrive before the `Accepted` reply.
-#[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-12"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-15"))]
 pub(crate) trait JobSink: Send + Sync {
     /// The job left the queue.
     fn running(&self);
@@ -73,7 +73,7 @@ pub(crate) trait JobSink: Send + Sync {
 
 /// Final state of a job.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "built by index jobs, SV-12"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "built by index jobs, SV-15"))]
 pub(crate) enum JobOutcome {
     Succeeded(Value),
     Failed(ErrorInfo),
@@ -89,7 +89,7 @@ pub(crate) struct RequestMessage {
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "called by the transport and SV-03")
+    expect(dead_code, reason = "called by active sessions, clients task 2")
 )]
 impl RequestMessage {
     pub(super) fn new(

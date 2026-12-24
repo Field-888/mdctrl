@@ -30,7 +30,7 @@ impl<P: Primitive + 'static> BusQuery for ProtocolQuery<P> {
 }
 
 /// Job request of a protocol primitive on its way to the service.
-#[cfg_attr(not(test), expect(dead_code, reason = "built by index jobs, SV-12"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "built by index jobs, SV-15"))]
 pub(crate) struct ProtocolJob<P: Primitive> {
     id: CommandId,
     pub payload: P::Request,
@@ -80,7 +80,7 @@ pub(crate) trait Route {
 pub(crate) struct QueryRoute<P>(std::marker::PhantomData<fn(P)>);
 
 /// Route of an `Execution::Job` primitive.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by index jobs, SV-12"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by index jobs, SV-15"))]
 pub(crate) struct JobRoute<P>(std::marker::PhantomData<fn(P)>);
 
 impl<P> QueryRoute<P> {
@@ -90,7 +90,7 @@ impl<P> QueryRoute<P> {
 }
 
 impl<P> JobRoute<P> {
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-12"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-15"))]
     pub(crate) fn new() -> Self {
         Self(std::marker::PhantomData)
     }

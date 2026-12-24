@@ -16,7 +16,7 @@ type BoxedSource = Box<dyn Error + Send + Sync>;
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "built by the dispatcher and index, SV-03 on")
+    expect(dead_code, reason = "index errors are built by the index, SV-10 on")
 )]
 pub(crate) enum ServerError {
     #[error("request timed out")]
