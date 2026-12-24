@@ -1,5 +1,6 @@
 //! Source text, byte ranges and position conversion.
 
+mod entities;
 mod map;
 mod span;
 pub mod text;

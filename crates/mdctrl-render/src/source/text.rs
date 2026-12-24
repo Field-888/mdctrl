@@ -1,10 +1,16 @@
 //! Conversion of source ranges to normalized text.
 
+use std::borrow::Cow;
+
+use super::entities;
 use super::map::SourceMap;
 use super::span::{ByteSpan, SourceError};
 
 /// Marks bytes inside a multi-byte character.
 const INTERIOR: u32 = u32::MAX;
+
+/// Longest source text scanned for one HTML entity reference, including `&` and `;`.
+const MAX_ENTITY_BYTES: usize = 34;
 
 /// Maps offsets of normalized text back to the source.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -112,7 +118,7 @@ fn decode(source: &SourceMap, span: ByteSpan) -> Result<MaterializedText, Source
         if character == '&'
             && let Some((decoded, length)) = decode_entity(rest)
         {
-            builder.push(decoded, length);
+            builder.push_decoded(&decoded, length);
             continue;
         }
         builder.push(character, length);
@@ -121,40 +127,37 @@ fn decode(source: &SourceMap, span: ByteSpan) -> Result<MaterializedText, Source
 }
 
 /// Decodes the entity at the start of `text` and returns its source length.
-///
-/// Placeholder (FD-08): only numeric references and the most common names are decoded. The full
-/// HTML table comes with the parser dependency. Other names stay as written.
-fn decode_entity(text: &str) -> Option<(char, usize)> {
-    let end = text.bytes().take(12).position(|byte| byte == b';')?;
+fn decode_entity(text: &str) -> Option<(Cow<'static, str>, usize)> {
+    let end = text
+        .bytes()
+        .take(MAX_ENTITY_BYTES)
+        .position(|byte| byte == b';')?;
     let name = &text[1..end];
-    let decoded = if let Some(number) = name.strip_prefix('#') {
+    if let Some(number) = name.strip_prefix('#') {
         let (digits, radix, limit) = match number.strip_prefix(['x', 'X']) {
             Some(digits) => (digits, 16, 6),
             None => (number, 10, 7),
         };
-        let is_number = !digits.is_empty()
+        let valid = !digits.is_empty()
             && digits.len() <= limit
-            && digits.chars().all(|digit| digit.is_digit(radix));
-        if !is_number {
+            && if radix == 16 {
+                digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+            } else {
+                digits.bytes().all(|byte| byte.is_ascii_digit())
+            };
+        if !valid {
             return None;
         }
-        u32::from_str_radix(digits, radix)
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|character| *character != '\0')
-            .unwrap_or(char::REPLACEMENT_CHARACTER)
-    } else {
-        match name {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" => '\'',
-            "nbsp" => '\u{a0}',
-            _ => return None,
-        }
-    };
-    Some((decoded, end + 1))
+        let codepoint = u32::from_str_radix(digits, radix).ok()?;
+        let decoded =
+            if codepoint == 0 || codepoint > 0x10_FFFF || (0xD800..=0xDFFF).contains(&codepoint) {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
+            };
+        return Some((Cow::Owned(decoded.to_string()), end + 1));
+    }
+    entities::lookup(name).map(|decoded| (Cow::Borrowed(decoded), end + 1))
 }
 
 struct Builder<'a> {
@@ -192,11 +195,38 @@ impl<'a> Builder<'a> {
 
     /// Appends a character that came from `source_length` source bytes.
     fn push(&mut self, character: char, source_length: usize) {
-        self.offsets.push(self.source_offset());
+        let offset = self.source_offset();
+        self.push_mapped(character, offset);
+        self.position += source_length;
+    }
+
+    /// Appends a decoded entity, mapping every decoded character back into the entity range.
+    fn push_decoded(&mut self, decoded: &str, source_length: usize) {
+        let count = decoded.chars().count();
+        if count == 0 {
+            self.position += source_length;
+            return;
+        }
+        if count == 1 {
+            if let Some(character) = decoded.chars().next() {
+                self.push(character, source_length);
+            }
+            return;
+        }
+        let start = self.source_offset();
+        let span = u32::try_from(source_length).unwrap_or(u32::MAX);
+        for (index, character) in decoded.chars().enumerate() {
+            let offset = start.saturating_add(u32::try_from(index).unwrap_or(u32::MAX).min(span));
+            self.push_mapped(character, offset);
+        }
+        self.position += source_length;
+    }
+
+    fn push_mapped(&mut self, character: char, offset: u32) {
+        self.offsets.push(offset);
         self.offsets
             .extend(std::iter::repeat_n(INTERIOR, character.len_utf8() - 1));
         self.text.push(character);
-        self.position += source_length;
     }
 
     /// Source offset of the current position.

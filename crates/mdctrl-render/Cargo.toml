@@ -9,3 +9,4 @@ license.workspace = true
 mdctrl-core = { workspace = true }
 mdctrl-protocol = { workspace = true }
 thiserror = { workspace = true }
+comrak = { workspace = true }
