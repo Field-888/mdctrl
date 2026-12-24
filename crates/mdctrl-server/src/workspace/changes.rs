@@ -110,11 +110,12 @@ impl<'a> Changes<'a> {
     ) -> Result<(), ChangeError> {
         let is_same =
             |found: &FsMetadata| file.identity.is_some() && found.identity == file.identity;
-        let path = self.place(second)?;
         let kept = self.fs.metadata(&self.root().join(first), false)?;
-        let removed = self.fs.metadata(&path, false)?;
-        // The number of names comes from the last look, so the content has another name even if
+        let path = self.place(second)?;
+        // This look comes after the check of the place, because it alone tells whether the name
+        // still leads to the same file. It also proves that the content has another name, even if
         // the first one was exchanged since.
+        let removed = self.fs.metadata(&path, false)?;
         let has_other_name = removed.links.is_some_and(|links| links > 1);
         if is_same(&kept) && is_same(&removed) && has_other_name {
             self.fs.remove_file(&path)?;

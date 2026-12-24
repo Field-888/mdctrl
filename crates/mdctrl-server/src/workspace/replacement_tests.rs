@@ -56,8 +56,13 @@ enum Replaced {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Entry {
     Init,
+    /// Repeats an initialization that has left temporary names, so that the cleanup removes them.
+    InitAgain,
     Start(StartupMode),
 }
+
+/// Temporary name below the state directory.
+const SECOND_NAME: &str = "config/local.toml.tmp-1-1";
 
 /// Content of somebody else, with every directory that the workspace needs.
 fn fill_state(state: &Path) {
@@ -66,6 +71,7 @@ fn fill_state(state: &Path) {
     }
     fs::write(state.join("lock"), "").unwrap();
     fs::write(state.join("server.json"), "{\"theirs\": true}").unwrap();
+    fs::write(state.join(SECOND_NAME), "theirs").unwrap();
 }
 
 fn replace(kind: Replaced, root: &Path, away: &Path, outside: &Path) {
@@ -118,6 +124,11 @@ fn attempt(entry: Entry, kind: Replaced, at: usize) -> Attempt {
     fill_state(&outside);
     match entry {
         Entry::Init => fs::write(root.join(".gitignore"), "target").unwrap(),
+        Entry::InitAgain => {
+            init(&root).unwrap();
+            let state = root.join(".mdctrl");
+            fs::hard_link(state.join("config/local.toml"), state.join(SECOND_NAME)).unwrap();
+        }
         Entry::Start(StartupMode::Full) => fs::write(root.join("mdctrl.toml"), "").unwrap(),
         Entry::Start(StartupMode::Inspect) => drop(init(&root).unwrap()),
     }
@@ -145,7 +156,7 @@ fn attempt(entry: Entry, kind: Replaced, at: usize) -> Attempt {
         ..Host::default()
     };
     let result = match entry {
-        Entry::Init => init_with(&host, &root).map(drop),
+        Entry::Init | Entry::InitAgain => init_with(&host, &root).map(drop),
         Entry::Start(mode) => open(&host, &root, mode)
             .map(drop)
             .map_err(report_to_error_info),
@@ -171,6 +182,7 @@ fn assert_nothing_is_written_after(entry: Entry, kind: Replaced) {
         let Some((workspace, outside)) = replaced else {
             // Every look was tried, and without a replacement the operation succeeds.
             result.unwrap();
+            assert!(!root.join(".mdctrl").join(SECOND_NAME).exists());
             assert!(at > 5, "{entry:?} looked only {at} times");
             return;
         };
@@ -180,7 +192,15 @@ fn assert_nothing_is_written_after(entry: Entry, kind: Replaced) {
             // The workspace itself is still the same one, so only its files are written.
             assert!(root.join(".mdctrl/config").is_symlink(), "{place}");
         } else {
-            assert_eq!(tree(&root), workspace, "{place}");
+            let (mut expected, mut found) = (workspace, tree(&root));
+            if (entry, kind) == (Entry::InitAgain, Replaced::Lock) {
+                // The last look before this deletion is at the file and not at the lock. In the same
+                // directory it can only remove a second name of the same content.
+                let name = Path::new(".mdctrl").join(SECOND_NAME);
+                expected.remove(&name);
+                found.remove(&name);
+            }
+            assert_eq!(found, expected, "{place}");
             assert_eq!(code(result), "workspace.state_invalid", "{place}");
         }
         // The lock is free again, and the original workspace can still be completed.
@@ -191,8 +211,9 @@ fn assert_nothing_is_written_after(entry: Entry, kind: Replaced) {
     }
 }
 
-const ENTRIES: [Entry; 3] = [
+const ENTRIES: [Entry; 4] = [
     Entry::Init,
+    Entry::InitAgain,
     Entry::Start(StartupMode::Full),
     Entry::Start(StartupMode::Inspect),
 ];
@@ -221,7 +242,11 @@ fn nothing_is_written_after_the_lock_file_was_replaced() {
 
 #[test]
 fn nothing_is_written_through_a_directory_that_became_a_link() {
-    for entry in [Entry::Init, Entry::Start(StartupMode::Full)] {
+    for entry in [
+        Entry::Init,
+        Entry::InitAgain,
+        Entry::Start(StartupMode::Full),
+    ] {
         assert_nothing_is_written_after(entry, Replaced::ConfigByLink);
     }
 }
