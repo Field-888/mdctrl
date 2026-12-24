@@ -130,3 +130,115 @@ impl<P: Validate> Validate for Event<P> {
         self.payload.validate()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::ErrorInfo;
+    use crate::ids::ErrorCode;
+    use crate::runtime::{PingRequest, RequestMeta};
+
+    fn request_id() -> RequestId {
+        RequestId::new("r-1").unwrap()
+    }
+
+    #[test]
+    fn envelopes_validate_their_meta_and_payload() {
+        let valid = Request {
+            id: request_id(),
+            primitive: PrimitiveId::new("runtime.ping").unwrap(),
+            meta: Some(RequestMeta {
+                generation: Some(ViewGeneration(7)),
+                timeout_ms: Some(DurationMs(10)),
+                idempotency_key: Some("retry-1".to_owned()),
+            }),
+            payload: PingRequest {},
+        };
+        assert!(valid.validate().is_ok());
+
+        let mut invalid = valid.clone();
+        invalid.meta = Some(RequestMeta {
+            idempotency_key: Some("bad\nkey".to_owned()),
+            ..RequestMeta::default()
+        });
+        assert!(invalid.validate().is_err());
+
+        let response = Response {
+            id: request_id(),
+            primitive: PrimitiveId::new("runtime.ping").unwrap(),
+            meta: Some(ResponseMeta {
+                generation: Some(ViewGeneration(7)),
+            }),
+            reply: Reply::success(Value::Null),
+        };
+        assert!(response.validate().is_ok());
+
+        let error = ErrorInfo {
+            code: ErrorCode::new("internal").unwrap(),
+            message: "failed".to_owned(),
+            retryable: false,
+            details: None,
+            hint: None,
+        };
+        let failed = Response::<Value> {
+            reply: Reply::failure(error),
+            ..response
+        };
+        assert!(failed.validate().is_ok());
+    }
+
+    #[test]
+    fn event_scopes_use_tagged_wire_shape() {
+        let cases = [
+            (EventScope::Session, r#"{"kind":"session"}"#.to_owned()),
+            (EventScope::Workspace, r#"{"kind":"workspace"}"#.to_owned()),
+            (EventScope::Index, r#"{"kind":"index"}"#.to_owned()),
+            (EventScope::Health, r#"{"kind":"health"}"#.to_owned()),
+            (
+                EventScope::Document(DocumentPath::new("docs/指南.md").unwrap()),
+                r#"{"kind":"document","id":"docs/指南.md"}"#.to_owned(),
+            ),
+            (
+                EventScope::Job(JobId::new("job-1").unwrap()),
+                r#"{"kind":"job","id":"job-1"}"#.to_owned(),
+            ),
+            (
+                EventScope::Agent(RunId::new("run-1").unwrap()),
+                r#"{"kind":"agent","id":"run-1"}"#.to_owned(),
+            ),
+            (
+                EventScope::Plugin(PluginId::new("plugin-1").unwrap()),
+                r#"{"kind":"plugin","id":"plugin-1"}"#.to_owned(),
+            ),
+        ];
+        for (scope, expected) in cases {
+            let encoded = serde_json::to_string(&scope).unwrap();
+            assert_eq!(encoded, expected);
+            let decoded: EventScope = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, scope);
+        }
+        assert!(serde_json::from_str::<EventScope>(r#"{"kind":"unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn envelopes_omit_absent_meta_and_preserve_event_fields() {
+        let request = Request {
+            id: request_id(),
+            primitive: PrimitiveId::new("runtime.ping").unwrap(),
+            meta: None,
+            payload: PingRequest {},
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("meta"));
+
+        let event = Event {
+            topic: EventTopic::new("document.changed").unwrap(),
+            scope: EventScope::Document(DocumentPath::new("a.md").unwrap()),
+            payload: Value::Bool(true),
+        };
+        assert!(event.validate().is_ok());
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert!(encoded.contains(r#""topic":"document.changed""#));
+        assert!(encoded.contains(r#""kind":"document""#));
+    }
+}

@@ -296,6 +296,8 @@ pub(crate) struct PathReady {
 }
 ```
 
+以上为接入文档流水线后的形状。SV-03 的分派循环已实现登记、唤醒、截止与取消，此时 `PathReady` 只含 `path` 与 `is_model_settled`，由 SV-05、SV-06 加入文档、模型和快照。
+
 `document.view` 的流程：
 
 1. 校验路径、视口和互斥的定位参数。

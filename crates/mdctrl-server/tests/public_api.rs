@@ -1,10 +1,12 @@
-//! The public entry points fail without side effects until they are implemented.
+//! Behavior of the public entry points as the command line uses them.
 
 use std::fs;
 use std::path::PathBuf;
 
+use mdctrl_protocol::domain::workspace::WorkspaceState;
 use mdctrl_server::{
-    InitOptions, ServerOptions, StartupMode, init_workspace, report_to_error_info, start_embedded,
+    InitItem, InitOptions, ServerOptions, StartupMode, init_workspace, report_to_error_info,
+    start_embedded,
 };
 
 /// Empty directory below the system temporary directory, removed on drop.
@@ -29,17 +31,52 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn unavailable_entry_points_report_internal_and_change_nothing() {
-    let directory = TempDir::new("public-api");
-    let init = init_workspace(InitOptions {
+fn initialization_reports_what_it_created() {
+    let directory = TempDir::new("public-init");
+    let options = InitOptions {
         root_hint: Some(directory.0.clone()),
+        cwd: directory.0.join("ignored-because-of-the-hint"),
+    };
+    let first = init_workspace(options.clone()).unwrap();
+    assert_eq!(first.state, WorkspaceState::Ready);
+    assert_eq!(first.schema_version.0, 1);
+    assert!(first.skipped.is_empty());
+    let items = [
+        InitItem::LocalStateDir,
+        InitItem::LocalConfig,
+        InitItem::GitIgnore,
+        InitItem::SharedConfig,
+        InitItem::MetaFile,
+    ];
+    assert_eq!(first.created, items);
+    for name in ["mdctrl.toml", ".gitignore", ".mdctrl/meta.toml"] {
+        assert!(directory.0.join(name).is_file(), "{name}");
+    }
+    let text = format!("{first:?}");
+    assert!(!text.contains(&*directory.0.to_string_lossy()));
+
+    // The lock was released, and nothing is created twice.
+    let second = init_workspace(options).unwrap();
+    assert_eq!(second.workspace_id, first.workspace_id);
+    assert!(second.created.is_empty());
+    assert_eq!(second.skipped, items);
+}
+
+#[test]
+fn a_missing_directory_is_reported_and_not_created() {
+    let directory = TempDir::new("public-init-failure");
+    let result = init_workspace(InitOptions {
+        root_hint: Some(directory.0.join("missing")),
         cwd: directory.0.clone(),
     });
-    assert_eq!(
-        report_to_error_info(init.unwrap_err()).code.as_ref(),
-        "internal"
-    );
+    let info = report_to_error_info(result.unwrap_err());
+    assert_eq!(info.code.as_ref(), "workspace.not_found");
+    assert!(directory.is_empty());
+}
 
+#[test]
+fn the_unfinished_server_reports_internal_and_changes_nothing() {
+    let directory = TempDir::new("public-start");
     for mode in [StartupMode::Full, StartupMode::Inspect] {
         let result = start_embedded(ServerOptions {
             root_hint: None,

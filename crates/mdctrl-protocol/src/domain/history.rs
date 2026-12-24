@@ -94,3 +94,81 @@ pub mod topics {
         CHANGED = "history.changed",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::Timestamp;
+    use crate::ids::ErrorCode;
+
+    fn timestamp(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis).unwrap()
+    }
+
+    #[test]
+    fn history_event_round_trips_with_optional_fields() {
+        let minimal = HistoryChangedEvent {
+            reason: HistoryChangedReason::Change,
+            path: Some(DocumentPath::new("docs/a.md").unwrap()),
+            node_id: Some(HistoryNodeId::new("n-1").unwrap()),
+            absorbed_node_ids: None,
+            archived_node_ids: None,
+            provenance_id: None,
+            identity_from: None,
+            identity_to: None,
+            observed_at: timestamp(1),
+        };
+        let encoded = serde_json::to_string(&minimal).unwrap();
+        assert!(encoded.contains(r#""reason":"change""#));
+        assert!(!encoded.contains("absorbed_node_ids"));
+        assert_eq!(
+            serde_json::from_str::<HistoryChangedEvent>(&encoded).unwrap(),
+            minimal
+        );
+
+        let full = HistoryChangedEvent {
+            reason: HistoryChangedReason::Integrate,
+            path: None,
+            node_id: None,
+            absorbed_node_ids: Some(vec![HistoryNodeId::new("n-2").unwrap()]),
+            archived_node_ids: Some(vec![HistoryNodeId::new("n-3").unwrap()]),
+            provenance_id: Some(ProvenanceId::new("p-1").unwrap()),
+            identity_from: Some(DocumentPath::new("old.md").unwrap()),
+            identity_to: Some(DocumentPath::new("new.md").unwrap()),
+            observed_at: timestamp(2),
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        assert_eq!(
+            serde_json::from_str::<HistoryChangedEvent>(&encoded).unwrap(),
+            full
+        );
+    }
+
+    #[test]
+    fn history_constants_and_reason_names_follow_contract() {
+        for (reason, wire) in [
+            (HistoryChangedReason::Node, "node"),
+            (HistoryChangedReason::Change, "change"),
+            (HistoryChangedReason::Integrate, "integrate"),
+            (HistoryChangedReason::Ref, "ref"),
+            (HistoryChangedReason::Provenance, "provenance"),
+            (HistoryChangedReason::Identity, "identity"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&reason).unwrap(),
+                format!("\"{wire}\"")
+            );
+        }
+        for code in [
+            errors::NOT_FOUND,
+            errors::NODE_NOT_FOUND,
+            errors::PROVENANCE_NOT_FOUND,
+            errors::UNAVAILABLE,
+            warnings::LAGGED,
+        ] {
+            assert_eq!(ErrorCode::new(code.as_ref()).unwrap(), code);
+        }
+        assert_eq!(warnings::LAGGED.as_ref(), "history.lagged");
+        assert_eq!(topics::CHANGED.as_ref(), "history.changed");
+    }
+}

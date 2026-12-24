@@ -7,17 +7,21 @@ mod context;
 mod core;
 mod error;
 mod event;
+mod output;
 #[cfg(test)]
 pub(crate) mod testing;
+mod worker;
 
-#[cfg(test)]
-pub(crate) use self::context::RequestMessage;
 pub(crate) use self::context::{
-    CancelToken, DispatchContext, JobOutcome, JobSink, JobTicket, ReplySink,
+    CancelToken, DispatchContext, JobOutcome, JobSink, JobTicket, ReplySink, RequestMessage,
 };
-#[cfg(test)]
-pub(crate) use self::core::{CoreMessage, CoreSetup};
-pub(crate) use self::core::{DispatchError, ServerCore};
+pub(crate) use self::core::{CoreMessage, CoreSetup, DispatchError, ServerCore};
 pub use self::error::report_to_error_info;
-pub(crate) use self::error::{ServerError, internal, is_retryable};
+pub(crate) use self::error::{
+    ReportError, ServerError, describe_for_log, internal, is_retryable, redact_key_path,
+};
 pub(crate) use self::event::{EventSink, ServerEvent};
+pub(crate) use self::output::{
+    Answer, PathReady, QueryContext, QueryOutput, QueryTask, RequestScope,
+};
+pub(crate) use self::worker::{CommandBody, Internal, InternalCommand, WorkerInbox, WorkerMessage};

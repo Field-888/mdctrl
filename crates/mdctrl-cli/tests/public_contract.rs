@@ -50,22 +50,24 @@ fn the_embedded_client_has_the_agreed_signatures() {
 
 #[test]
 fn startup_failures_project_to_protocol_errors() {
-    let cwd = std::env::temp_dir();
+    // Never created, so that no call can leave a workspace behind.
+    let missing = std::env::temp_dir().join(format!("mdctrl-missing-{}", std::process::id()));
     let started = start_embedded(ServerOptions {
-        root_hint: None,
-        cwd: cwd.clone(),
+        root_hint: Some(missing.clone()),
+        cwd: missing.clone(),
         mode: StartupMode::default(),
     });
     let info: ErrorInfo = report_to_error_info(started.err().unwrap());
     assert_eq!(info.code.as_ref(), "internal");
 
     let created: Result<Vec<InitItem>, ErrorInfo> = init_workspace(InitOptions {
-        root_hint: None,
-        cwd,
+        root_hint: Some(missing.clone()),
+        cwd: missing.clone(),
     })
     .map(|report| report.created)
     .map_err(report_to_error_info);
-    assert_eq!(created.unwrap_err().code.as_ref(), "internal");
+    assert_eq!(created.unwrap_err().code.as_ref(), "workspace.not_found");
+    assert!(!missing.exists());
 }
 
 /// Adapter written against public types only.

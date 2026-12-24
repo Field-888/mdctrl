@@ -13,10 +13,6 @@ use mdctrl_protocol::{
 use super::error::{ServerError, internal, report_to_error_info};
 
 /// Facts about a request that the transport has already checked.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the dispatcher loop, SV-03")
-)]
 pub(crate) struct DispatchContext {
     pub session_id: SessionId,
     pub request_id: RequestId,
@@ -43,8 +39,12 @@ impl CancelToken {
         self.0.store(true, Ordering::Release);
     }
 
+    /// Returns whether anyone else can still observe the flag.
+    pub(crate) fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     /// Returns whether cancellation was requested.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-12"))]
     pub(crate) fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -52,15 +52,16 @@ impl CancelToken {
 
 /// Lets the index service report on a job that the transport registered.
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-12"))]
 pub(crate) struct JobTicket {
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-15"))]
     pub job_id: JobId,
     pub cancel: CancelToken,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by index jobs, SV-15"))]
     pub sink: Arc<dyn JobSink>,
 }
 
 /// Receives job progress. Calls may arrive before the `Accepted` reply.
-#[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-12"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-15"))]
 pub(crate) trait JobSink: Send + Sync {
     /// The job left the queue.
     fn running(&self);
@@ -72,7 +73,7 @@ pub(crate) trait JobSink: Send + Sync {
 
 /// Final state of a job.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "built by index jobs, SV-12"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "built by index jobs, SV-15"))]
 pub(crate) enum JobOutcome {
     Succeeded(Value),
     Failed(ErrorInfo),
@@ -81,23 +82,11 @@ pub(crate) enum JobOutcome {
 
 /// Accepted request. Dropping it without a reply completes it with `internal`.
 pub(crate) struct RequestMessage {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the dispatcher loop, SV-03")
-    )]
     pub request: WireRequest,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the dispatcher loop, SV-03")
-    )]
     pub context: DispatchContext,
     reply: ReplyGuard,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the transport and SV-03")
-)]
 impl RequestMessage {
     pub(super) fn new(
         request: WireRequest,
