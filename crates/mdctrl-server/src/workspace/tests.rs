@@ -24,8 +24,8 @@ use super::testing::{Access, HookedFs, isolated};
 use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::dispatch::report_to_error_info;
 use crate::logging::Log;
-use crate::util::ManualClock;
 use crate::util::testing::TempDir;
+use crate::util::{Fallback, ManualClock};
 
 const ALL_ITEMS: [InitItem; 5] = [
     InitItem::LocalStateDir,
@@ -297,8 +297,8 @@ impl Fs for AbortingFs {
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         self.count(RealFs.create_dir(path))
     }
-    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.count(RealFs.create_exclusive(path, bytes))
+    fn create_exclusive(&self, path: &Path, bytes: &[u8], fallback: Fallback) -> io::Result<()> {
+        self.count(RealFs.create_exclusive(path, bytes, fallback))
     }
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.count(RealFs.replace(path, bytes))

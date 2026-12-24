@@ -55,8 +55,11 @@ impl WorkspaceMeta {
         })
     }
 
-    /// Reads the file. `None` means that no identity was ever written: the file does not exist, or
-    /// it is the empty one that an interrupted creation leaves without hard links.
+    /// Reads the file. `None` means that it does not exist, and nothing else.
+    ///
+    /// No creation is ever interrupted in a way that leaves an empty or incomplete file, see
+    /// [`Fallback::Rename`](crate::util::Fallback::Rename). Such a file had an identity that was
+    /// lost, so it is damaged.
     pub(crate) fn read(fs: &dyn Fs, root: &Path) -> Result<Option<Self>, ErrorReport> {
         let path = root.join(META_FILE);
         if probe(fs, &path, false)
@@ -72,9 +75,6 @@ impl WorkspaceMeta {
             return Err(state_invalid(
                 "`.mdctrl/meta.toml` is a hard link, so another workspace may share it",
             ));
-        }
-        if bytes.is_empty() {
-            return Ok(None);
         }
         let content: Content = std::str::from_utf8(&bytes)
             .ok()

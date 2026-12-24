@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::util::{create_file, replace_file};
+use crate::util::{Fallback, create_file, replace_file};
 
 /// Operations the workspace needs from a file system.
 pub(crate) trait Fs: Send + Sync {
@@ -20,7 +20,7 @@ pub(crate) trait Fs: Send + Sync {
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     fn create_dir(&self, path: &Path) -> io::Result<()>;
     /// Creates a complete file and never overwrites an existing entry.
-    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn create_exclusive(&self, path: &Path, bytes: &[u8], fallback: Fallback) -> io::Result<()>;
     /// Replaces a file atomically.
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
     /// Adds bytes to the end of the file that `expected` describes. Fails and changes nothing when
@@ -144,8 +144,8 @@ impl Fs for RealFs {
         fs::create_dir(path)
     }
 
-    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        create_file(path, bytes)
+    fn create_exclusive(&self, path: &Path, bytes: &[u8], fallback: Fallback) -> io::Result<()> {
+        create_file(path, bytes, fallback)
     }
 
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {

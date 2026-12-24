@@ -7,7 +7,7 @@ mod ids;
 #[cfg(test)]
 pub(crate) mod testing;
 
-pub(crate) use atomic::{create_file, replace_file};
+pub(crate) use atomic::{Fallback, create_file, replace_file};
 #[cfg(test)]
 pub(crate) use clock::ManualClock;
 pub(crate) use clock::{Clock, SystemClock, to_timestamp};

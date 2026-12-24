@@ -136,23 +136,32 @@ fn an_identity_with_its_unfinished_name_is_accepted_and_cleaned() {
     }
 }
 
-/// Without hard links an interruption leaves an empty file, which never had an identity.
+/// Whatever emptied the file, an identity that existed must not be exchanged for a new one.
 #[test]
-fn an_empty_identity_is_completed_unless_a_history_exists() {
-    let directory = TempDir::new();
-    directory.write("mdctrl.toml", "");
-    directory.write(META, "");
-    let inspected = start(directory.path(), StartupMode::Inspect);
-    assert_eq!(code(inspected), "workspace.not_initialized");
-    let history = directory.write(".mdctrl/history/history.db", "history");
-    assert_eq!(code(init(directory.path())), "workspace.state_invalid");
-    let started = start(directory.path(), StartupMode::Full);
-    assert_eq!(code(started), "workspace.state_invalid");
-    assert_eq!(fs::read(directory.path().join(META)).unwrap(), b"");
-    fs::remove_file(history).unwrap();
-    let id = init(directory.path()).unwrap().workspace_id;
-    let (_lock, opened) = start(directory.path(), StartupMode::Full).unwrap();
-    assert_eq!(*opened.workspace.id(), id);
+fn an_emptied_identity_is_damaged_and_never_replaced() {
+    for history in [None, Some("history.db"), Some("history.db.ready-7")] {
+        let directory = TempDir::new();
+        let id = init(directory.path()).unwrap().workspace_id;
+        assert_eq!(init(directory.path()).unwrap().workspace_id, id);
+        let meta = directory.path().join(META);
+        let content = fs::read(&meta).unwrap();
+        if let Some(name) = history {
+            directory.write(&format!(".mdctrl/history/{name}"), "history");
+        }
+        for damaged in [&b""[..], b"\n", b"\0\0\0\0", &content[..20]] {
+            fs::write(&meta, damaged).unwrap();
+            let before = files(directory.path());
+            assert_eq!(code(init(directory.path())), "workspace.state_invalid");
+            for mode in [StartupMode::Full, StartupMode::Inspect] {
+                let started = start(directory.path(), mode);
+                assert_eq!(code(started), "workspace.state_invalid", "{mode:?}");
+            }
+            assert_eq!(files(directory.path()), before, "{history:?}");
+        }
+        // The user restores the file, and the workspace is the same as before.
+        fs::write(&meta, content).unwrap();
+        assert_eq!(init(directory.path()).unwrap().workspace_id, id);
+    }
 }
 
 // Replaced root.

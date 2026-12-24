@@ -20,7 +20,7 @@ use super::scan::{Absence, Coverage, ScanEntry, confirm, enumerate, find_listed}
 use crate::dispatch::{CancelToken, report_to_error_info};
 use crate::logging::Log;
 use crate::util::testing::TempDir;
-use crate::util::{ManualClock, SystemClock};
+use crate::util::{Fallback, ManualClock, SystemClock};
 
 fn path(text: &str) -> DocumentPath {
     DocumentPath::new(text).unwrap()
@@ -513,7 +513,7 @@ impl Fs for Unsteady {
     fn create_dir(&self, _: &Path) -> io::Result<()> {
         panic!("a read must not change anything")
     }
-    fn create_exclusive(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+    fn create_exclusive(&self, _: &Path, _: &[u8], _: Fallback) -> io::Result<()> {
         panic!("a read must not change anything")
     }
     fn replace(&self, _: &Path, _: &[u8]) -> io::Result<()> {

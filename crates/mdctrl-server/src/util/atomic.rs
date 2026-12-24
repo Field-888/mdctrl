@@ -20,18 +20,30 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Creates `path`. Fails with [`io::ErrorKind::AlreadyExists`] and changes nothing if any entry
 /// with that name exists, also when it appears during the call.
 ///
-/// The file appears with its whole content. On a file system without hard links it is empty for a
-/// moment, and stays empty when the process is interrupted then. It never has a part of the
-/// content.
-pub(crate) fn create_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    create_with(path, bytes, |from, to| fs::hard_link(from, to), &|| {})
+/// The file appears with its whole content and never with a part of it. `fallback` decides what
+/// happens on a file system without hard links.
+pub(crate) fn create_file(path: &Path, bytes: &[u8], fallback: Fallback) -> io::Result<()> {
+    let link = |from: &Path, to: &Path| fs::hard_link(from, to);
+    create_with(path, bytes, fallback, link, &|| {})
+}
+
+/// How a file is created where hard links do not exist. Neither way is perfect there.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Fallback {
+    /// Never overwrites a file of another program. The new file is empty for a moment, and stays
+    /// empty when the process is interrupted then. For files that are valid when they are empty.
+    Reserve,
+    /// The file is never empty. A file that another program creates between the last check and the
+    /// rename is lost. For files that nobody else creates.
+    Rename,
 }
 
 /// [`create_file`] with a replaceable link operation. `step` is called whenever the names or
 /// contents on disk have changed, so that a test can look at the state of an interruption.
-fn create_with(
+pub(crate) fn create_with(
     path: &Path,
     bytes: &[u8],
+    fallback: Fallback,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
     step: &dyn Fn(),
 ) -> io::Result<()> {
@@ -42,7 +54,10 @@ fn create_with(
             step();
             drop(temporary);
         }
-        Err(error) if has_no_hard_links(&error) => place_reserved(temporary, path, step)?,
+        Err(error) if has_no_hard_links(&error) => match fallback {
+            Fallback::Reserve => place_reserved(temporary, path, step)?,
+            Fallback::Rename => place_by_rename(temporary, path)?,
+        },
         Err(error) => return Err(error),
     }
     step();
@@ -81,6 +96,18 @@ fn place_reserved(temporary: TemporaryFile, path: &Path, step: &dyn Fn()) -> io:
             let _ = fs::remove_file(path);
         }
     })?;
+    temporary.forget();
+    Ok(())
+}
+
+/// Renames the complete file if nothing has its name yet.
+fn place_by_rename(temporary: TemporaryFile, path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::rename(&temporary.0, path)?;
     temporary.forget();
     Ok(())
 }
@@ -159,9 +186,9 @@ mod tests {
     fn replacing_and_creating_leave_no_temporary_files() {
         let directory = TempDir::new();
         let path = directory.path().join("a.toml");
-        create_file(&path, b"one").unwrap();
+        create_file(&path, b"one", Fallback::Reserve).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"one");
-        let error = create_file(&path, b"two").unwrap_err();
+        let error = create_file(&path, b"two", Fallback::Reserve).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"one");
         replace_file(&path, b"three").unwrap();
@@ -176,7 +203,7 @@ mod tests {
         fs::create_dir(&target).unwrap();
         fs::write(target.join("child"), b"x").unwrap();
         assert!(replace_file(&target, b"new").is_err());
-        assert!(create_file(&target, b"new").is_err());
+        assert!(create_file(&target, b"new", Fallback::Reserve).is_err());
         assert!(replace_file(&directory.path().join("missing/a"), b"new").is_err());
         assert_eq!(directory.names(), ["taken"]);
         assert_eq!(fs::read(target.join("child")).unwrap(), b"x");
@@ -186,11 +213,22 @@ mod tests {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    /// Whatever moment an interruption hits, the target is missing, complete, or empty where hard
-    /// links do not exist.
+    /// Whatever moment an interruption hits, the target is missing or complete. It is empty only
+    /// where hard links do not exist, and only if the caller has allowed that.
     #[test]
     fn an_interruption_never_leaves_a_part_of_the_content() {
-        for has_links in [true, false] {
+        let (missing, complete) = (None, Some(b"content".to_vec()));
+        let empty = Some(Vec::new());
+        for (has_links, fallback, expected) in [
+            (
+                true,
+                Fallback::Reserve,
+                vec![&missing, &complete, &complete],
+            ),
+            (true, Fallback::Rename, vec![&missing, &complete, &complete]),
+            (false, Fallback::Reserve, vec![&missing, &empty, &complete]),
+            (false, Fallback::Rename, vec![&missing, &complete]),
+        ] {
             let directory = TempDir::new();
             let path = directory.path().join("a");
             let states = std::cell::RefCell::new(Vec::new());
@@ -202,14 +240,21 @@ mod tests {
                     without_links(from, to)
                 }
             };
-            create_with(&path, b"content", link, &look).unwrap();
-            let (missing, complete) = (None, Some(b"content".to_vec()));
-            let between = if has_links {
-                complete.clone()
-            } else {
-                Some(Vec::new())
-            };
-            assert_eq!(states.take(), [missing, between, complete]);
+            create_with(&path, b"content", fallback, link, &look).unwrap();
+            assert_eq!(states.take().iter().collect::<Vec<_>>(), expected);
+            assert_eq!(directory.names(), ["a"]);
+        }
+    }
+
+    #[test]
+    fn a_rename_without_hard_links_keeps_what_exists() {
+        let directory = TempDir::new();
+        let path = directory.path().join("a");
+        for content in ["", "mine"] {
+            fs::write(&path, content).unwrap();
+            let created = create_with(&path, b"new", Fallback::Rename, without_links, &|| {});
+            assert_eq!(created.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&path).unwrap(), content.as_bytes());
             assert_eq!(directory.names(), ["a"]);
         }
     }
@@ -219,7 +264,8 @@ mod tests {
         let directory = TempDir::new();
         let path = directory.path().join("a");
         fs::write(&path, b"mine").unwrap();
-        let error = create_with(&path, b"new", without_links, &|| {}).unwrap_err();
+        let error =
+            create_with(&path, b"new", Fallback::Reserve, without_links, &|| {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"mine");
 
@@ -235,7 +281,8 @@ mod tests {
                     }
                 }
             };
-            let error = create_with(&path, b"new", without_links, &intrude).unwrap_err();
+            let error =
+                create_with(&path, b"new", Fallback::Reserve, without_links, &intrude).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(fs::read(&path).unwrap(), b"theirs");
             assert_eq!(directory.names(), ["a"]);
@@ -251,7 +298,7 @@ mod tests {
             io::ErrorKind::ReadOnlyFilesystem,
         ] {
             let fail = |_: &Path, _: &Path| Err(kind.into());
-            let error = create_with(&path, b"new", fail, &|| {}).unwrap_err();
+            let error = create_with(&path, b"new", Fallback::Reserve, fail, &|| {}).unwrap_err();
             assert_eq!(error.kind(), kind);
             assert_eq!(directory.names(), [""; 0]);
         }
@@ -265,7 +312,7 @@ mod tests {
             let threads: Vec<_> = (0..8_u8)
                 .map(|id| {
                     let path = &path;
-                    scope.spawn(move || create_file(path, &[id; 64]).is_ok())
+                    scope.spawn(move || create_file(path, &[id; 64], Fallback::Reserve).is_ok())
                 })
                 .collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()

@@ -9,10 +9,11 @@ use std::path::Path;
 use ignore::gitignore::GitignoreBuilder;
 use mdctrl_core::{ErrorReport, WorkspaceError};
 
-use super::fs::{Fs, FsKind, FsMetadata, probe, read_direct};
+use super::fs::{Fs, FsKind, probe, read_direct};
 use super::meta::{META_FILE, WorkspaceMeta};
 use super::root::{LOCAL_DIR, SHARED_CONFIG};
 use crate::assembly::InitItem;
+use crate::util::Fallback;
 
 /// Path of the local configuration relative to the workspace root.
 pub(crate) const LOCAL_CONFIG: &str = ".mdctrl/config/local.toml";
@@ -88,7 +89,7 @@ pub(crate) fn ensure_local_config(
     root: &Path,
     report: &mut Completed,
 ) -> Result<(), ErrorReport> {
-    let created = ensure_file(fs, root, LOCAL_CONFIG, LOCAL_TEMPLATE)?;
+    let created = ensure_file(fs, root, LOCAL_CONFIG, LOCAL_TEMPLATE, Fallback::Reserve)?;
     report.record(InitItem::LocalConfig, created);
     Ok(())
 }
@@ -101,7 +102,7 @@ pub(crate) fn ensure_shared_files(
 ) -> Result<(), ErrorReport> {
     let ignored = ensure_ignored(fs, root).map_err(|_| not_writable(GIT_IGNORE))?;
     report.record(InitItem::GitIgnore, ignored);
-    let created = ensure_file(fs, root, SHARED_CONFIG, SHARED_TEMPLATE)?;
+    let created = ensure_file(fs, root, SHARED_CONFIG, SHARED_TEMPLATE, Fallback::Reserve)?;
     report.record(InitItem::SharedConfig, created);
     Ok(())
 }
@@ -112,17 +113,8 @@ pub(crate) fn create_meta(
     root: &Path,
     meta: &WorkspaceMeta,
 ) -> Result<(), ErrorReport> {
-    let path = root.join(META_FILE);
-    let is_reserved = |found: FsMetadata| {
-        found.kind == FsKind::File && found.size == 0 && found.links.is_none_or(|links| links == 1)
-    };
-    // Where hard links do not exist, an interruption leaves an empty file, see `create_file`.
-    if fs.metadata(&path, false).is_ok_and(is_reserved) {
-        return fs
-            .replace(&path, meta.to_toml().as_bytes())
-            .map_err(|_| not_writable(META_FILE));
-    }
-    if ensure_file(fs, root, META_FILE, &meta.to_toml())? {
+    // An empty file would look like an identity that was lost.
+    if ensure_file(fs, root, META_FILE, &meta.to_toml(), Fallback::Rename)? {
         return Ok(());
     }
     // Only another program can have created it, because this process holds the lock.
@@ -147,7 +139,13 @@ fn ensure_dir(fs: &dyn Fs, root: &Path, name: &str) -> Result<bool, ErrorReport>
     }
 }
 
-fn ensure_file(fs: &dyn Fs, root: &Path, name: &str, content: &str) -> Result<bool, ErrorReport> {
+fn ensure_file(
+    fs: &dyn Fs,
+    root: &Path,
+    name: &str,
+    content: &str,
+    fallback: Fallback,
+) -> Result<bool, ErrorReport> {
     let path = root.join(name);
     let is_file = || {
         probe(fs, &path, false).map(|found| {
@@ -167,7 +165,7 @@ fn ensure_file(fs: &dyn Fs, root: &Path, name: &str, content: &str) -> Result<bo
         {
             return Err(super::root::unchecked(name));
         }
-        match fs.create_exclusive(&path, content.as_bytes()) {
+        match fs.create_exclusive(&path, content.as_bytes(), fallback) {
             Ok(()) => return Ok(true),
             // Created by someone else in the meantime. Their content stays.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -187,7 +185,7 @@ fn ensure_file(fs: &dyn Fs, root: &Path, name: &str, content: &str) -> Result<bo
 fn ensure_ignored(fs: &dyn Fs, root: &Path) -> io::Result<bool> {
     let path = root.join(GIT_IGNORE);
     if probe(fs, &path, false)?.is_none() {
-        match fs.create_exclusive(&path, IGNORE_LINE.as_bytes()) {
+        match fs.create_exclusive(&path, IGNORE_LINE.as_bytes(), Fallback::Reserve) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             created => return created.map(|()| true),
         }

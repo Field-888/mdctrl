@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
+use crate::util::Fallback;
 
 /// Kind of a file system operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,9 +60,9 @@ impl<F: Fn(Access, &Path) -> io::Result<()> + Send + Sync> Fs for HookedFs<F> {
         self.0(Access::Change, path)?;
         RealFs.create_dir(path)
     }
-    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn create_exclusive(&self, path: &Path, bytes: &[u8], fallback: Fallback) -> io::Result<()> {
         self.0(Access::Change, path)?;
-        RealFs.create_exclusive(path, bytes)
+        RealFs.create_exclusive(path, bytes, fallback)
     }
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.0(Access::Change, path)?;
