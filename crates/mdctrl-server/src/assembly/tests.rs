@@ -1111,18 +1111,45 @@ fn a_full_worker_queue_never_blocks_and_keeps_the_order() {
     for _ in 0..100 {
         release.send(()).unwrap();
     }
-    while pool.backlog() > 0 {
+    let expected: Vec<_> = (0..100)
+        .filter(|task| task % 2 == 0 || *task < 10)
+        .collect();
+    for _ in &expected {
         inbox.recv_timeout(Duration::from_secs(10)).unwrap();
         pool.pump();
     }
+    assert_eq!(pool.backlog(), 0);
     drop(pool);
     let outcome = threads.wait(Instant::now() + Duration::from_secs(10));
     assert_eq!(outcome, Default::default());
     let results: Vec<_> = results.try_iter().collect();
-    let expected: Vec<_> = (0..100)
-        .filter(|task| task % 2 == 0 || *task < 10)
-        .collect();
     assert_eq!(results, expected);
+}
+
+/// A shutdown would otherwise wait for every read in the queue.
+#[test]
+fn a_dropped_pool_finishes_only_the_tasks_that_have_started() {
+    let (core, _inbox) = ServerCore::new(crate::dispatch::testing::TestCore::setup(
+        StartupMode::Full,
+        16,
+    ));
+    let threads = Threads::default();
+    let (release, gate) = channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let (started, starts) = channel();
+    let work = move |task: u32, _: &WorkerInbox| {
+        started.send(task).unwrap();
+        // Ends with an error once the test has dropped the sender.
+        let _ = gate.lock().unwrap().recv();
+    };
+    let mut pool = WorkerPool::start(&threads, "test", 1, 4, &core.worker_inbox(), work).unwrap();
+    (0..8).for_each(|task| pool.submit(task));
+    assert_eq!(starts.recv_timeout(Duration::from_secs(10)), Ok(0));
+    drop(pool);
+    drop(release);
+    let outcome = threads.wait(Instant::now() + Duration::from_secs(10));
+    assert_eq!(outcome, Default::default());
+    assert_eq!(starts.try_iter().count(), 0);
 }
 
 /// Without threads a pool can only drop tasks. Keeping them would use more and more memory.

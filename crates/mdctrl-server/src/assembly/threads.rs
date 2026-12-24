@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder, JoinHandle};
@@ -167,13 +167,22 @@ impl Threads {
 
 /// Threads that take tasks from one bounded queue.
 ///
-/// Owned by the dispatcher. Dropping the pool ends its threads after their current task.
+/// Owned by the dispatcher. Dropping the pool ends its threads after their current task. Tasks that
+/// did not start yet are dropped without a report, because their receiver is gone as well.
 ///
 /// `work` must report the end of every task, also after a panic. Use [`report_end`] for that. A
 /// thread never ends because of a task, so tasks in the queue are never lost while the pool exists.
 pub(crate) struct WorkerPool<T> {
     sender: SyncSender<T>,
     backlog: VecDeque<T>,
+    /// A closed channel still hands out what is in it, so the threads need to be told.
+    is_closed: Arc<AtomicBool>,
+}
+
+impl<T> Drop for WorkerPool<T> {
+    fn drop(&mut self) {
+        self.is_closed.store(true, Ordering::Relaxed);
+    }
 }
 
 impl<T: Send + 'static> WorkerPool<T> {
@@ -188,10 +197,15 @@ impl<T: Send + 'static> WorkerPool<T> {
         let (sender, receiver) = sync_channel(capacity);
         let receiver = Arc::new(Mutex::new(receiver));
         let work = Arc::new(work);
+        let is_closed = Arc::new(AtomicBool::new(false));
         for number in 1..=count {
             let (receiver, work) = (Arc::clone(&receiver), Arc::clone(&work));
+            let is_closed = Arc::clone(&is_closed);
             threads.spawn_worker(&format!("{name}-{number}"), inbox.clone(), move |inbox| {
                 while let Some(task) = next_task(&receiver) {
+                    if is_closed.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let _ = catch_unwind(AssertUnwindSafe(|| work(task, inbox)));
                 }
             })?;
@@ -199,6 +213,7 @@ impl<T: Send + 'static> WorkerPool<T> {
         Ok(Self {
             sender,
             backlog: VecDeque::new(),
+            is_closed,
         })
     }
 
