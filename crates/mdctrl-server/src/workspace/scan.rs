@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use ignore::DirEntry;
 use mdctrl_protocol::{CoverageReason, DocumentPath};
 
-use super::fs::FsMetadata;
+use super::fs::{FsMetadata, current_metadata};
 use super::path::{Listings, Presence, WorkspaceHandle};
 use super::rules::{Refused, RefusedEntries, gap_reason};
 use crate::assembly::report_end;
@@ -346,16 +346,19 @@ fn examine(workspace: &WorkspaceHandle, entry: &DirEntry) -> Found {
     if !entry.file_type().is_some_and(|kind| kind.is_file()) {
         return Found::Skipped;
     }
-    let metadata = match workspace.fs.metadata(entry.path(), true) {
+    let metadata = match current_metadata(workspace.fs.as_ref(), entry.path(), true) {
         Ok(metadata) => metadata,
         // Deleted meanwhile. The confirmation decides about a document that was known before.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Found::Other,
         Err(error) => return Found::Failed(path, gap_reason(&error)),
     };
-    // Another name of the file may lie outside the workspace or in an internal directory. No
-    // interface tells where it is.
-    if metadata.links != Some(1) {
-        return Found::Skipped;
+    match metadata.links {
+        Some(1) => {}
+        // Replaced again at every look, so nothing is known about the file that is there now.
+        Some(0) => return Found::Failed(path, CoverageReason::ReadFailed),
+        // Another name of the file may lie outside the workspace or in an internal directory. No
+        // interface tells where it is.
+        _ => return Found::Skipped,
     }
     Found::Document(ScanEntry {
         path,

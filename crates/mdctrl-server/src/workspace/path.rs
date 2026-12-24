@@ -11,7 +11,7 @@ use mdctrl_core::{DocumentError, ErrorReport, WorkspaceError};
 use mdctrl_protocol::{CoverageReason, DocumentPath};
 
 use super::anchor::Anchor;
-use super::fs::{Fs, FsEntry, FsKind};
+use super::fs::{Fs, FsEntry, FsKind, current_metadata};
 use super::rules::{ScanRules, gap_reason, is_nested_root, leads_inside};
 use super::scan::find_listed;
 
@@ -87,8 +87,9 @@ impl WorkspaceHandle {
             Refusal::Unknown(_) => unknown(),
         })?;
         // The list leaves out files with further names. Reading refuses them, and so does this.
-        match self.fs.metadata(&resolved.real, false) {
+        match current_metadata(self.fs.as_ref(), &resolved.real, false) {
             Ok(found) if found.links == Some(1) => {}
+            Ok(found) if found.links == Some(0) => return Err(unknown()),
             Ok(_) => {
                 return Err(ErrorReport::new(WorkspaceError::PathRejected {
                     path: Some(path.to_string()),

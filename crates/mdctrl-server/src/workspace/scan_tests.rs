@@ -674,10 +674,26 @@ fn unreadable_documents_name_the_reason() {
     );
 }
 
+/// When another program changes a file that is being read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Change {
+    /// Writes to the file before it is opened.
+    BeforeOpen,
+    /// Renames a file of the same size over it before its metadata is taken.
+    AfterOpen,
+    /// Renames a file of the same size over it at the first read.
+    AtFirstRead,
+}
+
+fn rename_a_copy_over(path: &Path) -> io::Result<()> {
+    let next = path.with_extension("next");
+    fs::copy(path, &next)?;
+    fs::rename(next, path)
+}
+
 /// Changes a file, or how it looks, whenever it is opened or read.
 struct Unsteady {
-    /// The change happens after the file was opened, and keeps its size.
-    is_late: bool,
+    change: Change,
     /// Opens that see a change.
     changes: usize,
     opened: AtomicUsize,
@@ -694,9 +710,7 @@ struct UnsteadyFile {
 impl Read for UnsteadyFile {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if let Some(path) = self.replace.take() {
-            let next = path.with_extension("next");
-            fs::copy(&path, &next)?;
-            fs::rename(next, path)?;
+            rename_a_copy_over(&path)?;
         }
         self.file.read(buffer)
     }
@@ -715,13 +729,20 @@ impl Fs for Unsteady {
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
         let round = self.opened.fetch_add(1, Ordering::Relaxed);
         let is_changing = round < self.changes;
-        if is_changing && !self.is_late {
+        if is_changing && self.change == Change::BeforeOpen {
             fs::write(path, "x".repeat(round + 10))?;
         }
+        let file = fs::File::open(path)?;
+        let mut links = self.links;
+        if is_changing && self.change == Change::AfterOpen {
+            rename_a_copy_over(path)?;
+            links = Some(0);
+        }
+        let is_replaced_later = is_changing && self.change == Change::AtFirstRead;
         Ok(Box::new(UnsteadyFile {
-            file: fs::File::open(path)?,
-            links: self.links,
-            replace: (is_changing && self.is_late).then(|| path.to_path_buf()),
+            file,
+            links,
+            replace: is_replaced_later.then(|| path.to_path_buf()),
         }))
     }
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata> {
@@ -752,16 +773,18 @@ impl Fs for Unsteady {
 
 #[test]
 fn a_file_that_changes_while_it_is_read_is_tried_three_times() {
-    for (is_late, changes, expected) in [
-        (false, 2, Some("x".repeat(11))),
-        (false, 3, None),
-        (true, 2, Some("x".to_owned())),
-        (true, 3, None),
+    for (change, changes, expected) in [
+        (Change::BeforeOpen, 2, Some("x".repeat(11))),
+        (Change::BeforeOpen, 3, None),
+        (Change::AfterOpen, 2, Some("x".to_owned())),
+        (Change::AfterOpen, 3, None),
+        (Change::AtFirstRead, 2, Some("x".to_owned())),
+        (Change::AtFirstRead, 3, None),
     ] {
         let directory = workspace();
         directory.write("a.md", "x");
         let fs = Arc::new(Unsteady {
-            is_late,
+            change,
             changes,
             opened: AtomicUsize::new(0),
             links: Some(1),
@@ -782,7 +805,7 @@ fn aliases_that_cannot_be_ruled_out_are_refused() {
     directory.write("a.md", "x");
     for links in [None, Some(2)] {
         let fs = Arc::new(Unsteady {
-            is_late: false,
+            change: Change::BeforeOpen,
             changes: 0,
             opened: AtomicUsize::new(0),
             links,
@@ -906,6 +929,69 @@ mod unix {
             assert_eq!(read(&workspace, "alias.md"), ReadOutcome::Rejected);
             assert_eq!(refusal(&workspace, "alias.md"), "path.rejected");
         }
+    }
+
+    /// Lets the first lookups of `a.md` end at a file that was just replaced.
+    struct Replacing {
+        lookups: usize,
+        done: AtomicUsize,
+    }
+
+    impl Fs for Replacing {
+        fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+            RealFs.open(path)
+        }
+        fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata> {
+            let mut found = RealFs.metadata(path, follow)?;
+            if path.ends_with("a.md") && self.done.fetch_add(1, Ordering::Relaxed) < self.lookups {
+                found.links = Some(0);
+            }
+            Ok(found)
+        }
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>> {
+            RealFs.read_dir(path)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            RealFs.canonicalize(path)
+        }
+        fn create_dir(&self, _: &Path) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+        fn create_exclusive(&self, _: &Path, _: &[u8], _: Fallback) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+        fn replace(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+        fn append(&self, _: &Path, _: &FsMetadata, _: &[u8]) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+        fn remove_file(&self, _: &Path) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+    }
+
+    /// A file without a name was replaced or deleted. It is not a file with several names.
+    #[test]
+    fn a_document_that_is_just_being_replaced_stays_a_document() {
+        let directory = workspace();
+        directory.write("a.md", "a");
+        directory.write("b.md", "b");
+        let replacing = |lookups| {
+            let done = AtomicUsize::new(0);
+            handle_with(&directory, Arc::new(Replacing { lookups, done }), |_| {})
+        };
+        assert_eq!(listed(&replacing(2)), ["a.md", "b.md"]);
+        // The first lookup belongs to the boundary check.
+        replacing(3).resolve(&path("a.md")).unwrap();
+
+        // It never rests. The scan must not claim that it has seen everything.
+        let workspace = replacing(usize::MAX);
+        let (found, coverage) = scan(&workspace);
+        assert_eq!(found, ["b.md"]);
+        let gaps: Vec<_> = coverage.failed_regions.into_iter().collect();
+        assert_eq!(gaps, [(path("a.md"), CoverageReason::ReadFailed)]);
+        assert_eq!(refusal(&workspace, "a.md"), "document.state_unknown");
     }
 
     #[test]

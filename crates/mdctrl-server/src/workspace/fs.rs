@@ -11,6 +11,9 @@ use std::time::SystemTime;
 
 use crate::util::{Fallback, create_file, replace_file};
 
+/// How often a file is looked up that another program is just replacing.
+const REPLACED_ATTEMPTS: usize = 3;
+
 /// Operations the workspace needs from a file system.
 ///
 /// Operations that change something do not check where a path leads. While the lock is held, use
@@ -70,7 +73,8 @@ pub(crate) struct FsMetadata {
     pub modified: Option<SystemTime>,
     /// Device and inode. Not available through std on Windows.
     pub identity: Option<(u64, u64)>,
-    /// Number of hard links. Not available through std on Windows.
+    /// Number of hard links. Zero for a file that was deleted or replaced after it was found. Not
+    /// available through std on Windows.
     pub links: Option<u64>,
 }
 
@@ -178,6 +182,22 @@ pub(crate) fn probe(fs: &dyn Fs, path: &Path, follow: bool) -> io::Result<Option
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// Returns the metadata of the file that a path leads to at this moment.
+///
+/// While another program renames a new file over the path, a lookup can still end at the old file,
+/// which has no name any more. That says nothing about the file that is there now, so the lookup is
+/// repeated. The result has zero links only if this goes on.
+pub(crate) fn current_metadata(fs: &dyn Fs, path: &Path, follow: bool) -> io::Result<FsMetadata> {
+    let mut found = fs.metadata(path, follow)?;
+    for _ in 1..REPLACED_ATTEMPTS {
+        if found.links != Some(0) {
+            break;
+        }
+        found = fs.metadata(path, follow)?;
+    }
+    Ok(found)
 }
 
 /// Reads a small regular file. Fails with [`io::ErrorKind::FileTooLarge`] above `limit` bytes.

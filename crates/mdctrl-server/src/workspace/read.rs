@@ -134,8 +134,15 @@ impl WorkspaceHandle {
             Err(error) => return failed(error),
         };
         // Everything below is decided from the open file. The path may lead elsewhere by now.
-        if opened.kind != FsKind::File || opened.links != Some(1) {
+        if opened.kind != FsKind::File {
             return Ok(ReadOutcome::Rejected);
+        }
+        match opened.links {
+            Some(1) => {}
+            // Deleted or replaced since it was opened, as by an editor that renames a new file over
+            // the old one. The next attempt finds out what is there now.
+            Some(0) => return Err(Retry),
+            _ => return Ok(ReadOutcome::Rejected),
         }
         if !is_same(&before_open, &opened) || self.check_boundary(path).as_ref() != Ok(&resolved) {
             return Err(Retry);
