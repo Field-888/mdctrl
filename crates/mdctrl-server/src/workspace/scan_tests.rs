@@ -1,0 +1,797 @@
+//! Boundary checks, scan rules and controlled reads on a real file system.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use mdctrl_core::EffectiveConfig;
+use mdctrl_protocol::{CoverageReason, DocumentPath};
+
+use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
+use super::path::{Listings, Presence, WorkspaceHandle};
+use super::read::{MAX_DOCUMENT_BYTES, ReadOutcome, SourceBytes, UnreadableReason};
+use super::rules::ScanRules;
+use super::scan::{Absence, Coverage, ScanEntry, confirm, enumerate, find_listed};
+use crate::dispatch::{CancelToken, report_to_error_info};
+use crate::logging::Log;
+use crate::util::testing::TempDir;
+use crate::util::{ManualClock, SystemClock};
+
+fn path(text: &str) -> DocumentPath {
+    DocumentPath::new(text).unwrap()
+}
+
+fn workspace() -> TempDir {
+    let directory = TempDir::new();
+    fs::create_dir(directory.path().join(".mdctrl")).unwrap();
+    directory
+}
+
+fn handle_with(
+    directory: &TempDir,
+    fs: Arc<dyn Fs>,
+    change: impl FnOnce(&mut EffectiveConfig),
+) -> WorkspaceHandle {
+    let mut config = EffectiveConfig::default();
+    change(&mut config);
+    let rules = ScanRules::new(directory.path(), &config).unwrap();
+    WorkspaceHandle::new(fs, directory.path().to_path_buf(), rules).unwrap()
+}
+
+fn handle(directory: &TempDir) -> WorkspaceHandle {
+    handle_with(directory, Arc::new(RealFs), |_| {})
+}
+
+fn following(directory: &TempDir) -> WorkspaceHandle {
+    handle_with(directory, Arc::new(RealFs), |config| {
+        config.workspace.follow_symlinks = true;
+    })
+}
+
+fn scan(workspace: &WorkspaceHandle) -> (Vec<String>, Coverage) {
+    let mut found = Vec::new();
+    let coverage = enumerate(workspace, &Log::default(), &mut |batch| {
+        found.extend(batch.into_iter().map(|entry| entry.path.to_string()));
+        true
+    });
+    (found, coverage.unwrap())
+}
+
+/// Paths of a scan without gaps. Every one of them can be opened, and nothing else.
+fn listed(workspace: &WorkspaceHandle) -> Vec<String> {
+    let (found, coverage) = scan(workspace);
+    assert_eq!(coverage, Coverage::default());
+    for name in &found {
+        workspace.resolve(&path(name)).unwrap();
+    }
+    found
+}
+
+fn refusal(workspace: &WorkspaceHandle, name: &str) -> String {
+    let info = report_to_error_info(workspace.resolve(&path(name)).unwrap_err());
+    let text = serde_json::to_string(&info).unwrap();
+    let root = workspace.root.to_str().unwrap();
+    assert!(!text.contains(root), "{text}");
+    info.code.to_string()
+}
+
+fn read(workspace: &WorkspaceHandle, name: &str) -> ReadOutcome {
+    workspace.read(&path(name), &SystemClock).0
+}
+
+fn readable(outcome: ReadOutcome) -> SourceBytes {
+    match outcome {
+        ReadOutcome::Readable(bytes) => bytes,
+        other => panic!("not readable: {other:?}"),
+    }
+}
+
+// Rules.
+
+#[test]
+fn default_rules_ignore_the_case_of_the_extension_only() {
+    let directory = workspace();
+    for name in [
+        "a.md",
+        "B.MD",
+        "c.Markdown",
+        "docs/.hidden/d.md",
+        ".md",
+        "中文/说明.md",
+    ] {
+        directory.write(name, "");
+    }
+    for name in [
+        "a.txt",
+        "md",
+        "a.md.bak",
+        ".git/e.md",
+        ".mdctrl/f.md",
+        "x/.GIT/g.md",
+    ] {
+        directory.write(name, "");
+    }
+    fs::create_dir(directory.path().join("folder.md")).unwrap();
+    let workspace = handle(&directory);
+    assert_eq!(
+        listed(&workspace).into_iter().collect::<BTreeSet<_>>(),
+        [
+            "a.md",
+            "B.MD",
+            "docs/.hidden/d.md",
+            ".md",
+            "中文/说明.md",
+            "c.Markdown"
+        ]
+        .map(String::from)
+        .into()
+    );
+    for name in [
+        "a.txt",
+        "folder.md",
+        "missing.md",
+        "docs/missing.md",
+        "a.md/b.md",
+    ] {
+        assert_eq!(refusal(&workspace, name), "document.not_found", "{name}");
+    }
+}
+
+#[test]
+fn exclude_wins_and_prunes_directories() {
+    let directory = workspace();
+    for name in [
+        "a.md",
+        "docs/a.md",
+        "docs/old/b.md",
+        "docs/old/deep/c.md",
+        "x/old/d.md",
+        "!e.md",
+    ] {
+        directory.write(name, "");
+    }
+    let with = |include: &[&str], exclude: &[&str]| {
+        let owned = |globs: &[&str]| globs.iter().map(|glob| (*glob).to_owned()).collect();
+        let workspace = handle_with(&directory, Arc::new(RealFs), |config| {
+            config.workspace.include = owned(include);
+            config.workspace.exclude = owned(exclude);
+        });
+        listed(&workspace)
+    };
+    let all = ["**/*.md"];
+    assert_eq!(
+        with(&all, &["docs/old"]),
+        ["!e.md", "a.md", "docs/a.md", "x/old/d.md"]
+    );
+    assert_eq!(with(&all, &["**/old/**"]), ["!e.md", "a.md", "docs/a.md"]);
+    // A glob is relative to the root, and `*` does not cross a separator.
+    assert_eq!(with(&["*.md"], &[]), ["!e.md", "a.md"]);
+    assert_eq!(with(&["docs/*.md"], &[]), ["docs/a.md"]);
+    // `!` has no meaning here, unlike in `.gitignore`.
+    assert_eq!(with(&["!e.md"], &[]), ["!e.md"]);
+    assert_eq!(with(&[], &[]), [""; 0]);
+}
+
+#[test]
+fn invalid_globs_are_configuration_errors() {
+    let directory = workspace();
+    for glob in ["a[", "", "/", "{a"] {
+        let mut config = EffectiveConfig::default();
+        config.workspace.exclude = vec![glob.to_owned()];
+        let report = ScanRules::new(directory.path(), &config).unwrap_err();
+        let code = report.primary().code();
+        assert_eq!(code.as_ref(), "workspace.config_invalid", "{glob}");
+    }
+}
+
+#[test]
+fn git_rules_apply_with_and_without_a_repository() {
+    let directory = workspace();
+    directory.write(".gitignore", "ignored/\n*.tmp.md\n!keep.tmp.md\n");
+    directory.write("docs/.gitignore", "/local.md\n!../a.md\n");
+    for name in [
+        "a.md",
+        "b.tmp.md",
+        "keep.tmp.md",
+        "ignored/c.md",
+        "docs/local.md",
+        "docs/sub/local.md",
+        "excluded.md",
+    ] {
+        directory.write(name, "");
+    }
+    let visible = ["a.md", "docs/sub/local.md", "excluded.md", "keep.tmp.md"];
+    assert_eq!(listed(&handle(&directory)), visible);
+    assert_eq!(
+        refusal(&handle(&directory), "ignored/c.md"),
+        "document.not_found"
+    );
+
+    directory.write(".git/info/exclude", "excluded.md\n");
+    directory.write(".git/HEAD", "ref: refs/heads/main\n");
+    let visible = ["a.md", "docs/sub/local.md", "keep.tmp.md"];
+    assert_eq!(listed(&handle(&directory)), visible);
+
+    let everything = handle_with(&directory, Arc::new(RealFs), |config| {
+        config.index.include_ignored = true;
+    });
+    assert_eq!(listed(&everything).len(), 7);
+}
+
+#[test]
+fn rules_above_the_root_count_only_inside_the_same_repository() {
+    let outer = TempDir::new();
+    outer.write(".gitignore", "draft.md\n");
+    outer.write("inner/.mdctrl/meta.toml", "");
+    outer.write("inner/a.md", "");
+    outer.write("inner/draft.md", "");
+    let root = outer.path().join("inner");
+    let list = || {
+        let rules = ScanRules::new(&root, &EffectiveConfig::default()).unwrap();
+        listed(&WorkspaceHandle::new(Arc::new(RealFs), root.clone(), rules).unwrap())
+    };
+    assert_eq!(list(), ["a.md", "draft.md"]);
+    outer.write(".git/HEAD", "ref: refs/heads/main\n");
+    assert_eq!(list(), ["a.md"]);
+}
+
+#[test]
+fn nested_workspaces_belong_to_themselves() {
+    let directory = workspace();
+    directory.write("a.md", "");
+    directory.write("one/mdctrl.toml", "");
+    directory.write("one/deep/b.md", "");
+    directory.write("two/.mdctrl/meta.toml", "");
+    directory.write("two/c.md", "");
+    let workspace = handle(&directory);
+    assert_eq!(listed(&workspace), ["a.md"]);
+    for name in ["one/deep/b.md", "two/c.md"] {
+        assert_eq!(refusal(&workspace, name), "path.rejected");
+        assert_eq!(read(&workspace, name), ReadOutcome::Rejected);
+    }
+    fs::remove_file(directory.path().join("one/mdctrl.toml")).unwrap();
+    fs::remove_dir_all(directory.path().join("two/.mdctrl")).unwrap();
+    assert_eq!(listed(&workspace), ["a.md", "one/deep/b.md", "two/c.md"]);
+}
+
+#[test]
+fn batches_are_bounded_and_can_stop_the_walk() {
+    let directory = workspace();
+    for number in 0..600 {
+        directory.write(&format!("{number:03}.md"), "");
+    }
+    let workspace = handle(&directory);
+    let mut sizes = Vec::new();
+    let mut names = Vec::new();
+    let mut collect = |batch: Vec<ScanEntry>| {
+        sizes.push(batch.len());
+        names.extend(batch.into_iter().map(|entry| entry.path));
+        true
+    };
+    enumerate(&workspace, &Log::default(), &mut collect).unwrap();
+    assert!(sizes.iter().all(|size| *size <= 256), "{sizes:?}");
+    assert_eq!(names.len(), 600);
+    assert!(names.is_sorted());
+
+    let mut calls = 0;
+    let stopped = enumerate(&workspace, &Log::default(), &mut |_| {
+        calls += 1;
+        false
+    });
+    assert_eq!((stopped, calls), (None, 1));
+}
+
+// Boundary.
+
+#[test]
+fn a_lost_root_is_not_an_empty_workspace() {
+    let directory = TempDir::new();
+    directory.write("root/.mdctrl/meta.toml", "");
+    directory.write("root/a.md", "");
+    let root = directory.path().join("root");
+    let rules = ScanRules::new(&root, &EffectiveConfig::default()).unwrap();
+    let workspace = WorkspaceHandle::new(Arc::new(RealFs), root.clone(), rules).unwrap();
+    let assert_lost = || {
+        let (found, coverage) = scan(&workspace);
+        assert!(found.is_empty() && coverage.is_root_lost);
+        let unknown = CoverageReason::ReadFailed;
+        let presence = Listings::new(&workspace).presence(&path("a.md"));
+        assert_eq!(presence, Presence::Unknown(unknown));
+        assert_eq!(read(&workspace, "a.md"), ReadOutcome::Unknown(unknown));
+    };
+    fs::rename(&root, directory.path().join("moved")).unwrap();
+    assert_lost();
+    // An empty directory at the same place, such as a mount point without its volume.
+    fs::create_dir(&root).unwrap();
+    assert_lost();
+    // Another workspace at the same place.
+    fs::create_dir(root.join(".mdctrl")).unwrap();
+    assert_lost();
+}
+
+#[test]
+fn only_a_listing_proves_that_a_document_is_missing() {
+    let directory = workspace();
+    directory.write("docs/A.md", "");
+    directory.write("file", "");
+    let workspace = handle(&directory);
+    for (name, expected) in [
+        ("docs/A.md", Presence::Exists),
+        ("docs/a.md", Presence::Missing),
+        ("docs/A.md/x.md", Presence::Missing),
+        ("gone/deep/x.md", Presence::Missing),
+        ("file/x.md", Presence::Missing),
+        ("docs", Presence::Missing),
+    ] {
+        let presence = Listings::new(&workspace).presence(&path(name));
+        assert_eq!(presence, expected, "{name}");
+    }
+    assert_eq!(read(&workspace, "docs/a.md"), ReadOutcome::Missing);
+}
+
+#[test]
+fn documents_that_the_walk_did_not_meet_are_explained() {
+    let directory = workspace();
+    directory.write("back.md", "");
+    directory.write("excluded.txt", "");
+    let workspace = handle(&directory);
+    let explain = || {
+        let paths = ["back.md", "excluded.txt", "gone.md"].map(path).into();
+        let mut found = confirm(&workspace, paths, &CancelToken::default()).unwrap();
+        found.sort_by(|one, other| one.0.cmp(&other.0));
+        found
+            .into_iter()
+            .map(|(_, absence)| absence)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        explain(),
+        [Absence::Listed, Absence::Unlisted, Absence::Deleted]
+    );
+    // The root is lost between the walk and the confirmation.
+    fs::remove_dir(directory.path().join(".mdctrl")).unwrap();
+    assert_eq!(explain(), [Absence::Unknown; 3]);
+
+    let cancel = CancelToken::default();
+    cancel.cancel();
+    assert_eq!(confirm(&workspace, vec![path("a.md")], &cancel), None);
+}
+
+// Reading.
+
+#[test]
+fn fingerprints_cover_the_raw_bytes() {
+    let directory = workspace();
+    let workspace = handle(&directory);
+    let mut seen = BTreeSet::new();
+    for text in ["# 标题\n", "\u{feff}# 标题\n", "# 标题\r\n", ""] {
+        directory.write("a.md", text);
+        let bytes = readable(read(&workspace, "a.md"));
+        assert_eq!(&*bytes.text, text);
+        assert_eq!(bytes.size.0, text.len() as u64);
+        assert!(bytes.modified_at.is_some());
+        let digest = bytes.fingerprint.as_str().strip_prefix("sha256:").unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        seen.insert(digest.to_owned());
+    }
+    assert_eq!(seen.len(), 4);
+}
+
+#[test]
+fn unreadable_documents_name_the_reason() {
+    let directory = workspace();
+    directory.write("invalid.md", [b'#', 0xff, 0xfe]);
+    let limit = usize::try_from(MAX_DOCUMENT_BYTES).unwrap();
+    directory.write("limit.md", vec![b'a'; limit]);
+    directory.write("large.md", vec![b'a'; limit + 1]);
+    let workspace = handle(&directory);
+    let unreadable = ReadOutcome::Unreadable;
+    assert_eq!(
+        read(&workspace, "invalid.md"),
+        unreadable(UnreadableReason::InvalidUtf8)
+    );
+    assert_eq!(
+        read(&workspace, "large.md"),
+        unreadable(UnreadableReason::SizeLimit)
+    );
+    assert_eq!(
+        readable(read(&workspace, "limit.md")).size.0,
+        MAX_DOCUMENT_BYTES
+    );
+}
+
+/// Changes a file, or how it looks, whenever it is opened or read.
+struct Unsteady {
+    /// The change happens after the file was opened, and keeps its size.
+    is_late: bool,
+    /// Opens that see a change.
+    changes: usize,
+    opened: AtomicUsize,
+    links: Option<u64>,
+}
+
+struct UnsteadyFile {
+    file: fs::File,
+    links: Option<u64>,
+    /// Replaced by another file of the same size at the first read.
+    replace: Option<PathBuf>,
+}
+
+impl Read for UnsteadyFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if let Some(path) = self.replace.take() {
+            let next = path.with_extension("next");
+            fs::copy(&path, &next)?;
+            fs::rename(next, path)?;
+        }
+        self.file.read(buffer)
+    }
+}
+
+impl FsFile for UnsteadyFile {
+    fn metadata(&self) -> io::Result<FsMetadata> {
+        Ok(FsMetadata {
+            links: self.links,
+            ..self.file.metadata()?.into()
+        })
+    }
+}
+
+impl Fs for Unsteady {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        let round = self.opened.fetch_add(1, Ordering::Relaxed);
+        let is_changing = round < self.changes;
+        if is_changing && !self.is_late {
+            fs::write(path, "x".repeat(round + 10))?;
+        }
+        Ok(Box::new(UnsteadyFile {
+            file: fs::File::open(path)?,
+            links: self.links,
+            replace: (is_changing && self.is_late).then(|| path.to_path_buf()),
+        }))
+    }
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata> {
+        RealFs.metadata(path, follow)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>> {
+        RealFs.read_dir(path)
+    }
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        RealFs.canonicalize(path)
+    }
+    fn create_dir(&self, _: &Path) -> io::Result<()> {
+        panic!("a read must not change anything")
+    }
+    fn create_exclusive(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+        panic!("a read must not change anything")
+    }
+    fn replace(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+        panic!("a read must not change anything")
+    }
+    fn append(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+        panic!("a read must not change anything")
+    }
+    fn remove_file(&self, _: &Path) -> io::Result<()> {
+        panic!("a read must not change anything")
+    }
+}
+
+#[test]
+fn a_file_that_changes_while_it_is_read_is_tried_three_times() {
+    for (is_late, changes, expected) in [
+        (false, 2, Some("x".repeat(11))),
+        (false, 3, None),
+        (true, 2, Some("x".to_owned())),
+        (true, 3, None),
+    ] {
+        let directory = workspace();
+        directory.write("a.md", "x");
+        let fs = Arc::new(Unsteady {
+            is_late,
+            changes,
+            opened: AtomicUsize::new(0),
+            links: Some(1),
+        });
+        let workspace = handle_with(&directory, Arc::<Unsteady>::clone(&fs), |_| {});
+        let outcome = read(&workspace, "a.md");
+        match expected {
+            Some(text) => assert_eq!(*readable(outcome).text, *text),
+            None => assert_eq!(outcome, ReadOutcome::Unstable),
+        }
+        assert_eq!(fs.opened.load(Ordering::Relaxed), 3);
+    }
+}
+
+#[test]
+fn aliases_that_cannot_be_ruled_out_are_refused() {
+    let directory = workspace();
+    directory.write("a.md", "x");
+    for links in [None, Some(2)] {
+        let fs = Arc::new(Unsteady {
+            is_late: false,
+            changes: 0,
+            opened: AtomicUsize::new(0),
+            links,
+        });
+        let workspace = handle_with(&directory, fs, |_| {});
+        assert_eq!(read(&workspace, "a.md"), ReadOutcome::Rejected);
+    }
+}
+
+#[test]
+fn the_time_of_a_read_is_the_time_of_its_start() {
+    let directory = workspace();
+    directory.write("a.md", "x");
+    let clock = ManualClock::new(1_234);
+    clock.advance(Duration::from_millis(1));
+    let (_, read_at) = handle(&directory).read(&path("a.md"), &clock);
+    assert_eq!(read_at.unix_millis().unwrap(), 1_235);
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    use super::*;
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Links to a file, a directory, itself, internal state, another workspace and the outside.
+    fn linked() -> (TempDir, TempDir) {
+        let outside = TempDir::new();
+        outside.write("secret.md", "secret");
+        let directory = workspace();
+        directory.write("real/a.md", "a");
+        directory.write(".mdctrl/internal.md", "internal");
+        directory.write("nested/mdctrl.toml", "");
+        directory.write("nested/n.md", "n");
+        let link = |target: &Path, name: &str| {
+            symlink(target, directory.path().join(name)).unwrap();
+        };
+        link(Path::new("real/a.md"), "file.md");
+        link(Path::new("real"), "dir");
+        link(Path::new(".."), "real/loop");
+        link(Path::new(".mdctrl/internal.md"), "internal.md");
+        link(Path::new(".mdctrl"), "state");
+        link(Path::new("nested/n.md"), "nested.md");
+        link(Path::new("nested"), "other");
+        link(&outside.path().join("secret.md"), "secret.md");
+        link(outside.path(), "outside");
+        link(Path::new("nowhere.md"), "dangling.md");
+        link(Path::new("self.md"), "self.md");
+        (directory, outside)
+    }
+
+    #[test]
+    fn links_are_skipped_unless_they_are_followed() {
+        let (directory, _outside) = linked();
+        let workspace = handle(&directory);
+        assert_eq!(listed(&workspace), ["real/a.md"]);
+        for name in [
+            "file.md",
+            "dir/a.md",
+            "secret.md",
+            "outside/secret.md",
+            "state/internal.md",
+        ] {
+            assert_eq!(refusal(&workspace, name), "path.rejected", "{name}");
+            assert_eq!(read(&workspace, name), ReadOutcome::Rejected, "{name}");
+        }
+    }
+
+    #[test]
+    fn followed_links_never_leave_the_workspace() {
+        let (directory, _outside) = linked();
+        let workspace = following(&directory);
+        let (found, coverage) = scan(&workspace);
+        assert_eq!(found, ["dir/a.md", "file.md", "real/a.md"]);
+        // Whether the link to itself hides something cannot be known.
+        let failed_regions = [(path("self.md"), CoverageReason::ReadFailed)].into();
+        assert_eq!(
+            coverage,
+            Coverage {
+                failed_regions,
+                ..Coverage::default()
+            }
+        );
+        for name in &found {
+            workspace.resolve(&path(name)).unwrap();
+            assert_eq!(&*readable(read(&workspace, name)).text, "a");
+        }
+        for name in [
+            "secret.md",
+            "outside/secret.md",
+            "internal.md",
+            "state/internal.md",
+            "nested.md",
+            "other/n.md",
+        ] {
+            assert_eq!(refusal(&workspace, name), "path.rejected", "{name}");
+            assert_eq!(read(&workspace, name), ReadOutcome::Rejected, "{name}");
+        }
+        for name in ["dangling.md", "self.md"] {
+            assert!(workspace.resolve(&path(name)).is_err(), "{name}");
+            assert!(!matches!(read(&workspace, name), ReadOutcome::Readable(_)));
+        }
+    }
+
+    #[test]
+    fn hard_links_are_never_documents() {
+        let directory = workspace();
+        directory.write("a.md", "a");
+        directory.write(".mdctrl/history/history.db", "internal");
+        let internal = directory.path().join(".mdctrl/history/history.db");
+        fs::hard_link(internal, directory.path().join("alias.md")).unwrap();
+        for workspace in [handle(&directory), following(&directory)] {
+            assert_eq!(listed(&workspace), ["a.md"]);
+            assert_eq!(read(&workspace, "alias.md"), ReadOutcome::Rejected);
+        }
+    }
+
+    #[test]
+    fn pipes_do_not_block() {
+        let directory = workspace();
+        directory.write("a.md", "a");
+        let pipe = directory.path().join("pipe.md");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        symlink("pipe.md", directory.path().join("link.md")).unwrap();
+        let workspace = following(&directory);
+        assert_eq!(listed(&workspace), ["a.md"]);
+        for name in ["pipe.md", "link.md"] {
+            assert_eq!(read(&workspace, name), ReadOutcome::Rejected, "{name}");
+        }
+    }
+
+    #[test]
+    fn names_that_no_document_can_have_are_skipped() {
+        let directory = workspace();
+        directory.write("a.md", "");
+        let invalid = OsStr::from_bytes(b"\xff\xfe.md");
+        fs::write(directory.path().join(invalid), "").unwrap();
+        let (log, messages) = Log::recording();
+        let mut found = Vec::new();
+        enumerate(&handle(&directory), &log, &mut |batch| {
+            found.extend(batch);
+            true
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(messages.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn directories_without_access_are_gaps() {
+        let directory = workspace();
+        directory.write("a.md", "");
+        directory.write("closed/b.md", "");
+        directory.write("rules/.gitignore", "c.md\n");
+        directory.write("rules/c.md", "");
+        let closed = directory.path().join("closed");
+        let rules = directory.path().join("rules/.gitignore");
+        set_mode(&closed, 0);
+        set_mode(&rules, 0);
+        if fs::read_dir(&closed).is_ok() {
+            // A privileged user can read everything.
+            set_mode(&closed, 0o755);
+            return;
+        }
+        let workspace = handle(&directory);
+        let (found, coverage) = scan(&workspace);
+        let presence = Listings::new(&workspace).presence(&path("closed/b.md"));
+        let outcome = read(&workspace, "closed/b.md");
+        let code = refusal(&workspace, "closed/b.md");
+        set_mode(&closed, 0o755);
+        set_mode(&rules, 0o644);
+        let denied = CoverageReason::PermissionDenied;
+        assert_eq!(found, ["a.md", "rules/c.md"]);
+        assert_eq!(
+            coverage.failed_regions,
+            [
+                (path("closed"), denied),
+                (path("rules"), CoverageReason::RuleUnavailable)
+            ]
+            .into()
+        );
+        assert_eq!(presence, Presence::Unknown(denied));
+        assert_eq!(outcome, ReadOutcome::Unknown(denied));
+        assert_eq!(code, "document.state_unknown");
+        assert_eq!(listed(&workspace), ["a.md", "closed/b.md"]);
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_a_gap() {
+        let directory = workspace();
+        directory.write("a.md", "");
+        directory.write("closed/b.md", "");
+        let closed = directory.path().join("closed");
+        // The entries can be examined, but not listed.
+        set_mode(&closed, 0o111);
+        if fs::read_dir(&closed).is_ok() {
+            return;
+        }
+        let (found, coverage) = scan(&handle(&directory));
+        let listed = find_listed(&handle(&directory), &[path("closed/b.md")].into());
+        set_mode(&closed, 0o755);
+        assert_eq!(found, ["a.md"]);
+        let failed_regions = [(path("closed"), CoverageReason::PermissionDenied)].into();
+        assert_eq!(
+            coverage,
+            Coverage {
+                failed_regions,
+                ..Coverage::default()
+            }
+        );
+        assert_eq!(listed, None);
+    }
+
+    #[test]
+    fn rules_that_cannot_be_read_never_block_or_pass_unnoticed() {
+        for is_root in [true, false] {
+            let directory = workspace();
+            directory.write("a.md", "");
+            directory.write("docs/b.md", "");
+            let name = if is_root {
+                ".gitignore"
+            } else {
+                "docs/.gitignore"
+            };
+            let pipe = directory.path().join(name);
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&pipe)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let (found, coverage) = scan(&handle(&directory));
+            if is_root {
+                assert_eq!(found, ["a.md", "docs/b.md"]);
+                assert!(coverage.has_other_gap);
+            } else {
+                assert_eq!(found, ["a.md"]);
+                let reason = CoverageReason::RuleUnavailable;
+                assert_eq!(coverage.failed_regions, [(path("docs"), reason)].into());
+            }
+        }
+        // A pattern that is not UTF-8 cannot be evaluated. The other lines still count.
+        let directory = workspace();
+        directory.write("docs/.gitignore", b"\xff\nb.md\n");
+        directory.write("old/.gitignore", b"# \xd6\xd0\n");
+        directory.write("docs/a.md", "");
+        directory.write("docs/b.md", "");
+        let (found, coverage) = scan(&handle(&directory));
+        assert_eq!(found, ["docs/a.md"]);
+        assert_eq!(coverage.failed_regions.len(), 1);
+    }
+
+    #[test]
+    fn a_file_without_access_is_unreadable_but_listed() {
+        let directory = workspace();
+        let file = directory.write("a.md", "a");
+        set_mode(&file, 0);
+        if fs::read(&file).is_ok() {
+            return;
+        }
+        let workspace = handle(&directory);
+        assert_eq!(listed(&workspace), ["a.md"]);
+        assert_eq!(
+            read(&workspace, "a.md"),
+            ReadOutcome::Unreadable(UnreadableReason::PermissionDenied)
+        );
+    }
+}

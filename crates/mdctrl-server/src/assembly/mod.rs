@@ -1,15 +1,7 @@
 //! Startup, shutdown and the primitive catalog.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the first service arrives with SV-04")
-)]
 mod catalog;
 mod options;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the first service arrives with SV-04")
-)]
 mod route;
 mod runtime;
 mod services;
@@ -20,9 +12,15 @@ mod threads;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod workspace_tests;
 
+pub(crate) use catalog::ServiceSpec;
 #[cfg(test)]
 pub(crate) use catalog::build_catalog;
 pub use options::{InitItem, InitOptions, InitReport, ServerOptions, StartupMode};
+pub(crate) use runtime::ServiceLinks;
 pub use shutdown::ServerHandle;
+pub(crate) use start::ServiceContext;
 pub use start::{init_workspace, start_embedded};
+pub(crate) use threads::WorkerPool;

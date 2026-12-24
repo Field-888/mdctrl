@@ -45,7 +45,7 @@ impl FollowUpQueue {
     }
 
     /// Queues a command that concerns the whole workspace.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the scanner, SV-04"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by the watcher, SV-14"))]
     pub(crate) fn push(&self, command: impl CommandBody) {
         self.insert(None, Box::new(command));
     }
@@ -107,10 +107,17 @@ type TimedCommand = Box<dyn InternalCommand>;
 
 impl TimerQueue {
     /// Runs the command at `at`. An earlier timer of the same name is replaced.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the catalog, SV-04"))]
     pub(crate) fn set(&self, at: Instant, command: impl CommandBody) {
         let command: TimedCommand = Box::new(command);
         self.0.borrow_mut().insert(command.name(), (at, command));
+    }
+
+    pub(crate) fn is_set<T: CommandBody>(&self) -> bool {
+        self.0.borrow().contains_key(T::NAME)
+    }
+
+    pub(crate) fn clear<T: CommandBody>(&self) {
+        self.0.borrow_mut().remove(T::NAME);
     }
 
     pub(crate) fn next(&self) -> Option<Instant> {
@@ -168,7 +175,6 @@ impl EventOutlet {
     }
 
     /// Sends a committed change in wire form.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by services, SV-04"))]
     pub(crate) fn publish(&self, topic: EventTopic, scope: EventScope, payload: &impl Serialize) {
         let Some(sink) = &*self.sink.borrow() else {
             return;

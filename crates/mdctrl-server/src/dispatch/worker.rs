@@ -12,7 +12,6 @@ pub(crate) enum WorkerMessage {
     /// A query task ended. `ticket` names the pending request.
     QueryDone { ticket: u64, reply: Reply<Value> },
     /// Result for the service that started the work. The service decides whether it is current.
-    #[cfg_attr(not(test), expect(dead_code, reason = "sent by the scanner, SV-04"))]
     Command(Box<dyn InternalCommand + Send>),
     /// The thread is about to end, regularly or after a panic.
     Stopped,

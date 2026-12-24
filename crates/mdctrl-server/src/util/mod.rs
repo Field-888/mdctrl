@@ -10,6 +10,6 @@ pub(crate) mod testing;
 pub(crate) use atomic::{create_file, replace_file};
 #[cfg(test)]
 pub(crate) use clock::ManualClock;
-pub(crate) use clock::{Clock, SystemClock};
+pub(crate) use clock::{Clock, SystemClock, to_timestamp};
 pub(crate) use hash::{fingerprint, sha256_hex};
 pub(crate) use ids::IdSource;

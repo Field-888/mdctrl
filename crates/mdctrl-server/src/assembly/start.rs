@@ -68,7 +68,6 @@ pub fn start_embedded(
 }
 
 /// Everything a service needs to start. Lives on the dispatcher thread.
-#[expect(dead_code, reason = "read by services, SV-04 on")]
 pub(crate) struct ServiceContext {
     pub mode: StartupMode,
     pub host: Host,

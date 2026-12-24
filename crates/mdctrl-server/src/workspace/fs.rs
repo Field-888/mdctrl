@@ -30,7 +30,6 @@ pub(crate) trait Fs: Send + Sync {
 
 /// Open file.
 pub(crate) trait FsFile: Read + Send {
-    #[expect(dead_code, reason = "called by controlled reads, SV-04")]
     fn metadata(&self) -> io::Result<FsMetadata>;
 }
 

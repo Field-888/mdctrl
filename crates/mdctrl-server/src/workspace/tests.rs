@@ -19,6 +19,7 @@ use super::lock::{LockError, WorkspaceLock};
 use super::open::{Host, OpenedWorkspace, initialize, open};
 use super::root::discover_root;
 use super::server_file::ServerState;
+use super::testing::{Access, HookedFs, isolated};
 use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::dispatch::report_to_error_info;
 use crate::logging::Log;
@@ -442,7 +443,11 @@ fn startup_follows_the_state_table() {
                 directory.write(name, text);
             }
             let before = files(directory.path());
-            let result = start(directory.path(), mode);
+            let host = Host {
+                fs: isolated(directory.path()),
+                ..Host::default()
+            };
+            let result = open(&host, directory.path(), mode).map_err(report_to_error_info);
             let actual = match &result {
                 Ok((_, opened)) => format!("{:?}", opened.workspace.state()),
                 Err(info) => info.code.to_string(),
@@ -533,53 +538,13 @@ fn the_nearest_marked_directory_is_the_root() {
 }
 
 /// File system that denies access to one name.
-struct DenyingFs(&'static str);
-
-impl DenyingFs {
-    fn check(&self, path: &Path) -> io::Result<()> {
-        if path.ends_with(self.0) {
+fn denying(name: &'static str) -> Arc<dyn Fs> {
+    HookedFs::shared(move |access, path| {
+        if access != Access::Canonicalize && path.ends_with(name) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(())
-    }
-}
-
-impl Fs for DenyingFs {
-    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
-        self.check(path)?;
-        RealFs.open(path)
-    }
-    fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata> {
-        self.check(path)?;
-        RealFs.metadata(path, follow)
-    }
-    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>> {
-        self.check(path)?;
-        RealFs.read_dir(path)
-    }
-    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-        RealFs.canonicalize(path)
-    }
-    fn create_dir(&self, path: &Path) -> io::Result<()> {
-        self.check(path)?;
-        RealFs.create_dir(path)
-    }
-    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.check(path)?;
-        RealFs.create_exclusive(path, bytes)
-    }
-    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.check(path)?;
-        RealFs.replace(path, bytes)
-    }
-    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.check(path)?;
-        RealFs.append(path, bytes)
-    }
-    fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.check(path)?;
-        RealFs.remove_file(path)
-    }
+    })
 }
 
 #[test]
@@ -595,7 +560,7 @@ fn entries_that_cannot_be_checked_are_not_missing() {
         directory.write(".mdctrl/history/history.db", "db");
         let before = files(directory.path());
         let host = Host {
-            fs: Arc::new(DenyingFs(name)),
+            fs: denying(name),
             ..Host::default()
         };
         assert_eq!(
@@ -617,7 +582,7 @@ fn a_failed_server_file_does_not_stop_the_start() {
     init(directory.path()).unwrap();
     let (log, messages) = Log::recording();
     let host = Host {
-        fs: Arc::new(DenyingFs("server.json")),
+        fs: denying("server.json"),
         log,
         ..Host::default()
     };
