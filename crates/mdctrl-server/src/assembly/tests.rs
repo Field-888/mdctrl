@@ -32,7 +32,7 @@ use super::threads::{Threads, WorkerPool, report_end};
 use crate::dispatch::testing::{Recorder, context, wire_request};
 use crate::dispatch::{
     Answer, CancelToken, CommandBody, CoreMessage, DispatchContext, JobTicket, PathReady,
-    QueryOutput, ServerCore, ServerEvent, WorkerInbox, WorkerMessage, internal,
+    QueryOutput, QueryTask, ServerCore, ServerEvent, WorkerInbox, WorkerMessage, internal,
     report_to_error_info,
 };
 use crate::logging::Log;
@@ -749,7 +749,7 @@ fn late_results_of_a_running_task_are_dropped() {
 type OutlineResult = Result<QueryOutput<DocumentOutline>, ErrorReport>;
 
 /// Harness with `document.outline` only, answered by `handler`. The handler can move the clock.
-fn outline_harness(handler: impl Fn(&ManualClock) -> OutlineResult + 'static) -> Harness {
+fn outline_harness(handler: impl Fn(&Arc<ManualClock>) -> OutlineResult + 'static) -> Harness {
     let mut catalog = PrimitiveRegistry::new();
     let descriptor = DocumentOutlinePrimitive::descriptor().clone();
     catalog.register(descriptor).unwrap();
@@ -804,7 +804,7 @@ fn an_answer_after_the_deadline_is_a_timeout() {
 
 #[test]
 fn a_result_that_waits_in_the_queue_beyond_the_deadline_is_a_timeout() {
-    let task = |_: &ManualClock| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
+    let task = |_: &Arc<ManualClock>| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
     let mut harness = outline_harness(task);
     let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
     harness.start_request();
@@ -819,7 +819,7 @@ fn a_result_that_waits_in_the_queue_beyond_the_deadline_is_a_timeout() {
 
 #[test]
 fn a_document_that_becomes_ready_after_the_deadline_resumes_nothing() {
-    let wait = |_: &ManualClock| {
+    let wait = |_: &Arc<ManualClock>| {
         Ok(QueryOutput::WaitForPath {
             path: path("a.md"),
             need_model: false,
@@ -840,6 +840,124 @@ fn a_document_that_becomes_ready_after_the_deadline_resumes_nothing() {
     assert_eq!(code(&replies[0]), "runtime.timeout");
     let log = harness.log.lock().unwrap();
     assert!(log.iter().all(|line| !line.contains("panicked")), "{log:?}");
+}
+
+type Resumed = Result<QueryTask<DocumentOutline>, ErrorReport>;
+
+/// Harness whose requests wait for `a.md` and go on with `resume`.
+fn waiting_harness(resume: impl Fn(&ManualClock) -> Resumed + Clone + 'static) -> Harness {
+    outline_harness(move |clock| {
+        let (clock, resume) = (Arc::clone(clock), resume.clone());
+        Ok(QueryOutput::WaitForPath {
+            path: path("a.md"),
+            need_model: false,
+            resume: Box::new(move |_| resume(&clock)),
+        })
+    })
+}
+
+fn announce(harness: &Harness) {
+    harness.runtime.links.signals.send(PathReady {
+        path: path("a.md"),
+        is_model_settled: true,
+    });
+}
+
+/// Handles messages until the query thread has nothing left to report.
+fn settle(harness: &mut Harness) {
+    harness.step();
+    while harness.runtime.pending() > 0 {
+        let message = harness.inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+        harness.runtime.handle(message);
+        harness.runtime.advance();
+    }
+}
+
+#[test]
+fn a_waiting_query_that_resumes_too_slowly_is_a_timeout() {
+    type Resume = fn() -> Resumed;
+    let results: [(Resume, &str); 3] = [
+        (
+            || Err(ErrorReport::new(WorkspaceError::NotInitialized)),
+            "workspace.not_initialized",
+        ),
+        (|| Ok(Box::new(|_| Ok(outline().into()))), "ok"),
+        (|| panic!("a resumed query of the test panics"), "internal"),
+    ];
+    for (result, in_time) in results {
+        for is_late in [false, true] {
+            let mut harness = waiting_harness(move |clock| {
+                if is_late {
+                    clock.advance(TOO_LONG);
+                }
+                result()
+            });
+            let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+            harness.step();
+            announce(&harness);
+            settle(&mut harness);
+            // Another signal finds nobody.
+            announce(&harness);
+            harness.step();
+            let replies = replies.take();
+            assert_eq!(replies.len(), 1);
+            let actual = if replies[0].is_ok() {
+                "ok"
+            } else {
+                code(&replies[0])
+            };
+            let expected = if is_late { "runtime.timeout" } else { in_time };
+            assert_eq!(actual, expected, "{in_time}, late: {is_late}");
+            // The cause of an internal error stays in the log, although the client sees a timeout.
+            let log = harness.log.lock().unwrap();
+            let is_logged = log.iter().any(|line| line.contains("query panicked"));
+            assert_eq!(is_logged, in_time == "internal", "{log:?}");
+        }
+    }
+}
+
+/// The first request uses up the time of all others, which then must not go on.
+#[test]
+fn requests_that_expire_while_another_one_resumes_do_not_go_on() {
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&resumed);
+    let mut harness = waiting_harness(move |clock| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        clock.advance(TOO_LONG);
+        Ok(Box::new(|_| Ok(outline().into())))
+    });
+    let mut patient = harness.context("r-3");
+    patient.deadline += TOO_LONG * 3;
+    let replies = ["r-1", "r-2"].map(|id| harness.send(outline_request(id, "a.md"), id));
+    let last = harness.send_with(outline_request("r-3", "a.md"), patient);
+    harness.step();
+    announce(&harness);
+    settle(&mut harness);
+    for replies in replies {
+        let replies = replies.take();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(code(&replies[0]), "runtime.timeout");
+    }
+    // This one had more time, so it is resumed and answered.
+    let last = last.take();
+    assert_eq!(last.len(), 1);
+    assert!(last[0].is_ok());
+    assert_eq!(resumed.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_cancelled_request_is_not_resumed() {
+    let mut harness = waiting_harness(|_| panic!("the query must not go on"));
+    let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+    harness.step();
+    announce(&harness);
+    let session = SessionId::new("s-1").unwrap();
+    harness.core.cancel(session, "r-1".parse().unwrap());
+    harness.step();
+    let replies = replies.take();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(code(&replies[0]), "runtime.cancelled");
+    assert_eq!(harness.runtime.pending(), 0);
 }
 
 /// Tasks measure the same time as the dispatcher.
@@ -872,7 +990,7 @@ fn a_running_task_notices_the_deadline_before_the_dispatcher_does() {
 #[test]
 fn the_first_of_cancellation_and_result_decides() {
     for is_cancelled_first in [true, false] {
-        let task = |_: &ManualClock| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
+        let task = |_: &Arc<ManualClock>| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
         let mut harness = outline_harness(task);
         let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
         harness.start_request();

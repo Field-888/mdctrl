@@ -324,26 +324,41 @@ impl Runtime {
             .map(|(ticket, _)| *ticket)
             .collect();
         for ticket in tickets {
+            // An earlier request of this round may have used up the time of this one.
+            if self.is_expired(ticket) {
+                self.finish(ticket, ServerError::Timeout.into());
+                continue;
+            }
             let pending = self.state.pending.get_mut(&ticket);
-            let Some(waiting) = pending.and_then(|pending| pending.waiting.take()) else {
+            let Some((waiting, encoder)) = pending.and_then(|pending| {
+                let waiting = pending.waiting.take()?;
+                Some((waiting, pending.encoder.clone()))
+            }) else {
                 continue;
             };
             let resumed = catch_unwind(AssertUnwindSafe(|| (waiting.resume)(ready.clone())))
                 .unwrap_or_else(|_| Err(internal("a waiting query panicked")));
             match resumed {
-                Ok(task) => self.submit(ticket, task),
-                Err(report) => {
-                    if let Some(pending) = self.state.pending.remove(&ticket) {
-                        let reply = pending.encoder.failure(report);
-                        pending.finish(reply);
-                    }
+                Ok(_) if self.is_expired(ticket) => {
+                    self.finish(ticket, ServerError::Timeout.into());
                 }
+                Ok(task) => self.submit(ticket, task),
+                // Also writes the cause of an internal error to the log.
+                Err(report) => self.finish(ticket, encoder.failure(report)),
             }
         }
     }
 
-    /// Answers a request, unless it was answered before. The result may have waited in the queue
-    /// until the deadline had passed.
+    fn is_expired(&self, ticket: u64) -> bool {
+        let pending = self.state.pending.get(&ticket);
+        pending.is_some_and(|pending| pending.is_expired(self.clock.instant()))
+    }
+
+    /// Answers a request, unless it was answered before.
+    ///
+    /// Every result of a request that was pending goes through here, because the deadline may have
+    /// passed since: while a task ran, while its result was in the queue, or while the query
+    /// resumed.
     fn finish(&mut self, ticket: u64, reply: Reply<Value>) {
         if let Some(pending) = self.state.pending.remove(&ticket) {
             let reply = if pending.is_expired(self.clock.instant()) {
