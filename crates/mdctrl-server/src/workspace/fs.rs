@@ -1,0 +1,190 @@
+//! File system access used by the workspace.
+//!
+//! [`Fs`] is the only place where tests replace the file system. Locking and directory scans need
+//! the real one and do not go through it.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use crate::util::{create_file, replace_file};
+
+/// Operations the workspace needs from a file system.
+pub(crate) trait Fs: Send + Sync {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>>;
+    /// Reads metadata of the target (`follow`) or of the entry itself.
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata>;
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>>;
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    /// Creates a complete file and never overwrites an existing entry.
+    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Replaces a file atomically.
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Adds bytes to the end of an existing file.
+    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+}
+
+/// Open file.
+pub(crate) trait FsFile: Read + Send {
+    #[expect(dead_code, reason = "called by controlled reads, SV-04")]
+    fn metadata(&self) -> io::Result<FsMetadata>;
+}
+
+/// Kind of a directory entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FsKind {
+    File,
+    Directory,
+    /// Symbolic link, or on Windows also a junction.
+    Link,
+    /// Device, socket, pipe or anything else that must not be read.
+    Other,
+}
+
+impl From<fs::FileType> for FsKind {
+    fn from(kind: fs::FileType) -> Self {
+        if kind.is_symlink() {
+            Self::Link
+        } else if kind.is_dir() {
+            Self::Directory
+        } else if kind.is_file() {
+            Self::File
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Facts about a file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FsMetadata {
+    pub kind: FsKind,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// Device and inode. Not available through std on Windows.
+    pub identity: Option<(u64, u64)>,
+    /// Number of hard links. Not available through std on Windows.
+    pub links: Option<u64>,
+}
+
+impl From<fs::Metadata> for FsMetadata {
+    fn from(metadata: fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let (identity, links) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                Some((metadata.dev(), metadata.ino())),
+                Some(metadata.nlink()),
+            )
+        };
+        #[cfg(not(unix))]
+        let (identity, links) = (None, None);
+        Self {
+            kind: metadata.file_type().into(),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            identity,
+            links,
+        }
+    }
+}
+
+/// Directory entry. The kind describes the entry itself, not the target of a link.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FsEntry {
+    pub name: OsString,
+    pub kind: FsKind,
+}
+
+/// File system of the operating system.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RealFs;
+
+impl FsFile for File {
+    fn metadata(&self) -> io::Result<FsMetadata> {
+        File::metadata(self).map(Into::into)
+    }
+}
+
+impl Fs for RealFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        Ok(Box::new(File::open(path)?))
+    }
+
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata> {
+        let metadata = if follow {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        metadata.map(Into::into)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>> {
+        fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(FsEntry {
+                    name: entry.file_name(),
+                    kind: entry.file_type()?.into(),
+                })
+            })
+            .collect()
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        fs::canonicalize(path)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
+    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        create_file(path, bytes)
+    }
+
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        replace_file(path, bytes)
+    }
+
+    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = File::options().append(true).open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+}
+
+/// Returns metadata, or `None` when nothing exists there.
+///
+/// Every other failure is an error, because an entry that cannot be checked is not missing.
+pub(crate) fn probe(fs: &dyn Fs, path: &Path, follow: bool) -> io::Result<Option<FsMetadata>> {
+    match fs.metadata(path, follow) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads a small regular file. Fails with [`io::ErrorKind::FileTooLarge`] above `limit` bytes.
+pub(crate) fn read_limited(fs: &dyn Fs, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    // Opening a pipe would block, so the kind is checked first.
+    if fs.metadata(path, true)?.kind != FsKind::File {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    fs.open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).is_ok_and(|length| length <= limit) {
+        Ok(bytes)
+    } else {
+        Err(io::ErrorKind::FileTooLarge.into())
+    }
+}

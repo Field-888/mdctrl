@@ -1,0 +1,889 @@
+//! Initialization, locking and startup checks on a real file system.
+//!
+//! Tests that need a second process start this test binary again and run only [`child_process`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use mdctrl_core::{ConfigAssembly, ConfigLayer, ConfigOverrides, EffectiveConfig, ErrorReport};
+use mdctrl_protocol::domain::workspace::WorkspaceState;
+use mdctrl_protocol::{ErrorInfo, Value};
+
+use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
+use super::lock::{LockError, WorkspaceLock};
+use super::open::{Host, OpenedWorkspace, initialize, open};
+use super::root::discover_root;
+use super::server_file::ServerState;
+use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
+use crate::dispatch::report_to_error_info;
+use crate::logging::Log;
+use crate::util::ManualClock;
+use crate::util::testing::TempDir;
+
+const ALL_ITEMS: [InitItem; 5] = [
+    InitItem::LocalStateDir,
+    InitItem::LocalConfig,
+    InitItem::GitIgnore,
+    InitItem::SharedConfig,
+    InitItem::MetaFile,
+];
+const META: &str = ".mdctrl/meta.toml";
+
+fn init_with(host: &Host, root: &Path) -> Result<InitReport, ErrorInfo> {
+    let options = InitOptions {
+        root_hint: None,
+        cwd: root.to_path_buf(),
+    };
+    initialize(host, &options).map_err(report_to_error_info)
+}
+
+fn init(root: &Path) -> Result<InitReport, ErrorInfo> {
+    init_with(&Host::default(), root)
+}
+
+fn start(root: &Path, mode: StartupMode) -> Result<(WorkspaceLock, OpenedWorkspace), ErrorInfo> {
+    open(&Host::default(), root, mode).map_err(report_to_error_info)
+}
+
+fn code<T>(result: Result<T, ErrorInfo>) -> String {
+    result.err().expect("expected a failure").code.to_string()
+}
+
+fn detail(info: &ErrorInfo, key: &str) -> Option<Value> {
+    match &info.details {
+        Some(Value::Object(entries)) => entries.get(key).cloned(),
+        _ => None,
+    }
+}
+
+/// Relative path and content of every file. The lock file is left out.
+fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, found);
+            } else if !path.ends_with(".mdctrl/lock") {
+                let name = path.strip_prefix(root).unwrap().to_path_buf();
+                found.insert(name, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    visit(root, root, &mut found);
+    found
+}
+
+const VALID_META: &str = "workspace_id = \"ws-test\"\nschema_version = 1\n";
+
+// Initialization.
+
+#[test]
+fn repeated_initialization_keeps_everything() {
+    let directory = TempDir::new();
+    let first = init(directory.path()).unwrap();
+    assert_eq!(first.created, ALL_ITEMS);
+    assert!(first.skipped.is_empty());
+    assert_eq!(first.state, WorkspaceState::Ready);
+    assert!(first.workspace_id.as_ref().starts_with("ws-"));
+    assert_eq!(first.workspace_id.as_ref().len(), 35);
+    for name in ["history", "cache/tmp", "sessions", "config", "logs"] {
+        assert!(directory.path().join(".mdctrl").join(name).is_dir());
+    }
+    assert!(!directory.path().join(".mdctrl/server.json").exists());
+
+    directory.write("mdctrl.toml", "# 团队设置\r\n[workspace]\r\n");
+    directory.write(".mdctrl/history/history.db", "data");
+    directory.write("docs/a.md", "# A");
+    fs::remove_dir(directory.path().join(".mdctrl/logs")).unwrap();
+    let before = files(directory.path());
+    let second = init(directory.path()).unwrap();
+    assert!(second.created.is_empty());
+    assert_eq!(second.skipped, ALL_ITEMS);
+    assert_eq!(second.workspace_id, first.workspace_id);
+    assert_eq!(files(directory.path()), before);
+    assert!(directory.path().join(".mdctrl/logs").is_dir());
+}
+
+#[test]
+fn workspaces_get_different_identifiers() {
+    let clock = Arc::new(ManualClock::new(0));
+    let host = Host {
+        clock,
+        ..Host::default()
+    };
+    let ids = [(); 2].map(|()| {
+        let directory = TempDir::new();
+        init_with(&host, directory.path()).unwrap().workspace_id
+    });
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+fn a_new_workspace_can_be_opened_with_the_configuration_of_core() {
+    let directory = TempDir::new();
+    let report = init(directory.path()).unwrap();
+    for mode in [StartupMode::Full, StartupMode::Inspect] {
+        let (_lock, opened) = start(directory.path(), mode).unwrap();
+        let name = directory.path().file_name().unwrap().to_str().unwrap();
+        assert_eq!(opened.info().display_name, name);
+        assert_eq!(opened.info().workspace_id, report.workspace_id);
+        let config = opened.config.active();
+        assert_eq!(config.effective.workspace, Default::default());
+        assert!(config.shared.is_some() && config.local.is_some());
+    }
+}
+
+#[test]
+fn git_ignore_gains_at_most_one_line() {
+    let cases: [(Option<&str>, &str); 11] = [
+        (None, ".mdctrl/\n"),
+        (Some(""), ".mdctrl/\n"),
+        (Some("target/\n"), "target/\n.mdctrl/\n"),
+        (Some("target/"), "target/\n.mdctrl/\n"),
+        (Some("a\r\nb"), "a\r\nb\r\n.mdctrl/\r\n"),
+        (Some("a\r\n"), "a\r\n.mdctrl/\r\n"),
+        (Some(".mdctrl/\nb"), ".mdctrl/\nb"),
+        (Some("/.mdctrl\n"), "/.mdctrl\n"),
+        (Some("\u{feff}.mdctrl/  \n"), "\u{feff}.mdctrl/  \n"),
+        (Some("# .mdctrl/\n"), "# .mdctrl/\n.mdctrl/\n"),
+        (Some(".mdctrl\n!.mdctrl\n"), ".mdctrl\n!.mdctrl\n.mdctrl/\n"),
+    ];
+    for (before, after) in cases {
+        let directory = TempDir::new();
+        if let Some(before) = before {
+            directory.write(".gitignore", before);
+        }
+        for _ in 0..2 {
+            init(directory.path()).unwrap();
+            let content = fs::read_to_string(directory.path().join(".gitignore")).unwrap();
+            assert_eq!(content, after, "from {before:?}");
+        }
+    }
+}
+
+#[test]
+fn undecodable_git_ignore_lines_are_kept() {
+    let directory = TempDir::new();
+    directory.write(".gitignore", b"\xff\xfe[\nx");
+    init(directory.path()).unwrap();
+    let content = fs::read(directory.path().join(".gitignore")).unwrap();
+    assert_eq!(content, b"\xff\xfe[\nx\n.mdctrl/\n");
+}
+
+#[test]
+fn initialization_uses_the_given_directory_only() {
+    let directory = TempDir::new();
+    init(directory.path()).unwrap();
+    fs::create_dir_all(directory.path().join("docs/nested")).unwrap();
+    let nested = directory.path().join("docs/nested");
+    let report = initialize(
+        &Host::default(),
+        &InitOptions {
+            root_hint: Some(nested.clone()),
+            cwd: directory.path().to_path_buf(),
+        },
+    )
+    .unwrap();
+    assert_eq!(report.created, ALL_ITEMS);
+    assert!(nested.join(META).is_file());
+
+    for inside in [".mdctrl", ".mdctrl/config"] {
+        let info = init(&directory.path().join(inside)).unwrap_err();
+        assert_eq!(info.code.as_ref(), "path.rejected");
+        let root = directory.path().to_string_lossy().into_owned();
+        assert!(!format!("{info:?}").contains(&root));
+    }
+    fs::create_dir_all(directory.path().join(".GIT/hooks")).unwrap();
+    assert_eq!(
+        code(init(&directory.path().join(".GIT/hooks"))),
+        "path.rejected"
+    );
+    let file = directory.write("file", "");
+    for missing in [directory.path().join("missing"), file] {
+        assert_eq!(code(init(&missing)), "workspace.not_found");
+    }
+}
+
+#[test]
+fn entries_of_the_wrong_kind_are_reported_and_kept() {
+    for (name, expected) in [
+        (".mdctrl", "workspace.state_invalid"),
+        (".mdctrl/history", "workspace.state_invalid"),
+    ] {
+        let directory = TempDir::new();
+        directory.write(name, "mine");
+        assert_eq!(code(init(directory.path())), expected);
+        assert_eq!(fs::read(directory.path().join(name)).unwrap(), b"mine");
+    }
+    for name in ["mdctrl.toml", ".gitignore", ".mdctrl/config/local.toml"] {
+        let directory = TempDir::new();
+        fs::create_dir_all(directory.path().join(name)).unwrap();
+        let info = init(directory.path()).unwrap_err();
+        assert_eq!(info.code.as_ref(), "workspace.not_writable");
+        assert_eq!(detail(&info, "area"), Some(Value::String(name.to_owned())));
+        assert!(!directory.path().join(META).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_never_move_the_state_out_of_the_workspace() {
+    use std::os::unix::fs::symlink;
+    let outside = TempDir::new();
+    let directory = TempDir::new();
+    symlink(outside.path(), directory.path().join(".mdctrl")).unwrap();
+    assert_eq!(code(init(directory.path())), "workspace.state_invalid");
+    assert_eq!(
+        code(start(directory.path(), StartupMode::Full)),
+        "workspace.state_invalid"
+    );
+
+    let directory = TempDir::new();
+    fs::create_dir(directory.path().join(".mdctrl")).unwrap();
+    symlink(
+        outside.path().join("lock"),
+        directory.path().join(".mdctrl/lock"),
+    )
+    .unwrap();
+    assert_eq!(code(init(directory.path())), "workspace.not_writable");
+
+    let directory = TempDir::new();
+    let target = outside.path().join("ignore");
+    fs::write(&target, "x\n").unwrap();
+    symlink(&target, directory.path().join(".gitignore")).unwrap();
+    assert_eq!(code(init(directory.path())), "workspace.not_writable");
+    assert_eq!(outside.names(), ["ignore"]);
+    assert_eq!(fs::read(&target).unwrap(), b"x\n");
+}
+
+/// Real file system that ends the process after a number of changes.
+struct AbortingFs {
+    remaining: AtomicUsize,
+}
+
+impl AbortingFs {
+    fn count<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if result.is_ok() && self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
+            std::process::abort();
+        }
+        result
+    }
+}
+
+impl Fs for AbortingFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        RealFs.open(path)
+    }
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata> {
+        RealFs.metadata(path, follow)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>> {
+        RealFs.read_dir(path)
+    }
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        RealFs.canonicalize(path)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.count(RealFs.create_dir(path))
+    }
+    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.count(RealFs.create_exclusive(path, bytes))
+    }
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.count(RealFs.replace(path, bytes))
+    }
+    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.count(RealFs.append(path, bytes))
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        RealFs.remove_file(path)
+    }
+}
+
+#[test]
+fn an_interrupted_initialization_can_be_completed() {
+    let mut aborted = 0;
+    loop {
+        let directory = TempDir::new();
+        directory.write(".gitignore", "target/");
+        directory.write("docs/a.md", "# A");
+        let mut child = TestChild::spawn(directory.path(), &format!("abort {}", aborted + 1));
+        let success = child.process.wait().unwrap().success();
+        let before = files(directory.path());
+        let report = init(directory.path()).unwrap();
+        assert_eq!(report.state, WorkspaceState::Ready);
+        for (name, content) in &before {
+            if name.as_path() != Path::new(".gitignore") {
+                assert_eq!(files(directory.path()).get(name), Some(content));
+            }
+        }
+        let ignore = fs::read_to_string(directory.path().join(".gitignore")).unwrap();
+        assert_eq!(ignore, "target/\n.mdctrl/\n");
+        assert_eq!(files(directory.path()).len(), 5);
+        if success {
+            assert!(report.created.is_empty());
+            break;
+        }
+        aborted += 1;
+    }
+    // One local directory, six subdirectories and four files.
+    assert_eq!(aborted, 11);
+}
+
+#[test]
+fn leftovers_of_interrupted_writes_are_removed() {
+    let directory = TempDir::new();
+    let ours = [
+        "mdctrl.toml.tmp-12-0",
+        ".gitignore.tmp-12-3",
+        ".mdctrl/meta.toml.tmp-9-1",
+        ".mdctrl/server.json.tmp-9-1",
+        ".mdctrl/config/local.toml.tmp-9-1",
+    ];
+    let others = ["mdctrl.toml.tmp-x-0", "mdctrl.toml.tmp-1", "a.tmp-1-1"];
+    for name in ours.iter().chain(&others) {
+        directory.write(name, "x");
+    }
+    init(directory.path()).unwrap();
+    for name in ours {
+        assert!(!directory.path().join(name).exists(), "{name}");
+    }
+    for name in others {
+        assert!(directory.path().join(name).exists(), "{name}");
+    }
+}
+
+// State checks.
+
+const HISTORY: &str = ".mdctrl/history/history.db";
+const PENDING_HISTORY: &str = ".mdctrl/history/history.db.ready-7";
+
+#[test]
+fn startup_follows_the_state_table() {
+    type Case = (
+        &'static [(&'static str, &'static str)],
+        &'static str,
+        &'static str,
+    );
+    let cases: [Case; 14] = [
+        (
+            &[("a.md", "")],
+            "workspace.not_found",
+            "workspace.not_found",
+        ),
+        (&[("mdctrl.toml", "")], "ready", "workspace.not_initialized"),
+        (
+            &[(".mdctrl/config/local.toml", "")],
+            "workspace.not_initialized",
+            "workspace.not_initialized",
+        ),
+        (
+            &[("mdctrl.toml", ""), (".mdctrl/config/local.toml", "")],
+            "ready",
+            "workspace.not_initialized",
+        ),
+        (
+            &[("mdctrl.toml", ""), (HISTORY, "db")],
+            "workspace.state_invalid",
+            "workspace.state_invalid",
+        ),
+        (
+            &[(PENDING_HISTORY, "db")],
+            "workspace.state_invalid",
+            "workspace.state_invalid",
+        ),
+        (
+            &[(META, "not toml")],
+            "workspace.state_invalid",
+            "workspace.state_invalid",
+        ),
+        (
+            &[(META, "schema_version = 1")],
+            "workspace.state_invalid",
+            "workspace.state_invalid",
+        ),
+        (
+            &[(META, "workspace_id = \"w\"")],
+            "workspace.state_invalid",
+            "workspace.state_invalid",
+        ),
+        (
+            &[(META, "workspace_id = \"w\"\nschema_version = 0")],
+            "workspace.state_invalid",
+            "workspace.state_invalid",
+        ),
+        (
+            &[(META, "workspace_id = \"w\"\nschema_version = 2")],
+            "workspace.schema_unsupported",
+            "workspace.schema_unsupported",
+        ),
+        (
+            &[(META, "workspace_id = \"w\"\nschema_version = 99999999999")],
+            "workspace.schema_unsupported",
+            "workspace.schema_unsupported",
+        ),
+        (&[(META, VALID_META)], "local_only", "local_only"),
+        (
+            &[(META, VALID_META), ("mdctrl.toml", ""), (HISTORY, "db")],
+            "ready",
+            "ready",
+        ),
+    ];
+    for (content, full, inspect) in cases {
+        for (mode, expected) in [(StartupMode::Full, full), (StartupMode::Inspect, inspect)] {
+            let directory = TempDir::new();
+            for (name, text) in content {
+                directory.write(name, text);
+            }
+            let before = files(directory.path());
+            let result = start(directory.path(), mode);
+            let actual = match &result {
+                Ok((_, opened)) => format!("{:?}", opened.workspace.state()),
+                Err(info) => info.code.to_string(),
+            };
+            let expected_state = match expected {
+                "ready" => "Ready",
+                "local_only" => "LocalOnly",
+                code => code,
+            };
+            assert_eq!(actual, expected_state, "{content:?} in {mode:?}");
+            let after = files(directory.path());
+            for (name, bytes) in &before {
+                assert_eq!(after.get(name), Some(bytes), "{name:?} changed");
+            }
+            assert!(!after.contains_key(Path::new(".gitignore")));
+            let is_unchanged = result.is_err() || mode == StartupMode::Inspect;
+            if is_unchanged {
+                let added: Vec<_> = after
+                    .keys()
+                    .filter(|name| !before.contains_key(*name))
+                    .filter(|name| !name.ends_with("server.json"))
+                    .collect();
+                assert!(added.is_empty(), "{content:?} in {mode:?} added {added:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_identity_is_never_replaced() {
+    for name in ["history.db", "history.db.ready-1766476800000"] {
+        let directory = TempDir::new();
+        init(directory.path()).unwrap();
+        directory.write(&format!(".mdctrl/history/{name}"), "history");
+        directory.write(".gitignore", "own\n");
+        fs::remove_file(directory.path().join(META)).unwrap();
+        let before = files(directory.path());
+        assert_eq!(code(init(directory.path())), "workspace.state_invalid");
+        for mode in [StartupMode::Full, StartupMode::Inspect] {
+            assert_eq!(
+                code(start(directory.path(), mode)),
+                "workspace.state_invalid"
+            );
+        }
+        assert_eq!(files(directory.path()), before);
+    }
+}
+
+#[test]
+fn a_completed_start_keeps_its_identity() {
+    let directory = TempDir::new();
+    directory.write("mdctrl.toml", "[workspace]\n");
+    let first = start(directory.path(), StartupMode::Full).unwrap();
+    let id = first.1.workspace.id().clone();
+    assert!(directory.path().join(".mdctrl/config/local.toml").is_file());
+    drop(first);
+    let second = start(directory.path(), StartupMode::Full).unwrap();
+    assert_eq!(*second.1.workspace.id(), id);
+    assert_eq!(init_code_while_locked(directory.path()), "workspace.locked");
+}
+
+fn init_code_while_locked(root: &Path) -> String {
+    code(init(root))
+}
+
+#[test]
+fn the_nearest_marked_directory_is_the_root() {
+    let directory = TempDir::new();
+    let root = directory.path();
+    init(root).unwrap();
+    fs::create_dir_all(root.join("docs/deep")).unwrap();
+    fs::create_dir_all(root.join("sub/.mdctrl/config")).unwrap();
+    fs::create_dir_all(root.join("file/mdctrl.toml")).unwrap();
+    for (start, expected) in [
+        ("", ""),
+        ("docs/deep", ""),
+        ("docs/../docs", ""),
+        (".mdctrl/config", ""),
+        ("sub", "sub"),
+        ("sub/.mdctrl/config", "sub"),
+        ("file", ""),
+    ] {
+        let found = discover_root(&RealFs, &root.join(start)).unwrap();
+        assert_eq!(found, root.join(expected), "from {start}");
+    }
+    let missing = discover_root(&RealFs, &root.join("none")).unwrap_err();
+    assert_eq!(missing.primary().code().as_ref(), "workspace.not_found");
+}
+
+/// File system that denies access to one name.
+struct DenyingFs(&'static str);
+
+impl DenyingFs {
+    fn check(&self, path: &Path) -> io::Result<()> {
+        if path.ends_with(self.0) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+}
+
+impl Fs for DenyingFs {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
+        self.check(path)?;
+        RealFs.open(path)
+    }
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<FsMetadata> {
+        self.check(path)?;
+        RealFs.metadata(path, follow)
+    }
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<FsEntry>> {
+        self.check(path)?;
+        RealFs.read_dir(path)
+    }
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        RealFs.canonicalize(path)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.check(path)?;
+        RealFs.create_dir(path)
+    }
+    fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.check(path)?;
+        RealFs.create_exclusive(path, bytes)
+    }
+    fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.check(path)?;
+        RealFs.replace(path, bytes)
+    }
+    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.check(path)?;
+        RealFs.append(path, bytes)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.check(path)?;
+        RealFs.remove_file(path)
+    }
+}
+
+#[test]
+fn entries_that_cannot_be_checked_are_not_missing() {
+    for name in [
+        "mdctrl.toml",
+        ".mdctrl",
+        ".mdctrl/meta.toml",
+        ".mdctrl/history",
+    ] {
+        let directory = TempDir::new();
+        directory.write("mdctrl.toml", "");
+        directory.write(".mdctrl/history/history.db", "db");
+        let before = files(directory.path());
+        let host = Host {
+            fs: Arc::new(DenyingFs(name)),
+            ..Host::default()
+        };
+        assert_eq!(
+            code(init_with(&host, directory.path())),
+            "workspace.state_invalid"
+        );
+        let opened = open(&host, directory.path(), StartupMode::Full);
+        assert_eq!(
+            code(opened.map_err(report_to_error_info)),
+            "workspace.state_invalid"
+        );
+        assert_eq!(files(directory.path()), before);
+    }
+}
+
+#[test]
+fn a_failed_server_file_does_not_stop_the_start() {
+    let directory = TempDir::new();
+    init(directory.path()).unwrap();
+    let (log, messages) = Log::recording();
+    let host = Host {
+        fs: Arc::new(DenyingFs("server.json")),
+        log,
+        ..Host::default()
+    };
+    let opened = open(&host, directory.path(), StartupMode::Full);
+    assert!(opened.is_ok());
+    let messages = messages.lock().unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|text| text.contains("write server.json"))
+    );
+    let root = directory.path().to_string_lossy().into_owned();
+    assert!(messages.iter().all(|text| !text.contains(&root)));
+}
+
+// Configuration.
+
+#[test]
+fn invalid_configuration_stops_the_start_and_names_its_layer() {
+    let large = "#".repeat(1024 * 1024 + 1);
+    let cases: [(&str, &[u8], &str); 6] = [
+        ("mdctrl.toml", b"[workspace", "shared"),
+        ("mdctrl.toml", b"\xff\xfe", "shared"),
+        ("mdctrl.toml", large.as_bytes(), "shared"),
+        (".mdctrl/config/local.toml", b"a = 1\na = 2", "local"),
+        ("mdctrl.toml", b"[index]\nx = 9223372036854775807", "shared"),
+        // Rejected by core until FD-04 maps values to sections.
+        ("mdctrl.toml", b"[workspace]\nexclude = ['a']", "shared"),
+    ];
+    for (name, content, layer) in cases {
+        let directory = TempDir::new();
+        init(directory.path()).unwrap();
+        directory.write(name, content);
+        let info = start(directory.path(), StartupMode::Full).err().unwrap();
+        assert_eq!(info.code.as_ref(), "workspace.config_invalid");
+        assert_eq!(detail(&info, "layer"), Some(Value::String(layer.into())));
+        // The lock is free again.
+        directory.write(name, "");
+        start(directory.path(), StartupMode::Full).unwrap();
+    }
+}
+
+/// Stands in for the section mapping of FD-04 and understands one key.
+fn assemble_exclude(
+    layers: &[ConfigLayer],
+    _: &ConfigOverrides,
+) -> Result<ConfigAssembly, ErrorReport> {
+    let mut config = EffectiveConfig {
+        layers: layers.to_vec(),
+        ..EffectiveConfig::default()
+    };
+    for layer in layers {
+        if let Some(Value::Object(section)) = layer.values.get("workspace")
+            && let Some(Value::Array(items)) = section.get("exclude")
+        {
+            config.workspace.exclude = items.iter().map(|item| format!("{item:?}")).collect();
+        }
+    }
+    Ok(ConfigAssembly {
+        config,
+        warnings: Vec::new(),
+    })
+}
+
+#[test]
+fn layers_reach_the_assembly_with_all_value_types() {
+    let directory = TempDir::new();
+    init(directory.path()).unwrap();
+    let text = "\u{feff}when = 2026-12-23T08:00:00Z\n[workspace]\nexclude = [1, 0.5, true, 'x']\n";
+    directory.write("mdctrl.toml", text);
+    let host = Host {
+        assemble_config: assemble_exclude,
+        ..Host::default()
+    };
+    let (_lock, opened) = open(&host, directory.path(), StartupMode::Full).unwrap();
+    let active = opened.config.active();
+    assert_eq!(
+        active.effective.workspace.exclude,
+        ["Integer(1)", "Float(0.5)", "Bool(true)", "String(\"x\")"]
+    );
+    let shared = &active.effective.layers[0];
+    assert_eq!(
+        shared.values.get("when"),
+        Some(&Value::String("2026-12-23T08:00:00Z".to_owned()))
+    );
+    let expected = crate::util::fingerprint(text.as_bytes());
+    assert_eq!(active.shared.as_ref().unwrap().as_str(), expected);
+}
+
+// Lock and server.json.
+
+#[test]
+fn one_process_cannot_hold_the_lock_twice() {
+    let directory = TempDir::new();
+    let first = WorkspaceLock::acquire(directory.path()).unwrap();
+    assert!(matches!(
+        WorkspaceLock::acquire(directory.path()),
+        Err(LockError::Held)
+    ));
+    drop(first);
+    assert_eq!(fs::read(directory.path().join("lock")).unwrap(), b"");
+    let second = WorkspaceLock::acquire(directory.path()).unwrap();
+    second.leak_until_exit();
+    assert!(matches!(
+        WorkspaceLock::acquire(directory.path()),
+        Err(LockError::Held)
+    ));
+}
+
+#[test]
+fn the_holder_is_described_only_by_a_valid_file() {
+    let directory = TempDir::new();
+    init(directory.path()).unwrap();
+    let (lock, mut opened) = start(directory.path(), StartupMode::Full).unwrap();
+    opened
+        .server_file
+        .write(ServerState::Serving, &Log::default());
+    let path = directory.path().join(".mdctrl/server.json");
+    let valid = fs::read_to_string(&path).unwrap();
+    let written: serde_json::Value = serde_json::from_str(&valid).unwrap();
+    assert_eq!(written["format"], 1);
+    assert_eq!(written["mode"], "embedded");
+    assert_eq!(written["state"], "serving");
+    assert!(written.get("endpoint").is_none());
+
+    let info = start(directory.path(), StartupMode::Full).err().unwrap();
+    assert_eq!(info.code.as_ref(), "workspace.locked");
+    assert!(info.retryable);
+    let pid = Value::Integer(std::process::id().into());
+    assert_eq!(detail(&info, "pid"), Some(pid));
+
+    let other = valid.replace(opened.workspace.id().as_ref(), "ws-other");
+    let oversized = format!("{valid}{}", " ".repeat(64 * 1024));
+    for content in ["", "{", "[]", &other, &oversized] {
+        fs::write(&path, content).unwrap();
+        for mode in [StartupMode::Full, StartupMode::Inspect] {
+            let info = start(directory.path(), mode).err().unwrap();
+            assert_eq!(info.code.as_ref(), "workspace.locked");
+            assert_eq!(info.details, None);
+        }
+    }
+    fs::remove_file(&path).unwrap();
+    let info = init(directory.path()).unwrap_err();
+    assert_eq!(
+        (info.code.as_ref(), info.details),
+        ("workspace.locked", None)
+    );
+    drop(lock);
+    start(directory.path(), StartupMode::Full).unwrap();
+}
+
+#[test]
+fn exactly_one_of_two_processes_opens_the_workspace() {
+    for _ in 0..5 {
+        let directory = TempDir::new();
+        init(directory.path()).unwrap();
+        let mut children = [(); 2].map(|()| TestChild::spawn(directory.path(), "hold"));
+        for child in &mut children {
+            child.send("go");
+        }
+        let mut results = children.each_mut().map(TestChild::result);
+        results.sort();
+        assert_eq!(results, ["opened", "workspace.locked"]);
+    }
+}
+
+#[test]
+fn a_killed_holder_does_not_block_the_next_start() {
+    let directory = TempDir::new();
+    init(directory.path()).unwrap();
+    let mut child = TestChild::spawn(directory.path(), "hold");
+    child.send("go");
+    assert_eq!(child.result(), "opened");
+    let info = start(directory.path(), StartupMode::Full).err().unwrap();
+    assert_eq!(info.code.as_ref(), "workspace.locked");
+    let pid = Value::Integer(child.process.id().into());
+    assert_eq!(detail(&info, "pid"), Some(pid));
+    assert_eq!(init_code_while_locked(directory.path()), "workspace.locked");
+
+    child.process.kill().unwrap();
+    child.process.wait().unwrap();
+    let path = directory.path().join(".mdctrl/server.json");
+    assert!(path.is_file());
+    let (_lock, opened) = start(directory.path(), StartupMode::Full).unwrap();
+    assert_eq!(opened.server_file.lock_info().pid, std::process::id());
+    opened.server_file.remove().unwrap();
+    assert!(!path.exists());
+}
+
+// Second process.
+
+const CHILD_ROOT: &str = "MDCTRL_TEST_ROOT";
+const CHILD_ACTION: &str = "MDCTRL_TEST_ACTION";
+
+struct TestChild {
+    process: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl TestChild {
+    fn spawn(root: &Path, action: &str) -> Self {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "workspace::tests::child_process", "--nocapture"])
+            .env(CHILD_ROOT, root)
+            .env(CHILD_ACTION, action)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self {
+            input: process.stdin.take().unwrap(),
+            output: BufReader::new(process.stdout.take().unwrap()),
+            process,
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        writeln!(self.input, "{line}").unwrap();
+    }
+
+    fn result(&mut self) -> String {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(self.output.read_line(&mut line).unwrap(), 0);
+            if let Some((_, result)) = line.split_once("RESULT ") {
+                return result.trim_end().to_owned();
+            }
+        }
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// Does nothing in a normal run. [`TestChild`] runs it with an action.
+#[test]
+fn child_process() {
+    let (Some(root), Ok(action)) = (std::env::var_os(CHILD_ROOT), std::env::var(CHILD_ACTION))
+    else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    if let Some(steps) = action.strip_prefix("abort ") {
+        let host = Host {
+            fs: Arc::new(AbortingFs {
+                remaining: AtomicUsize::new(steps.parse().unwrap()),
+            }),
+            ..Host::default()
+        };
+        init_with(&host, &root).unwrap();
+        return;
+    }
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).unwrap();
+    let opened = start(&root, StartupMode::Full);
+    match &opened {
+        Ok(_) => println!("RESULT opened"),
+        Err(info) => println!("RESULT {}", info.code),
+    }
+    // Keeps the lock until the parent closes the pipe or ends this process.
+    let _ = io::stdin().read_to_end(&mut Vec::new());
+}

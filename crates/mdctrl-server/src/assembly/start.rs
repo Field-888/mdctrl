@@ -8,15 +8,15 @@ use super::options::{InitOptions, InitReport, ServerOptions};
 use super::shutdown::{RunningServer, ServerHandle};
 use crate::dispatch::{ServerCore, internal};
 use crate::transport::{self, EmbeddedClient};
+use crate::workspace::{Host, initialize};
 
 /// Creates or completes a workspace, then releases its lock.
 ///
-/// Not available yet: always fails with `internal` and changes nothing.
+/// The workspace is the directory given by [`InitOptions`] itself. Directories above it are not
+/// searched. Files that exist already are kept byte for byte, except that `.gitignore` gains one
+/// line when it does not cover `.mdctrl/` yet. An interrupted call can be repeated.
 pub fn init_workspace(options: InitOptions) -> Result<InitReport, ErrorReport> {
-    // Placeholder (SV-02): root resolution, locking and file creation are not implemented.
-    let InitOptions { root_hint, cwd } = options;
-    let _ = root_hint.unwrap_or(cwd);
-    Err(internal("workspace initialization is not implemented"))
+    initialize(&Host::default(), &options)
 }
 
 /// Starts a server inside this process and returns a client that has not shaken hands yet.

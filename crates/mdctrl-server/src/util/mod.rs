@@ -1,25 +1,15 @@
 //! Small helpers without domain knowledge.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by workspace initialization, SV-02")
-)]
 mod atomic;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read by the lock file and the dispatcher, SV-02 on"
-    )
-)]
 mod clock;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by configuration loading, SV-02")
-)]
 mod hash;
 mod ids;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub(crate) use atomic::{create_file, replace_file};
+#[cfg(test)]
+pub(crate) use clock::ManualClock;
+pub(crate) use clock::{Clock, SystemClock};
+pub(crate) use hash::{fingerprint, sha256_hex};
 pub(crate) use ids::IdSource;
