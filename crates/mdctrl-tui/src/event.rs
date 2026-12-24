@@ -1,6 +1,6 @@
 //! Synchronous event loop, protocol message handling and frame composition.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -10,15 +10,17 @@ use mdctrl_protocol::domain::document::{
     self, DocumentBacklinks, DocumentListReply, DocumentListRequest, DocumentMetadata,
     DocumentOutline, DocumentSummary, DocumentViewRequest,
 };
-use mdctrl_protocol::domain::index::{self, IndexState};
+use mdctrl_protocol::domain::index::{
+    self, IndexRebuildPrimitive, IndexState, IndexUpdatePrimitive,
+};
 use mdctrl_protocol::domain::search::{
     SearchFindReply, SearchFindRequest, SearchQueryReply, SearchQueryRequest,
 };
 use mdctrl_protocol::domain::workspace;
-use mdctrl_protocol::runtime::{JobInfo, ThemeMode};
+use mdctrl_protocol::runtime::{JobInfo, JobState, ThemeMode};
 use mdctrl_protocol::{
     AnchorId, DocumentPath, DocumentVersion, ErrorInfo, EventScope, EventTopic, JobId, PageRequest,
-    RequestId, SourceSpan, SubscriptionId, Timestamp, ViewGeneration, Viewport, Warning,
+    Primitive, RequestId, SourceSpan, SubscriptionId, Timestamp, ViewGeneration, Viewport, Warning,
 };
 use ratatui::buffer::Buffer as RatatuiBuffer;
 use ratatui::layout::Rect as RatatuiRect;
@@ -35,6 +37,7 @@ use crate::raster::{
     CellGrid, RenderInput, display_width, fit_width, render_view_with_diagnostics, sanitize,
     truncate_to_width,
 };
+use crate::state::search::SEARCH_PAGE_SIZE;
 use crate::state::{ContextTab, DirtyFlags, DocumentViewState, Location, PaneId, ViewSession};
 use crate::terminal::{TerminalCapabilities, TerminalIo};
 use crate::theme::{
@@ -46,10 +49,13 @@ const FRAME_BUDGET: Duration = Duration::from_millis(16);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 const FILES_LIMIT: u32 = 100;
-const SEARCH_LIMIT: u32 = 50;
 const BACKLINKS_LIMIT: u32 = 50;
 const MAX_TREE_DOCUMENTS: usize = 50_000;
 const MAX_TREE_RESTARTS: u8 = 3;
+const INDEX_PANEL_POLL: Duration = Duration::from_millis(500);
+const INDEX_IDLE_POLL: Duration = Duration::from_secs(2);
+const INDEX_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_INDEX_RETRIES: u8 = 5;
 
 #[derive(Clone, Debug)]
 enum Pending {
@@ -87,9 +93,22 @@ enum Pending {
     Search {
         kind: SearchKind,
         sequence: u64,
+        offset: u32,
     },
-    JobAccepted,
-    JobStatus,
+    JobAccepted {
+        rebuild: bool,
+        idempotency_key: String,
+        attempt: u8,
+    },
+    SubscribeJob {
+        job_id: JobId,
+    },
+    JobStatus {
+        job_id: JobId,
+    },
+    JobCancel {
+        job_id: JobId,
+    },
     Other,
 }
 
@@ -105,10 +124,11 @@ struct TreeLoad {
 }
 
 #[derive(Clone, Debug)]
-struct SearchRow {
-    path: DocumentPath,
-    title: Option<String>,
-    snippet: Option<String>,
+struct IndexRetry {
+    at: Instant,
+    rebuild: bool,
+    idempotency_key: String,
+    attempt: u8,
 }
 
 /// Runs the synchronous interface loop. The caller has already entered the
@@ -137,10 +157,11 @@ struct EventLoop<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> {
     snapshots_sent: bool,
     search_deadline: Option<Instant>,
     search_sequence: u64,
-    search_hits: Vec<SearchRow>,
-    search_error: Option<ErrorInfo>,
-    search_loading: bool,
     accepted_jobs: BTreeSet<JobId>,
+    finished_jobs: BTreeSet<JobId>,
+    job_subscriptions: BTreeMap<JobId, SubscriptionId>,
+    index_poll_at: Option<Instant>,
+    index_retry: Option<IndexRetry>,
     idempotency_counter: u64,
     tree_load: Option<TreeLoad>,
     tree_load_counter: u64,
@@ -204,10 +225,11 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             snapshots_sent: false,
             search_deadline: None,
             search_sequence: 0,
-            search_hits: Vec::new(),
-            search_error: None,
-            search_loading: false,
             accepted_jobs: BTreeSet::new(),
+            finished_jobs: BTreeSet::new(),
+            job_subscriptions: BTreeMap::new(),
+            index_poll_at: None,
+            index_retry: None,
             idempotency_counter: 0,
             tree_load: None,
             tree_load_counter: 0,
@@ -384,6 +406,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         {
             return;
         }
+        self.state.index.begin_status();
         let _ = self.send_request(UiRequest::IndexStatus, Pending::IndexStatus);
     }
 
@@ -514,6 +537,31 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                             let _ = self.start_document_queries(&path);
                         }
                     }
+                    Some(Pending::SubscribeJob { job_id }) => {
+                        if self.finished_jobs.contains(&job_id)
+                            || !self.accepted_jobs.contains(&job_id)
+                        {
+                            if let Some(subscription_id) = subscription_id {
+                                let _ = self.send_request(
+                                    UiRequest::Unsubscribe { subscription_id },
+                                    Pending::Other,
+                                );
+                            }
+                        } else {
+                            if reply.error.is_none()
+                                && let Some(id) = subscription_id
+                            {
+                                self.state.subscriptions.push(id.clone());
+                                self.job_subscriptions.insert(job_id.clone(), id);
+                            }
+                            let _ = self.send_request(
+                                UiRequest::JobStatus {
+                                    job_id: job_id.clone(),
+                                },
+                                Pending::JobStatus { job_id },
+                            );
+                        }
+                    }
                     _ => {
                         if let Some(id) = subscription_id {
                             self.state.subscriptions.push(id);
@@ -539,17 +587,23 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
             UiResponse::IndexStatus(reply) => {
                 self.apply_reply_metadata(&reply);
-                match reply.data {
-                    Some(status) => {
-                        self.state.index_status = Some(status);
-                        self.state.dirty.set(DirtyFlags::STATUS);
+                if let Some(error) = reply.error {
+                    self.state.index.fail_status(error.clone());
+                    self.state.set_error(&error);
+                    self.index_poll_at = None;
+                } else if let Some(status) = reply.data {
+                    let has_task = status.task.is_some();
+                    let ready =
+                        matches!(status.state, IndexState::Ready | IndexState::Stale) && !has_task;
+                    self.state.index.apply_status(status);
+                    if ready {
+                        self.retry_search_if_ready();
                     }
-                    None => {
-                        if let Some(error) = reply.error {
-                            self.state.set_error(&error);
-                        }
-                    }
+                    self.schedule_index_poll(has_task);
                 }
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 None
             }
             UiResponse::DocumentList(reply) => {
@@ -570,25 +624,72 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
             UiResponse::JobAccepted(reply) => {
                 self.apply_reply_metadata(&reply);
-                if let Some(accepted) = reply.data {
+                let request = match pending {
+                    Some(Pending::JobAccepted {
+                        rebuild,
+                        idempotency_key,
+                        attempt,
+                    }) => Some((rebuild, idempotency_key, attempt)),
+                    _ => None,
+                };
+                if let Some(error) = reply.error {
+                    if let Some((rebuild, key, attempt)) = request {
+                        self.handle_index_operation_error(error, rebuild, key, attempt);
+                    } else {
+                        self.state.set_error(&error);
+                    }
+                } else if let (Some(accepted), Some((rebuild, _, _))) = (reply.data, request) {
                     let job_id = accepted.job_id;
+                    let primitive = if rebuild {
+                        IndexRebuildPrimitive::descriptor().id.clone()
+                    } else {
+                        IndexUpdatePrimitive::descriptor().id.clone()
+                    };
                     self.accepted_jobs.insert(job_id.clone());
+                    self.finished_jobs.remove(&job_id);
+                    self.state.index.accepted_job(job_id.clone(), primitive);
+                    self.index_retry = None;
+                    self.state.set_status(if rebuild {
+                        "index rebuild accepted"
+                    } else {
+                        "index update accepted"
+                    });
                     let _ = self.send_request(
                         UiRequest::Subscribe {
-                            scopes: vec![EventScope::Job(job_id)],
+                            scopes: vec![EventScope::Job(job_id.clone())],
                             topics: None,
                         },
-                        Pending::Other,
+                        Pending::SubscribeJob { job_id },
                     );
+                    self.state
+                        .dirty
+                        .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 }
                 None
             }
             UiResponse::JobInfo(reply) => {
                 self.apply_reply_metadata(&reply);
-                let _was_status = matches!(pending, Some(Pending::JobStatus));
-                if let Some(info) = reply.data {
+                let job_id = match pending {
+                    Some(Pending::JobStatus { job_id } | Pending::JobCancel { job_id }) => {
+                        Some(job_id)
+                    }
+                    _ => None,
+                };
+                if let Some(error) = reply.error {
+                    if let Some(job_id) = &job_id
+                        && error.code == mdctrl_protocol::runtime::errors::JOB_NOT_FOUND
+                    {
+                        self.forget_manual_job(job_id);
+                        self.send_index_status();
+                    }
+                    self.state.index.fail_operation(error.clone());
+                    self.state.set_error(&error);
+                } else if let Some(info) = reply.data {
                     self.apply_job_info(info);
                 }
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 None
             }
             UiResponse::DocumentMetadata(reply) => {
@@ -608,6 +709,11 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 None
             }
             UiResponse::Unsubscribed(reply) => {
+                if let Some(data) = &reply.data {
+                    self.state
+                        .subscriptions
+                        .retain(|id| id != &data.subscription_id);
+                }
                 self.finish_generic_reply(&reply);
                 None
             }
@@ -1054,29 +1160,28 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         pending: Option<Pending>,
         reply: BackendReply<SearchQueryReply>,
     ) {
-        let Some(Pending::Search { kind, sequence }) = pending else {
+        let Some(Pending::Search {
+            kind,
+            sequence,
+            offset,
+        }) = pending
+        else {
             return;
         };
         if kind != SearchKind::FullText || sequence != self.search_sequence {
             return;
         }
-        self.search_loading = false;
         self.apply_reply_metadata(&reply);
+        let Some(session) = self.state.search.as_mut() else {
+            return;
+        };
+        if session.kind != SearchKind::FullText {
+            return;
+        }
         if let Some(error) = reply.error {
-            self.search_error = Some(error);
-            self.search_hits.clear();
+            session.fail(error);
         } else if let Some(data) = reply.data {
-            self.search_error = None;
-            self.search_hits = data
-                .hits
-                .into_iter()
-                .map(|hit| SearchRow {
-                    path: hit.path,
-                    title: hit.title,
-                    snippet: Some(hit.snippet.text),
-                })
-                .collect();
-            self.state.search_selection = 0;
+            session.apply_query(data, offset);
         }
         self.state
             .dirty
@@ -1088,50 +1193,259 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         pending: Option<Pending>,
         reply: BackendReply<SearchFindReply>,
     ) {
-        let Some(Pending::Search { kind, sequence }) = pending else {
+        let Some(Pending::Search {
+            kind,
+            sequence,
+            offset,
+        }) = pending
+        else {
             return;
         };
         if kind != SearchKind::FileName || sequence != self.search_sequence {
             return;
         }
-        self.search_loading = false;
         self.apply_reply_metadata(&reply);
+        let Some(session) = self.state.search.as_mut() else {
+            return;
+        };
+        if session.kind != SearchKind::FileName {
+            return;
+        }
         if let Some(error) = reply.error {
-            self.search_error = Some(error);
-            self.search_hits.clear();
+            session.fail(error);
         } else if let Some(data) = reply.data {
-            self.search_error = None;
-            self.search_hits = data
-                .hits
-                .into_iter()
-                .map(|hit| SearchRow {
-                    path: hit.path,
-                    title: hit.title,
-                    snippet: None,
-                })
-                .collect();
-            self.state.search_selection = 0;
+            session.apply_find(data, offset);
         }
         self.state
             .dirty
             .set(DirtyFlags::OVERLAY | DirtyFlags::STATUS);
     }
 
+    fn cancel_pending_search(&mut self) {
+        self.search_sequence = self.search_sequence.saturating_add(1);
+        let ids: Vec<RequestId> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| matches!(pending, Pending::Search { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.pending.remove(&id);
+            let _ = self.backend.cancel(id);
+        }
+    }
+
+    fn retry_search_if_ready(&mut self) {
+        let InputMode::Search(kind) = self.state.mode else {
+            return;
+        };
+        if self.state.search_input.text().is_empty() || self.search_deadline.is_some() {
+            return;
+        }
+        if !self
+            .state
+            .search
+            .as_ref()
+            .is_some_and(|session| session.kind == kind && session.retry_on_index)
+        {
+            return;
+        }
+        if let Some(session) = self.state.search.as_mut() {
+            session.retry_on_index = false;
+        }
+        self.send_search_request(kind, 0);
+    }
+
+    fn requery_search_on_index_change(&mut self) {
+        let InputMode::Search(kind) = self.state.mode else {
+            return;
+        };
+        if self.state.search_input.text().is_empty() || self.search_deadline.is_some() {
+            return;
+        }
+        if let Some(session) = self.state.search.as_mut()
+            && session.kind == kind
+        {
+            session.mark_stale();
+        }
+        self.send_search_request(kind, 0);
+    }
+
     fn apply_job_info(&mut self, info: JobInfo) {
         let job_id = info.job_id.clone();
-        let terminal = info.state.is_terminal();
-        if terminal {
-            self.state.manual_jobs.remove(&job_id);
-            self.accepted_jobs.remove(&job_id);
-        } else {
-            self.state.manual_jobs.insert(job_id.clone(), info);
+        if self.finished_jobs.contains(&job_id) {
+            return;
         }
+        if !self.accepted_jobs.contains(&job_id)
+            && !self.state.index.manual_jobs.contains_key(&job_id)
+        {
+            return;
+        }
+        let terminal_state = info.state;
+        let terminal = self.state.index.apply_job(info);
         if terminal {
+            self.finished_jobs.insert(job_id.clone());
+            self.accepted_jobs.remove(&job_id);
+            if let Some(subscription_id) = self.job_subscriptions.remove(&job_id) {
+                self.state.subscriptions.retain(|id| id != &subscription_id);
+                let _ =
+                    self.send_request(UiRequest::Unsubscribe { subscription_id }, Pending::Other);
+            }
+            let message = match terminal_state {
+                JobState::Succeeded => "index job completed",
+                JobState::Failed => "index job failed",
+                JobState::Cancelled => "index job cancelled",
+                JobState::Queued | JobState::Running | JobState::Cancelling => "index job updated",
+            };
+            self.state.set_status(message);
+            if terminal_state == JobState::Succeeded {
+                if let Some(session) = self.state.search.as_mut() {
+                    session.mark_stale();
+                }
+                self.requery_search_on_index_change();
+                self.state.context.backlinks.mark_stale();
+                if let Some(path) = self.state.path.clone() {
+                    self.request_backlinks(&path);
+                }
+            } else if terminal_state == JobState::Failed
+                && let Some(session) = self.state.search.as_mut()
+            {
+                session.mark_stale();
+            }
             self.send_index_status();
         }
         self.state
             .dirty
             .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+    }
+
+    fn forget_manual_job(&mut self, job_id: &JobId) {
+        self.state.index.remove_job(job_id);
+        self.accepted_jobs.remove(job_id);
+        self.finished_jobs.insert(job_id.clone());
+        if let Some(subscription_id) = self.job_subscriptions.remove(job_id) {
+            self.state.subscriptions.retain(|id| id != &subscription_id);
+            let _ = self.send_request(UiRequest::Unsubscribe { subscription_id }, Pending::Other);
+        }
+    }
+
+    fn handle_index_operation_error(
+        &mut self,
+        error: ErrorInfo,
+        rebuild: bool,
+        idempotency_key: String,
+        attempt: u8,
+    ) {
+        if error.code == mdctrl_protocol::runtime::errors::REQUEST_IN_PROGRESS
+            && attempt < MAX_INDEX_RETRIES
+        {
+            self.index_retry = Some(IndexRetry {
+                at: Instant::now() + INDEX_RETRY_DELAY,
+                rebuild,
+                idempotency_key,
+                attempt: attempt.saturating_add(1),
+            });
+            self.state.set_status("index request in progress; retrying");
+            self.state
+                .dirty
+                .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+            return;
+        }
+        self.index_retry = None;
+        self.state.index.fail_operation(error.clone());
+        self.state.set_error(&error);
+        if error.code == index::errors::BUSY {
+            self.send_index_status();
+        }
+        self.state
+            .dirty
+            .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+    }
+
+    fn send_index_operation(&mut self, rebuild: bool) -> Option<TuiOutcome> {
+        if self.state.index.has_running_manual_job() || !self.accepted_jobs.is_empty() {
+            self.state.set_status("index task already running");
+            self.state
+                .dirty
+                .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+            return None;
+        }
+        self.index_retry = None;
+        let key = self.next_idempotency_key(if rebuild { "rebuild" } else { "update" });
+        self.send_index_operation_with_key(rebuild, key, 0)
+    }
+
+    fn send_index_operation_with_key(
+        &mut self,
+        rebuild: bool,
+        idempotency_key: String,
+        attempt: u8,
+    ) -> Option<TuiOutcome> {
+        let request = if rebuild {
+            UiRequest::IndexRebuild {
+                idempotency_key: idempotency_key.clone(),
+            }
+        } else {
+            UiRequest::IndexUpdate {
+                paths: None,
+                idempotency_key: idempotency_key.clone(),
+            }
+        };
+        let pending = Pending::JobAccepted {
+            rebuild,
+            idempotency_key: idempotency_key.clone(),
+            attempt,
+        };
+        match self.backend.send(request) {
+            Ok(id) => {
+                self.pending.insert(id, pending);
+                self.state.set_status(if rebuild {
+                    "index rebuild requested"
+                } else {
+                    "index update requested"
+                });
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+                None
+            }
+            Err(BackendError::Disconnected | BackendError::InvalidState) => {
+                Some(TuiOutcome::ServerClosed)
+            }
+            Err(BackendError::Protocol(error))
+                if error.code == mdctrl_protocol::runtime::errors::TIMEOUT && attempt == 0 =>
+            {
+                self.send_index_operation_with_key(rebuild, idempotency_key, 1)
+            }
+            Err(BackendError::Protocol(error)) => {
+                self.state.index.fail_operation(error.clone());
+                self.state.set_error(&error);
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+                None
+            }
+            Err(BackendError::Busy) => {
+                self.state.set_status("server busy; retry shortly");
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+                None
+            }
+        }
+    }
+
+    fn schedule_index_poll(&mut self, has_task: bool) {
+        if has_task {
+            let interval = if matches!(self.state.mode, InputMode::IndexPanel) {
+                INDEX_PANEL_POLL
+            } else {
+                INDEX_IDLE_POLL
+            };
+            self.index_poll_at = Some(Instant::now() + interval);
+        } else {
+            self.index_poll_at = None;
+        }
     }
 
     fn handle_event(&mut self, event: BackendEvent) -> Option<TuiOutcome> {
@@ -1208,20 +1522,28 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 if let Some(path) = self.state.path.clone() {
                     self.request_backlinks(&path);
                 }
+                if let Some(session) = self.state.search.as_mut() {
+                    session.invalidate_after_index_update();
+                }
+                self.requery_search_on_index_change();
                 self.state
                     .dirty
-                    .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+                    .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS | DirtyFlags::OVERLAY);
             }
             BackendEvent::IndexFailed(failed) => {
                 self.state.set_error(&failed.error);
+                self.state.index.fail_operation(failed.error.clone());
                 self.state.context.backlinks.mark_stale();
+                if let Some(session) = self.state.search.as_mut() {
+                    session.mark_stale();
+                }
                 self.send_index_status();
                 if let Some(path) = self.state.path.clone() {
                     self.request_backlinks(&path);
                 }
                 self.state
                     .dirty
-                    .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+                    .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS | DirtyFlags::OVERLAY);
             }
             BackendEvent::Job(job) => {
                 let info = match job {
@@ -1235,15 +1557,21 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 self.apply_job_info(info);
             }
             BackendEvent::ResyncRequired { scopes } => {
-                for scope in &scopes {
-                    if let EventScope::Job(job_id) = scope {
-                        let _ = self.send_request(
-                            UiRequest::JobStatus {
-                                job_id: job_id.clone(),
-                            },
-                            Pending::JobStatus,
-                        );
-                    }
+                let manual_ids: Vec<JobId> = self
+                    .state
+                    .index
+                    .manual_jobs
+                    .values()
+                    .filter(|job| !job.state.is_terminal())
+                    .map(|job| job.job_id.clone())
+                    .collect();
+                for job_id in manual_ids {
+                    let _ = self.send_request(
+                        UiRequest::JobStatus {
+                            job_id: job_id.clone(),
+                        },
+                        Pending::JobStatus { job_id },
+                    );
                 }
                 let _ = self.send_request(UiRequest::WorkspaceStatus, Pending::WorkspaceStatus);
                 self.send_index_status();
@@ -1283,7 +1611,11 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 }
             }
             Action::CloseOverlay => {
+                let was_index_panel = matches!(self.state.mode, InputMode::IndexPanel);
                 self.state.close_overlay();
+                if was_index_panel {
+                    self.schedule_index_poll(self.state.index.active_task().is_some());
+                }
                 if self.state.mode == InputMode::Normal {
                     self.normalize_focus();
                 }
@@ -1301,14 +1633,9 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 if answer {
                     match kind {
                         ConfirmKind::RebuildIndex => {
-                            let key = self.next_idempotency_key("rebuild");
-                            let _ = self.send_request(
-                                UiRequest::IndexRebuild {
-                                    idempotency_key: key,
-                                },
-                                Pending::JobAccepted,
-                            );
-                            self.state.set_status("index rebuild requested");
+                            if let Some(outcome) = self.send_index_operation(true) {
+                                return Ok(Some(outcome));
+                            }
                         }
                         ConfirmKind::QuitWithJob => return Ok(Some(TuiOutcome::Exited)),
                     }
@@ -1369,7 +1696,10 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                         self.state.dirty.set(DirtyFlags::OVERLAY);
                     }
                     InputMode::Search(_) => {
-                        self.move_search_selection(delta);
+                        if let Some(session) = self.state.search.as_mut() {
+                            session.move_selection(delta);
+                        }
+                        self.state.dirty.set(DirtyFlags::OVERLAY);
                     }
                     _ => match self.state.focus {
                         PaneId::Document => {
@@ -1447,12 +1777,10 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 Ok(None)
             }
             Action::StartSearch(kind) => {
-                self.state.search_input.clear();
-                self.state.search_selection = 0;
-                self.search_hits.clear();
-                self.search_error = None;
-                self.search_loading = false;
+                self.cancel_pending_search();
                 self.search_deadline = None;
+                self.state.search_input.clear();
+                self.state.search = Some(crate::state::SearchSession::new(kind));
                 self.state.push_mode(InputMode::Search(kind), None);
                 self.state
                     .dirty
@@ -1461,18 +1789,26 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
             Action::SearchInput(event) => {
                 self.state.search_input.apply(&event);
-                self.state.search_selection = 0;
-                self.search_error = None;
+                self.cancel_pending_search();
+                if let Some(session) = self.state.search.as_mut() {
+                    session.loading = false;
+                    session.error = None;
+                    session.selected = 0;
+                    session.retry_on_index = false;
+                }
                 self.search_deadline = Some(Instant::now() + SEARCH_DEBOUNCE);
                 self.state.dirty.set(DirtyFlags::OVERLAY);
                 Ok(None)
             }
             Action::SearchSelect { delta } => {
-                self.move_search_selection(delta);
+                if let Some(session) = self.state.search.as_mut() {
+                    session.move_selection(delta);
+                }
+                self.state.dirty.set(DirtyFlags::OVERLAY);
                 Ok(None)
             }
-            Action::SearchPage { .. } => {
-                self.state.dirty.set(DirtyFlags::OVERLAY);
+            Action::SearchPage { delta } => {
+                self.change_search_page(delta);
                 Ok(None)
             }
             Action::SearchPreview => {
@@ -1485,7 +1821,8 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
             Action::SearchCancel => {
                 self.search_deadline = None;
-                self.search_loading = false;
+                self.cancel_pending_search();
+                self.state.search = None;
                 self.state.close_overlay();
                 self.state
                     .dirty
@@ -1494,19 +1831,13 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
             Action::OpenIndexPanel => {
                 self.state.push_mode(InputMode::IndexPanel, None);
+                self.send_index_status();
+                self.schedule_index_poll(self.state.index.active_task().is_some());
                 self.state.dirty.set(DirtyFlags::OVERLAY);
                 Ok(None)
             }
             Action::IndexUpdate => {
-                let key = self.next_idempotency_key("update");
-                let outcome = self.send_request(
-                    UiRequest::IndexUpdate {
-                        paths: None,
-                        idempotency_key: key,
-                    },
-                    Pending::JobAccepted,
-                );
-                self.state.set_status("index update requested");
+                let outcome = self.send_index_operation(false);
                 Ok(outcome)
             }
             Action::IndexRebuildRequest => {
@@ -1521,12 +1852,17 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                         UiRequest::JobCancel {
                             job_id: job.job_id.clone(),
                         },
-                        Pending::Other,
+                        Pending::JobCancel {
+                            job_id: job.job_id.clone(),
+                        },
                     );
                     self.state.set_status("cancelling index job");
                 } else {
                     self.state.set_status("no cancellable index job");
                 }
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 Ok(None)
             }
             Action::OpenHealthPlaceholder => {
@@ -1557,12 +1893,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
     }
 
     fn has_running_manual_job(&self) -> bool {
-        !self.accepted_jobs.is_empty()
-            || self
-                .state
-                .manual_jobs
-                .values()
-                .any(|job| !job.state.is_terminal())
+        !self.accepted_jobs.is_empty() || self.state.index.has_running_manual_job()
     }
 
     fn next_idempotency_key(&mut self, prefix: &str) -> String {
@@ -1641,18 +1972,29 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
     }
 
     fn open_selected_search(&mut self, confirm: bool) {
-        let path = self
-            .search_hits
-            .get(self.state.search_selection)
-            .map(|row| row.path.clone());
-        if let Some(path) = path {
-            if confirm {
-                self.state.reset_mode();
-            }
-            let _ = self.open_path(path, confirm);
-        } else {
+        let hit = self
+            .state
+            .search
+            .as_ref()
+            .and_then(|session| session.selected_hit().cloned());
+        let Some(hit) = hit else {
             self.state.dirty.set(DirtyFlags::OVERLAY);
+            return;
+        };
+        if confirm {
+            self.search_deadline = None;
+            self.cancel_pending_search();
+            self.state.reset_mode();
         }
+        let span = hit.jump_span();
+        let path = hit.path;
+        let _ = match span {
+            Some(span) => self.open_path_with_span_history(path, span, confirm),
+            None => self.open_path(path, confirm),
+        };
+        self.state
+            .dirty
+            .set(DirtyFlags::OVERLAY | DirtyFlags::DOCUMENT | DirtyFlags::STATUS);
     }
 
     fn normalize_focus(&mut self) {
@@ -1723,11 +2065,21 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
     }
 
     fn open_path_with_span(&mut self, path: DocumentPath, span: SourceSpan) -> Option<TuiOutcome> {
-        if self
-            .state
-            .path
-            .as_ref()
-            .is_some_and(|current| current != &path)
+        self.open_path_with_span_history(path, span, true)
+    }
+
+    fn open_path_with_span_history(
+        &mut self,
+        path: DocumentPath,
+        span: SourceSpan,
+        push_history: bool,
+    ) -> Option<TuiOutcome> {
+        if push_history
+            && self
+                .state
+                .path
+                .as_ref()
+                .is_some_and(|current| current != &path)
             && let Some(current) = self.current_location()
         {
             self.state.navigation.record_jump(current);
@@ -2074,15 +2426,27 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         }
     }
 
-    fn move_search_selection(&mut self, delta: i32) {
-        if self.search_hits.is_empty() {
-            self.state.search_selection = 0;
-        } else {
-            let current = i64::try_from(self.state.search_selection).unwrap_or(0);
-            let max = i64::try_from(self.search_hits.len() - 1).unwrap_or(0);
-            self.state.search_selection = (current + i64::from(delta)).clamp(0, max) as usize;
+    fn change_search_page(&mut self, delta: i32) {
+        if !matches!(self.state.mode, InputMode::Search(_)) {
+            return;
         }
-        self.state.dirty.set(DirtyFlags::OVERLAY);
+        let Some(session) = self.state.search.as_ref() else {
+            return;
+        };
+        if session.loading {
+            return;
+        }
+        let kind = session.kind;
+        let offset = if delta >= 0 {
+            session.next_offset()
+        } else {
+            session.previous_offset()
+        };
+        if let Some(offset) = offset {
+            self.send_search_request(kind, offset);
+        } else {
+            self.state.dirty.set(DirtyFlags::OVERLAY);
+        }
     }
 
     fn navigate_back(&mut self) {
@@ -2121,6 +2485,14 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             let until = deadline.saturating_duration_since(now);
             timeout = timeout.min(until);
         }
+        if let Some(deadline) = self.index_poll_at {
+            let until = deadline.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
+        if let Some(retry) = &self.index_retry {
+            let until = retry.at.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
         if let Some(expiry) = self.state.toasts.iter().map(|toast| toast.expires_at).min() {
             let until = expiry.saturating_duration_since(now);
             timeout = timeout.min(until);
@@ -2132,33 +2504,61 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         self.state.prune_toasts(now);
         if self.search_deadline.is_some_and(|deadline| now >= deadline) {
             self.search_deadline = None;
-            self.send_search_request();
+            if let InputMode::Search(kind) = self.state.mode {
+                self.send_search_request(kind, 0);
+            }
         }
         if self.tree_retry_at.is_some_and(|deadline| now >= deadline) {
             self.tree_retry_at = None;
             self.maybe_refresh_tree();
         }
+        if let Some(retry) = self.index_retry.clone()
+            && now >= retry.at
+        {
+            self.index_retry = None;
+            let _ = self.send_index_operation_with_key(
+                retry.rebuild,
+                retry.idempotency_key,
+                retry.attempt,
+            );
+        }
+        if self.index_poll_at.is_some_and(|deadline| now >= deadline) {
+            self.index_poll_at = None;
+            self.send_index_status();
+            if self.state.index.active_task().is_some() && self.index_poll_at.is_none() {
+                self.schedule_index_poll(true);
+            }
+        }
         self.maybe_refresh_tree();
     }
 
-    fn send_search_request(&mut self) {
-        let InputMode::Search(kind) = self.state.mode else {
-            return;
-        };
+    fn send_search_request(&mut self, kind: SearchKind, offset: u32) {
         let query = self.state.search_input.text().to_owned();
+        self.cancel_pending_search();
         if query.is_empty() {
-            self.search_hits.clear();
-            self.search_error = None;
-            self.search_loading = false;
+            if let Some(session) = self.state.search.as_mut() {
+                session.clear_results();
+            }
+            self.state
+                .dirty
+                .set(DirtyFlags::OVERLAY | DirtyFlags::STATUS);
             return;
         }
-        self.search_sequence = self.search_sequence.saturating_add(1);
+        if self
+            .state
+            .search
+            .as_ref()
+            .is_none_or(|session| session.kind != kind)
+        {
+            self.state.search = Some(crate::state::SearchSession::new(kind));
+        }
+        if let Some(session) = self.state.search.as_mut() {
+            session.begin_request(offset);
+        }
         let sequence = self.search_sequence;
-        self.search_loading = true;
-        self.search_error = None;
         let page = PageRequest {
-            offset: 0,
-            limit: SEARCH_LIMIT,
+            offset,
+            limit: SEARCH_PAGE_SIZE,
         };
         let request = match kind {
             SearchKind::FileName => UiRequest::SearchFind {
@@ -2176,8 +2576,25 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 },
             },
         };
-        let _ = self.send_request(request, Pending::Search { kind, sequence });
-        self.state.dirty.set(DirtyFlags::OVERLAY);
+        let _ = self.send_request(
+            request,
+            Pending::Search {
+                kind,
+                sequence,
+                offset,
+            },
+        );
+        if !self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Search { sequence: sent, .. } if *sent == sequence))
+            && let Some(session) = self.state.search.as_mut()
+        {
+            session.loading = false;
+        }
+        self.state
+            .dirty
+            .set(DirtyFlags::OVERLAY | DirtyFlags::STATUS);
     }
 
     fn render(&mut self) -> Result<(), TuiError> {
@@ -2600,7 +3017,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             .as_ref()
             .and_then(|document| document.view.as_ref())
             .map_or_else(String::new, |view| format!(" v{}", view.version.revision.0));
-        let index = index_label(self.state.index_status.as_ref());
+        let index = index_label(self.state.index.status.as_ref());
         let mut text = format!("{path} {line}/{total} {mode}{version} idx:{index}");
         if !self.state.warnings.is_empty() {
             text.push_str(" [warn]");
@@ -2650,12 +3067,13 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         }
         let width = usize::from(inner.width);
         match self.state.mode {
-            InputMode::Search(_) => {
-                let query = self.state.search_input.text();
-                let display = format!("> {}", sanitize(query));
+            InputMode::Search(kind) => {
+                let query = self.state.search_input.text().to_owned();
+                let display = format!("> {}", sanitize(&query));
                 let _ = grid.put_text(inner.x, inner.y, &display, body, width);
                 let mut cursor = None;
-                let prefix = &query[..self.state.search_input.cursor().min(query.len())];
+                let cursor_byte = self.state.search_input.cursor().min(query.len());
+                let prefix = query.get(..cursor_byte).unwrap_or(&query);
                 let cursor_x = inner
                     .x
                     .saturating_add(2)
@@ -2665,38 +3083,120 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 }
                 let list_y = inner.y.saturating_add(1);
                 if inner.height > 1 {
-                    if self.search_loading {
-                        let _ = grid.put_text(inner.x, list_y, "Searching…", muted, width);
-                    } else if let Some(error) = &self.search_error {
-                        let message = format!("{}: {}", error.code, error.message);
-                        let _ = grid.put_text(inner.x, list_y, &message, danger, width);
-                    } else if self.search_hits.is_empty() && !query.is_empty() {
-                        let _ = grid.put_text(inner.x, list_y, "No results", muted, width);
-                    } else {
-                        for (row, hit) in self
-                            .search_hits
-                            .iter()
-                            .enumerate()
-                            .skip(self.state.search_selection)
-                            .take(usize::from(inner.height.saturating_sub(1)))
-                        {
-                            let y = inner.y.saturating_add(1 + u16::try_from(row).unwrap_or(0));
-                            if y >= inner.bottom() {
-                                break;
-                            }
-                            let label = match (&hit.title, &hit.snippet) {
-                                (_, Some(snippet)) => {
-                                    format!("{} — {}", hit.path.as_ref(), snippet)
+                    let footer_rows = if inner.height > 2 { 1 } else { 0 };
+                    let list_bottom = inner.bottom().saturating_sub(footer_rows);
+                    let mut list_height = usize::from(list_bottom.saturating_sub(list_y));
+                    let session = self.state.search.as_ref();
+                    if query.is_empty() {
+                        let message = match kind {
+                            SearchKind::FileName => "Type to find files",
+                            SearchKind::FullText => "Type to search full text",
+                        };
+                        let _ = grid.put_text(inner.x, list_y, message, muted, width);
+                    } else if let Some(session) = session {
+                        let mut used_rows = 0usize;
+                        if let Some(error) = &session.error {
+                            let message = if error.code
+                                == mdctrl_protocol::domain::index::errors::UNAVAILABLE
+                            {
+                                if let Some(task) = self.state.index.active_task() {
+                                    format!("Index unavailable · {}", index_task_label(task))
+                                } else {
+                                    "Index unavailable; file tree and documents remain usable"
+                                        .to_owned()
                                 }
-                                (Some(title), None) => {
-                                    format!("{} ({})", hit.path.as_ref(), title)
+                            } else if error.code == mdctrl_protocol::domain::index::errors::BUSY {
+                                if let Some(task) = self.state.index.active_task() {
+                                    format!("Index busy · {}", index_task_label(task))
+                                } else {
+                                    format!("Index busy: {}", sanitize(&error.message))
                                 }
-                                (None, None) => hit.path.as_ref().to_owned(),
+                            } else {
+                                format!("{}: {}", error.code, sanitize(&error.message))
                             };
-                            let selected = row == self.state.search_selection;
-                            let style = if selected { focused(accent) } else { body };
-                            let label = truncate_to_width(&label, width, "…");
-                            let _ = grid.put_text(inner.x, y, &label, style, width);
+                            let message = truncate_to_width(&message, width, "…");
+                            let _ = grid.put_text(inner.x, list_y, &message, danger, width);
+                            used_rows = 1;
+                        }
+                        if session.loading && session.hits.is_empty() && used_rows == 0 {
+                            let _ = grid.put_text(inner.x, list_y, "Searching…", muted, width);
+                            used_rows = 1;
+                        } else if session.hits.is_empty()
+                            && session.error.is_none()
+                            && !session.loading
+                        {
+                            let _ = grid.put_text(inner.x, list_y, "No results", muted, width);
+                            used_rows = 1;
+                        }
+                        list_height = list_height.saturating_sub(used_rows);
+                        if list_height > 0 && !session.hits.is_empty() {
+                            let selected = session.selected.min(session.hits.len() - 1);
+                            let start = if selected >= list_height {
+                                selected.saturating_add(1).saturating_sub(list_height)
+                            } else {
+                                0
+                            };
+                            for (offset, hit) in session
+                                .hits
+                                .iter()
+                                .enumerate()
+                                .skip(start)
+                                .take(list_height)
+                            {
+                                let y = list_y
+                                    .saturating_add(used_rows as u16)
+                                    .saturating_add(u16::try_from(offset - start).unwrap_or(0));
+                                if y >= list_bottom {
+                                    break;
+                                }
+                                let style = if offset == selected {
+                                    focused(accent)
+                                } else {
+                                    body
+                                };
+                                draw_search_row(
+                                    grid,
+                                    SearchRowGeometry {
+                                        x: inner.x,
+                                        y,
+                                        width,
+                                        base: style,
+                                        accent,
+                                        selected: offset == selected,
+                                    },
+                                    hit,
+                                );
+                            }
+                        }
+                        if footer_rows > 0 {
+                            let mut parts = Vec::new();
+                            if session.loading && !session.hits.is_empty() {
+                                parts.push("Searching…".to_owned());
+                            }
+                            if session.stale {
+                                parts.push("stale".to_owned());
+                            }
+                            let count = session.hits.len();
+                            parts.push(format!(
+                                "{} result{}",
+                                count,
+                                if count == 1 { "" } else { "s" }
+                            ));
+                            if session.offset > 0 {
+                                parts.push("PageUp previous".to_owned());
+                            }
+                            if session.page.as_ref().is_some_and(|page| page.truncated) {
+                                parts.push("PageDown more (truncated)".to_owned());
+                            }
+                            if let Some(version) = session.index_version {
+                                parts.push(format!("index v{}", version.0));
+                            }
+                            if !self.state.warnings.is_empty() {
+                                parts.push("warning".to_owned());
+                            }
+                            let footer = truncate_to_width(&parts.join(" · "), width, "…");
+                            let y = inner.bottom().saturating_sub(1);
+                            let _ = grid.put_text(inner.x, y, &footer, muted, width);
                         }
                     }
                 }
@@ -2730,21 +3230,105 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 None
             }
             InputMode::IndexPanel => {
-                let lines = [
-                    format!("State: {}", index_label(self.state.index_status.as_ref())),
-                    "u  update index".to_owned(),
-                    "r  rebuild index (confirm)".to_owned(),
-                    "c  cancel this session's manual job".to_owned(),
-                    "Esc close".to_owned(),
-                ];
-                for (row, line) in lines
+                let mut lines: Vec<(String, CellStyle)> = Vec::new();
+                let loading = self.state.index.loading;
+                lines.push((
+                    format!(
+                        "State: {}{}",
+                        index_label(self.state.index.status.as_ref()),
+                        if loading { " (loading)" } else { "" }
+                    ),
+                    body,
+                ));
+                if let Some(status) = self.state.index.status.as_ref() {
+                    lines.push((
+                        format!(
+                            "Version {} · Documents {}",
+                            status.index_version.0, status.documents
+                        ),
+                        body,
+                    ));
+                    lines.push((
+                        format!(
+                            "Coverage: {} · failed regions {}",
+                            if status.coverage.complete {
+                                "complete"
+                            } else {
+                                "partial"
+                            },
+                            status.coverage.failed_regions.len()
+                        ),
+                        body,
+                    ));
+                    if let Some(task) = &status.task {
+                        lines.push((format!("Task: {}", index_task_label(task)), accent));
+                    }
+                    if let Some(error) = &status.last_error {
+                        lines.push((
+                            format!("Last error: {}: {}", error.code, sanitize(&error.message)),
+                            danger,
+                        ));
+                        lines.push(("Press u to retry index update".to_owned(), muted));
+                    }
+                }
+                if let Some(error) = &self.state.index.error {
+                    lines.push((
+                        format!("Error: {}: {}", error.code, sanitize(&error.message)),
+                        danger,
+                    ));
+                }
+                for job in self.state.index.manual_jobs.values() {
+                    let progress = format!(
+                        "{}/{}",
+                        job.progress.done,
+                        job.progress
+                            .total
+                            .map_or_else(|| "?".to_owned(), |total| total.to_string())
+                    );
+                    let message = job
+                        .progress
+                        .message
+                        .as_ref()
+                        .map(|message| format!(" {}", sanitize(message)))
+                        .unwrap_or_default();
+                    lines.push((
+                        format!(
+                            "Manual job {} · {} · {:?} · {progress}{message}",
+                            job.job_id,
+                            job.primitive.as_ref(),
+                            job.state
+                        ),
+                        body,
+                    ));
+                }
+                if let Some(result) = &self.state.index.last_result {
+                    lines.push((
+                        format!(
+                            "Last result: {:?} · version {} · updated {} · skipped {} · errors {}",
+                            result.state,
+                            result.index_version.0,
+                            result.updated,
+                            result.skipped,
+                            result.errors
+                        ),
+                        muted,
+                    ));
+                }
+                lines.push(("u  update index".to_owned(), body));
+                lines.push(("r  rebuild index (confirm)".to_owned(), body));
+                if let Some(job) = self.state.index.cancelable_job() {
+                    lines.push((format!("c  cancel manual job {}", job.job_id), body));
+                }
+                lines.push(("Esc close".to_owned(), muted));
+                for (row, (line, style)) in lines
                     .iter()
                     .skip(self.state.scroll_offset)
                     .take(usize::from(inner.height))
                     .enumerate()
                 {
                     let y = inner.y + u16::try_from(row).unwrap_or(0);
-                    let _ = grid.put_text(inner.x, y, line, body, width);
+                    let label = truncate_to_width(line, width, "…");
+                    let _ = grid.put_text(inner.x, y, &label, *style, width);
                 }
                 None
             }
@@ -2858,6 +3442,153 @@ fn index_label(status: Option<&mdctrl_protocol::domain::index::IndexStatus>) -> 
     }
 }
 
+struct SearchRowGeometry {
+    x: u16,
+    y: u16,
+    width: usize,
+    base: CellStyle,
+    accent: CellStyle,
+    selected: bool,
+}
+
+fn draw_search_row(
+    grid: &mut CellGrid,
+    geometry: SearchRowGeometry,
+    hit: &crate::state::search::SearchHitRow,
+) {
+    let SearchRowGeometry {
+        x,
+        y,
+        width,
+        base,
+        accent,
+        selected,
+    } = geometry;
+    if width == 0 {
+        return;
+    }
+    let path = sanitize(hit.path.as_ref());
+    if let Some(snippet) = &hit.snippet {
+        let line = snippet.source_span.start().line();
+        let mut prefix = format!("{path}:{line}  ");
+        if let Some(title) = &hit.title {
+            prefix.push_str(&sanitize(title));
+            prefix.push_str(" — ");
+        }
+        let fitted = truncate_to_width(&prefix, width, "…");
+        let prefix_width = display_width(&fitted);
+        let _ = grid.put_text(x, y, &fitted, base, width);
+        let original_width = display_width(&prefix);
+        if original_width > width {
+            return;
+        }
+        let mut remaining = width.saturating_sub(prefix_width);
+        let mut cursor = x.saturating_add(u16::try_from(prefix_width).unwrap_or(u16::MAX));
+        if remaining == 0 {
+            return;
+        }
+        let highlight_style = if selected {
+            focused(accent.with_modifiers(Modifiers {
+                underline: true,
+                ..Modifiers::NONE
+            }))
+        } else {
+            accent.with_modifiers(Modifiers {
+                bold: true,
+                underline: true,
+                ..Modifiers::NONE
+            })
+        };
+        for (text, highlighted) in snippet_segments(snippet) {
+            let sanitized = sanitize(&text);
+            if sanitized.is_empty() {
+                continue;
+            }
+            let full_width = display_width(&sanitized);
+            let fitted = truncate_to_width(&sanitized, remaining, "…");
+            let used = display_width(&fitted);
+            let style = if highlighted { highlight_style } else { base };
+            let _ = grid.put_text(cursor, y, &fitted, style, remaining);
+            remaining = remaining.saturating_sub(used);
+            cursor = cursor.saturating_add(u16::try_from(used).unwrap_or(u16::MAX));
+            if remaining == 0 || full_width > used {
+                break;
+            }
+        }
+    } else {
+        let mut label = path.into_owned();
+        if let Some(title) = &hit.title {
+            label.push_str("  ");
+            label.push_str(&sanitize(title));
+        }
+        let label = truncate_to_width(&label, width, "…");
+        let _ = grid.put_text(x, y, &label, base, width);
+    }
+}
+
+fn snippet_segments(snippet: &crate::state::search::SearchSnippetView) -> Vec<(String, bool)> {
+    let mut segments = Vec::new();
+    let mut start_byte = 0usize;
+    let mut current: Option<bool> = None;
+    let mut line = snippet.source_span.start().line();
+    let mut column = snippet.source_span.start().column();
+    for (index, character) in snippet.text.char_indices() {
+        let highlighted = snippet
+            .highlights
+            .iter()
+            .any(|span| source_position_in_span(line, column, *span));
+        if let Some(previous) = current
+            && previous != highlighted
+        {
+            segments.push((snippet.text[start_byte..index].to_owned(), previous));
+            start_byte = index;
+        }
+        current = Some(highlighted);
+        if character == '\n' {
+            line = line.saturating_add(1);
+            column = 1;
+        } else {
+            column = column.saturating_add(1);
+        }
+    }
+    if let Some(previous) = current
+        && start_byte < snippet.text.len()
+    {
+        segments.push((snippet.text[start_byte..].to_owned(), previous));
+    }
+    segments
+}
+
+fn source_position_in_span(line: u32, column: u32, span: SourceSpan) -> bool {
+    let start = span.start();
+    let end = span.end();
+    let after_start = line > start.line() || (line == start.line() && column >= start.column());
+    let before_end = line < end.line() || (line == end.line() && column < end.column());
+    after_start && before_end
+}
+
+fn index_task_label(task: &mdctrl_protocol::domain::index::IndexTask) -> String {
+    let kind = match task.kind {
+        mdctrl_protocol::domain::index::IndexTaskKind::Building => "building",
+        mdctrl_protocol::domain::index::IndexTaskKind::Updating => "updating",
+        mdctrl_protocol::domain::index::IndexTaskKind::Rebuilding => "rebuilding",
+    };
+    let total = task
+        .progress
+        .total
+        .map_or_else(|| "?".to_owned(), |total| total.to_string());
+    let phase = task
+        .progress
+        .phase
+        .as_ref()
+        .map(|phase| format!(" · {}", sanitize(phase)))
+        .unwrap_or_default();
+    format!(
+        "{kind} · job {} · {}/{total}{phase}",
+        task.job_id, task.progress.done
+    )
+}
+
 fn centered_overlay(size: (u16, u16)) -> Rect {
     let width = size.0.clamp(1, 64);
     let height = size.1.clamp(1, 18);
@@ -2939,18 +3670,25 @@ mod tests {
         DocumentLifecycle, DocumentLifecycleState, DocumentMetadata, DocumentOutline,
         DocumentState, DocumentSummary, OutlineNode,
     };
+    use mdctrl_protocol::domain::index::{
+        IndexCoverage, IndexJobResult, IndexState, IndexStatus, IndexTask, IndexTaskKind,
+        IndexTaskProgress, IndexUpdatedEvent,
+    };
+    use mdctrl_protocol::domain::search::{FindHit, SearchHit, SearchSnippet};
     use mdctrl_protocol::domain::view::{LineKind, Span, View, ViewLine, tokens};
     use mdctrl_protocol::domain::workspace::WorkspaceScanUpdatedEvent;
-    use mdctrl_protocol::runtime::Subscribed;
+    use mdctrl_protocol::runtime::{Accepted, JobProgress, Subscribed};
     use mdctrl_protocol::{
-        AnchorId, BlockId, DocumentFingerprint, DocumentRevision, ErrorInfo, IndexVersion,
-        PageInfo, Reply, SourcePosition, Value,
+        AnchorId, BlockId, DocumentFingerprint, DocumentRevision, ErrorCode, ErrorInfo,
+        IndexVersion, PageInfo, Reply, SourcePosition, Value, Warning,
     };
 
     use super::*;
     use crate::app::TuiOptions;
-    use crate::backend::{BackendReply, UiRequest, UiResponse};
-    use crate::input::Action;
+    use crate::backend::{
+        Backend, BackendError, BackendMessage, BackendReply, JobEvent, UiRequest, UiResponse,
+    };
+    use crate::input::{Action, TextInputEvent};
     use crate::testkit::{MemoryTerminal, ScriptedBackend};
     use crate::theme::{ColorChoice, ThemeName};
 
@@ -3102,6 +3840,108 @@ mod tests {
             summary: summary(path, Some("Title"), 2),
             frontmatter: BTreeMap::from([("owner".to_owned(), Value::String("team".to_owned()))]),
         })))
+    }
+
+    fn error(code: ErrorCode, message: &str) -> ErrorInfo {
+        ErrorInfo {
+            code,
+            message: message.to_owned(),
+            retryable: false,
+            details: None,
+            hint: None,
+        }
+    }
+
+    fn search_hit(
+        path: &str,
+        title: Option<&str>,
+        text: &str,
+        line: u32,
+        highlights: Vec<SourceSpan>,
+    ) -> SearchHit {
+        SearchHit {
+            path: path.parse().unwrap(),
+            title: title.map(str::to_owned),
+            score: 1.0,
+            snippet: SearchSnippet {
+                text: text.to_owned(),
+                source_span: source_span(line, 1, 12),
+                highlights,
+            },
+        }
+    }
+
+    fn search_query_response(hits: Vec<SearchHit>, truncated: bool, version: u64) -> UiResponse {
+        UiResponse::SearchQuery(BackendReply::from(Reply::success(SearchQueryReply {
+            hits,
+            page: PageInfo {
+                truncated,
+                total: None,
+            },
+            index_version: IndexVersion(version),
+        })))
+    }
+
+    fn index_status(
+        state: IndexState,
+        task: Option<IndexTask>,
+        version: u64,
+        documents: u64,
+    ) -> IndexStatus {
+        let updated_at = timestamp("2026-01-02T03:04:05.006Z");
+        IndexStatus {
+            state,
+            task,
+            index_version: IndexVersion(version),
+            documents,
+            updated_at: updated_at.clone(),
+            coverage: IndexCoverage {
+                complete: true,
+                failed_regions: Vec::new(),
+                updated_at,
+            },
+            last_error: None,
+        }
+    }
+
+    fn index_task(kind: IndexTaskKind, job_id: &str, done: u64, total: u64) -> IndexTask {
+        IndexTask {
+            kind,
+            job_id: JobId::new(job_id).unwrap(),
+            progress: IndexTaskProgress {
+                done,
+                total: Some(total),
+                phase: Some("scan".to_owned()),
+            },
+        }
+    }
+
+    fn index_task_view(job_id: &str, state: JobState, done: u64, total: u64) -> JobInfo {
+        JobInfo {
+            job_id: JobId::new(job_id).unwrap(),
+            primitive: IndexUpdatePrimitive::descriptor().id.clone(),
+            state,
+            progress: JobProgress {
+                done,
+                total: Some(total),
+                message: Some("working".to_owned()),
+            },
+            result: None,
+        }
+    }
+
+    fn index_status_response(status: IndexStatus) -> UiResponse {
+        UiResponse::IndexStatus(BackendReply::from(Reply::success(status)))
+    }
+
+    fn accepted_response(job_id: &str) -> UiResponse {
+        UiResponse::JobAccepted(BackendReply::from(Reply::success(Accepted {
+            job_id: JobId::new(job_id).unwrap(),
+        })))
+    }
+
+    fn job_info_response(info: JobInfo) -> UiResponse {
+        UiResponse::JobInfo(BackendReply::from(Reply::success(info)))
     }
 
     fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
@@ -3615,5 +4455,935 @@ mod tests {
         let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
         assert!(text.contains("\u{FFFD}"));
         assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn search_debounces_discards_stale_and_opens_at_first_highlight() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/original.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('中')))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('文')))
+            .unwrap();
+        assert!(event_loop.backend.sent.is_empty());
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        assert_eq!(event_loop.backend.sent.len(), 1);
+        match &event_loop.backend.sent[0] {
+            UiRequest::SearchQuery { request } => {
+                assert_eq!(request.query, "中文");
+                assert_eq!(request.path, None);
+                assert_eq!(request.page.offset, 0);
+                assert_eq!(request.page.limit, SEARCH_PAGE_SIZE);
+            }
+            other => panic!("expected a search query, got {other:?}"),
+        }
+
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('x')))
+            .unwrap();
+        assert_eq!(event_loop.backend.cancelled, vec![request_id(1)]);
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/stale.md",
+                    None,
+                    "stale",
+                    1,
+                    vec![source_span(1, 1, 2)],
+                )],
+                false,
+                1,
+            ),
+        );
+        assert!(event_loop.state.search.as_ref().unwrap().hits.is_empty());
+
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        match &event_loop.backend.sent[1] {
+            UiRequest::SearchQuery { request } => assert_eq!(request.query, "中文x"),
+            other => panic!("expected a second search query, got {other:?}"),
+        }
+        let highlighted = source_span(6, 2, 5);
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/hit.md",
+                    Some("Hit\u{1b}"),
+                    "safe\u{1b}[31m",
+                    5,
+                    vec![highlighted, source_span(5, 1, 2)],
+                )],
+                true,
+                7,
+            ),
+        );
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(session.index_version, Some(IndexVersion(7)));
+        assert_eq!(
+            session.selected_hit().unwrap().jump_span(),
+            Some(highlighted)
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("index v7"));
+        assert!(text.contains("truncated"));
+        assert!(text.contains("safe\u{FFFD}"));
+        assert!(!text.contains('\u{1b}'));
+
+        event_loop.dispatch_action(Action::SearchConfirm).unwrap();
+        assert_eq!(event_loop.state.mode, InputMode::Normal);
+        assert_eq!(
+            event_loop.state.path.as_ref().unwrap().as_ref(),
+            "docs/hit.md"
+        );
+        assert!(event_loop.state.search.is_some());
+        assert!(event_loop.state.navigation.can_go_back());
+        let target: DocumentPath = "docs/hit.md".parse().unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::Subscribe { scopes, .. })
+                if scopes == &[EventScope::Document(target.clone())]
+        ));
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Document(target), "s-doc"),
+        );
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                assert_eq!(request.source_span, Some(highlighted));
+                assert_eq!(request.viewport.start_line, 0);
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_find_opens_start_and_unavailable_retries_after_index_ready() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FileName))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('f')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        match &event_loop.backend.sent[0] {
+            UiRequest::SearchFind { request } => {
+                assert_eq!(request.pattern, "f");
+                assert_eq!(request.page.offset, 0);
+            }
+            other => panic!("expected a find request, got {other:?}"),
+        }
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::SearchFind(BackendReply::from(Reply::success(SearchFindReply {
+                hits: vec![FindHit {
+                    path: "docs/f.md".parse().unwrap(),
+                    title: Some("F".to_owned()),
+                    score: None,
+                }],
+                page: PageInfo {
+                    truncated: false,
+                    total: Some(1),
+                },
+                index_version: IndexVersion(2),
+            }))),
+        );
+        event_loop.dispatch_action(Action::SearchConfirm).unwrap();
+        let target: DocumentPath = "docs/f.md".parse().unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Document(target), "s-find"),
+        );
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                assert_eq!(request.source_span, None);
+                assert_eq!(request.viewport.start_line, 0);
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        }
+
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/keep.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::SearchQuery(BackendReply::from(Reply::failure(error(
+                index::errors::UNAVAILABLE,
+                "no usable index",
+            )))),
+        );
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert!(session.retry_on_index);
+        assert!(session.hits.is_empty());
+        assert_eq!(
+            event_loop.state.path.as_ref().unwrap().as_ref(),
+            "docs/keep.md"
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("Index unavailable"));
+        assert!(!text.contains("No results"));
+
+        event_loop.send_index_status();
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::IndexStatus)
+        ));
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            index_status_response(index_status(IndexState::Ready, None, 2, 3)),
+        );
+        assert_eq!(event_loop.backend.sent.len(), 3);
+        match &event_loop.backend.sent[2] {
+            UiRequest::SearchQuery { request } => assert_eq!(request.query, "q"),
+            other => panic!("expected a retried query, got {other:?}"),
+        }
+        event_loop.handle_response(
+            request_id(3),
+            None,
+            search_query_response(
+                vec![search_hit("docs/retry.md", None, "retry", 2, vec![])],
+                false,
+                2,
+            ),
+        );
+        assert!(!event_loop.state.search.as_ref().unwrap().retry_on_index);
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        event_loop.dispatch_action(Action::SearchConfirm).unwrap();
+        let target: DocumentPath = "docs/retry.md".parse().unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Document(target), "s-retry"),
+        );
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                assert_eq!(request.source_span, None);
+                assert_eq!(request.viewport.start_line, 0);
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_pinyin_warning_keeps_results_and_pagination_uses_offsets() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/keep.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('中')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        let warning = Warning {
+            code: index::warnings::PINYIN_UNSUPPORTED,
+            message: "pinyin unsupported".to_owned(),
+            details: None,
+        };
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::SearchQuery(BackendReply::from(
+                Reply::success(SearchQueryReply {
+                    hits: vec![
+                        search_hit("docs/a.md", None, "一", 1, vec![source_span(1, 1, 2)]),
+                        search_hit("docs/b.md", None, "二", 2, vec![source_span(2, 1, 2)]),
+                    ],
+                    page: PageInfo {
+                        truncated: true,
+                        total: Some(4),
+                    },
+                    index_version: IndexVersion(3),
+                })
+                .with_warnings(vec![warning]),
+            )),
+        );
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert_eq!(session.hits.len(), 2);
+        assert!(session.error.is_none());
+        assert!(
+            event_loop
+                .state
+                .warnings
+                .iter()
+                .any(|warning| warning.code == index::warnings::PINYIN_UNSUPPORTED)
+        );
+
+        event_loop
+            .dispatch_action(Action::SearchPage { delta: 1 })
+            .unwrap();
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        match &event_loop.backend.sent[1] {
+            UiRequest::SearchQuery { request } => {
+                assert_eq!(request.page.offset, 2);
+                assert_eq!(request.page.limit, SEARCH_PAGE_SIZE);
+            }
+            other => panic!("expected next page request, got {other:?}"),
+        }
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/c.md",
+                    None,
+                    "三",
+                    3,
+                    vec![source_span(3, 1, 2)],
+                )],
+                false,
+                3,
+            ),
+        );
+        event_loop
+            .dispatch_action(Action::SearchPage { delta: -1 })
+            .unwrap();
+        match &event_loop.backend.sent[2] {
+            UiRequest::SearchQuery { request } => assert_eq!(request.page.offset, 0),
+            other => panic!("expected previous page request, got {other:?}"),
+        }
+        event_loop.dispatch_action(Action::SearchCancel).unwrap();
+        assert_eq!(event_loop.state.mode, InputMode::Normal);
+        assert!(event_loop.state.search.is_none());
+        assert_eq!(
+            event_loop.state.path.as_ref().unwrap().as_ref(),
+            "docs/keep.md"
+        );
+        assert!(event_loop.backend.cancelled.contains(&request_id(3)));
+    }
+
+    #[test]
+    fn index_panel_auto_build_has_no_cancel_and_manual_job_runs_to_terminal() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::IndexStatus)
+        ));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            index_status_response(index_status(
+                IndexState::Missing,
+                Some(index_task(IndexTaskKind::Building, "auto-1", 2, 10)),
+                0,
+                0,
+            )),
+        );
+        assert!(event_loop.state.index.cancelable_job().is_none());
+        assert!(event_loop.state.index.manual_jobs.is_empty());
+        assert!(
+            event_loop
+                .state
+                .index
+                .active_task()
+                .is_some_and(|task| task.job_id.as_ref() == "auto-1")
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("State: missing"));
+        assert!(text.contains("building"));
+        assert!(text.contains("auto-1"));
+        assert!(text.contains("2/10"));
+        assert!(!text.to_lowercase().contains("cancel"));
+        event_loop.dispatch_action(Action::IndexCancelJob).unwrap();
+        assert!(
+            !event_loop
+                .backend
+                .sent
+                .iter()
+                .any(|request| matches!(request, UiRequest::JobCancel { .. }))
+        );
+
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        let update_key = match &event_loop.backend.sent[1] {
+            UiRequest::IndexUpdate {
+                paths,
+                idempotency_key,
+            } => {
+                assert!(paths.is_none());
+                assert_eq!(idempotency_key, "tui-update-1");
+                idempotency_key.clone()
+            }
+            other => panic!("expected an index update request, got {other:?}"),
+        };
+        event_loop.handle_response(request_id(2), None, accepted_response("man-1"));
+        let job_id = JobId::new("man-1").unwrap();
+        assert!(event_loop.state.index.manual_jobs.contains_key(&job_id));
+        assert!(event_loop.state.index.cancelable_job().is_some());
+        assert!(!update_key.is_empty());
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::Subscribe { scopes, .. })
+                if scopes == &[EventScope::Job(job_id.clone())]
+        ));
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Job(job_id.clone()), "s-job"),
+        );
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::JobStatus { job_id: queried }) if queried == &job_id
+        ));
+        let status_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(status_id),
+            None,
+            job_info_response(index_task_view("man-1", JobState::Running, 1, 3)),
+        );
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Running
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("cancel manual job man-1"));
+
+        let coverage = event_loop
+            .state
+            .index
+            .status
+            .as_ref()
+            .unwrap()
+            .coverage
+            .clone();
+        let result = IndexJobResult {
+            state: IndexState::Ready,
+            index_version: IndexVersion(5),
+            updated: 2,
+            skipped: 1,
+            errors: 0,
+            coverage,
+        };
+        let mut completed = index_task_view("man-1", JobState::Succeeded, 3, 3);
+        completed.result = Some(mdctrl_protocol::codec::encode_value(&result).unwrap());
+        let before_terminal = event_loop.backend.sent.len();
+        event_loop.handle_event(BackendEvent::Job(JobEvent::Completed(completed)));
+        let added = &event_loop.backend.sent[before_terminal..];
+        assert!(added.iter().any(|request| matches!(
+            request,
+            UiRequest::Unsubscribe { subscription_id }
+                if *subscription_id == SubscriptionId::new("s-job").unwrap()
+        )));
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::IndexStatus))
+        );
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Succeeded
+        );
+        assert!(event_loop.state.index.cancelable_job().is_none());
+        assert!(event_loop.state.index.last_result.is_some());
+        event_loop.handle_event(BackendEvent::Job(JobEvent::Progress(index_task_view(
+            "man-1",
+            JobState::Running,
+            9,
+            10,
+        ))));
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Succeeded
+        );
+        let status_request = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(status_request),
+            None,
+            index_status_response(index_status(IndexState::Ready, None, 5, 10)),
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("State: ready"));
+        assert!(text.contains("Version 5"));
+        assert!(text.contains("Documents 10"));
+        assert!(!text.contains("cancel manual job"));
+    }
+
+    #[test]
+    fn index_resync_queries_manual_jobs_only_and_clears_missing_ones() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            index_status_response(index_status(
+                IndexState::Stale,
+                Some(index_task(IndexTaskKind::Rebuilding, "auto-1", 1, 4)),
+                2,
+                1,
+            )),
+        );
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        event_loop.handle_response(request_id(2), None, accepted_response("man-1"));
+        let job_id = JobId::new("man-1").unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Job(job_id.clone()), "s-resync"),
+        );
+        let status_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(status_id),
+            None,
+            job_info_response(index_task_view("man-1", JobState::Running, 1, 2)),
+        );
+        let before = event_loop.backend.sent.len();
+        event_loop.handle_event(BackendEvent::ResyncRequired {
+            scopes: vec![
+                EventScope::Job(JobId::new("auto-1").unwrap()),
+                EventScope::Job(job_id.clone()),
+            ],
+        });
+        let added = &event_loop.backend.sent[before..];
+        match added.first() {
+            Some(UiRequest::JobStatus { job_id: queried }) => assert_eq!(queried, &job_id),
+            other => panic!("expected a job status request, got {other:?}"),
+        }
+        assert_eq!(
+            added
+                .iter()
+                .filter(|request| matches!(request, UiRequest::JobStatus { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !added
+                .iter()
+                .any(|request| matches!(request, UiRequest::JobStatus { job_id } if job_id.as_ref() == "auto-1"))
+        );
+        assert!(
+            event_loop
+                .state
+                .index
+                .active_task()
+                .is_some_and(|task| task.job_id.as_ref() == "auto-1")
+        );
+        let resync_status_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(before + 1),
+            None,
+            UiResponse::JobInfo(BackendReply::from(Reply::failure(error(
+                mdctrl_protocol::runtime::errors::JOB_NOT_FOUND,
+                "job unknown",
+            )))),
+        );
+        assert!(!event_loop.state.index.manual_jobs.contains_key(&job_id));
+        assert!(!event_loop.accepted_jobs.contains(&job_id));
+        assert_eq!(event_loop.backend.sent.len(), resync_status_id + 1);
+    }
+
+    #[derive(Default)]
+    struct TimeoutOnceBackend {
+        inner: ScriptedBackend,
+        fail_next: bool,
+        attempted_keys: Vec<String>,
+    }
+
+    impl Backend for TimeoutOnceBackend {
+        fn send(&mut self, request: UiRequest) -> Result<RequestId, BackendError> {
+            match &request {
+                UiRequest::IndexUpdate {
+                    idempotency_key, ..
+                }
+                | UiRequest::IndexRebuild { idempotency_key } => {
+                    self.attempted_keys.push(idempotency_key.clone());
+                }
+                _ => {}
+            }
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(BackendError::Protocol(error(
+                    mdctrl_protocol::runtime::errors::TIMEOUT,
+                    "local wait timed out",
+                )));
+            }
+            self.inner.send(request)
+        }
+
+        fn poll(&mut self, timeout: Duration) -> Result<Option<BackendMessage>, BackendError> {
+            self.inner.poll(timeout)
+        }
+
+        fn cancel(&mut self, id: RequestId) -> Result<(), BackendError> {
+            self.inner.cancel(id)
+        }
+
+        fn close(&mut self) -> Result<(), BackendError> {
+            self.inner.close()
+        }
+    }
+
+    #[test]
+    fn index_local_timeout_retries_once_with_same_key() {
+        let mut backend = TimeoutOnceBackend {
+            fail_next: true,
+            ..TimeoutOnceBackend::default()
+        };
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        assert_eq!(event_loop.backend.attempted_keys.len(), 2);
+        assert_eq!(
+            event_loop.backend.attempted_keys[0],
+            event_loop.backend.attempted_keys[1]
+        );
+        let key = event_loop.backend.attempted_keys[0].clone();
+        assert_eq!(event_loop.backend.inner.sent.len(), 1);
+        match &event_loop.backend.inner.sent[0] {
+            UiRequest::IndexUpdate {
+                idempotency_key, ..
+            } => assert_eq!(idempotency_key, &key),
+            other => panic!("expected an index update, got {other:?}"),
+        }
+        event_loop.handle_response(request_id(1), None, accepted_response("man-1"));
+        assert_eq!(event_loop.state.index.manual_jobs.len(), 1);
+        assert_eq!(event_loop.backend.inner.sent.len(), 2);
+    }
+
+    #[test]
+    fn index_rebuild_confirms_and_failure_keeps_old_results() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit("docs/old.md", None, "old", 1, vec![])],
+                false,
+                1,
+            ),
+        );
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            index_status_response(index_status(IndexState::Ready, None, 1, 1)),
+        );
+        event_loop
+            .dispatch_action(Action::IndexRebuildRequest)
+            .unwrap();
+        assert_eq!(
+            event_loop.state.mode,
+            InputMode::Confirm(ConfirmKind::RebuildIndex)
+        );
+        let before_cancel = event_loop.backend.sent.len();
+        event_loop.dispatch_action(Action::Confirm(false)).unwrap();
+        assert_eq!(event_loop.backend.sent.len(), before_cancel);
+        assert_eq!(event_loop.state.mode, InputMode::IndexPanel);
+        event_loop
+            .dispatch_action(Action::IndexRebuildRequest)
+            .unwrap();
+        event_loop.dispatch_action(Action::Confirm(true)).unwrap();
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::IndexRebuild { idempotency_key }) => {
+                assert_eq!(idempotency_key, "tui-rebuild-1");
+            }
+            other => panic!("expected a rebuild request, got {other:?}"),
+        }
+        let accepted_id = event_loop.backend.sent.len();
+        event_loop.handle_response(request_id(accepted_id), None, accepted_response("man-r"));
+        let job_id = JobId::new("man-r").unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Job(job_id.clone()), "s-r"),
+        );
+        let before_fail = event_loop.backend.sent.len();
+        event_loop.handle_event(BackendEvent::Job(JobEvent::Failed(index_task_view(
+            "man-r",
+            JobState::Failed,
+            1,
+            2,
+        ))));
+        let added = &event_loop.backend.sent[before_fail..];
+        assert!(
+            !added
+                .iter()
+                .any(|request| matches!(request, UiRequest::SearchQuery { .. }))
+        );
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::IndexStatus))
+        );
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Failed
+        );
+        assert!(event_loop.state.index.last_result.is_none());
+        event_loop.handle_event(BackendEvent::IndexFailed(
+            mdctrl_protocol::domain::index::IndexFailedEvent {
+                job_id: Some(job_id),
+                error: error(index::errors::FAILED, "rebuild failed"),
+            },
+        ));
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        assert!(
+            event_loop
+                .state
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("index.failed"))
+        );
+    }
+
+    #[test]
+    fn index_busy_reports_existing_task_and_has_no_cancel_entry() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            index_status_response(index_status(
+                IndexState::Missing,
+                Some(index_task(IndexTaskKind::Building, "auto-1", 1, 5)),
+                0,
+                0,
+            )),
+        );
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            UiResponse::JobAccepted(BackendReply::from(Reply::failure(error(
+                index::errors::BUSY,
+                "another task is running",
+            )))),
+        );
+        assert!(event_loop.state.index.manual_jobs.is_empty());
+        assert_eq!(
+            event_loop.state.index.error.as_ref().unwrap().code,
+            index::errors::BUSY
+        );
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::IndexStatus)
+        ));
+        event_loop.handle_response(
+            request_id(3),
+            None,
+            index_status_response(index_status(
+                IndexState::Stale,
+                Some(index_task(IndexTaskKind::Updating, "auto-9", 3, 4)),
+                1,
+                2,
+            )),
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("updating"));
+        assert!(text.contains("auto-9"));
+        assert!(!text.to_lowercase().contains("cancel"));
+        event_loop.dispatch_action(Action::IndexCancelJob).unwrap();
+        assert!(
+            !event_loop
+                .backend
+                .sent
+                .iter()
+                .any(|request| matches!(request, UiRequest::JobCancel { .. }))
+        );
+    }
+
+    #[test]
+    fn index_updated_discards_old_search_results_and_requeries() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit("docs/a.md", None, "old", 1, vec![])],
+                false,
+                1,
+            ),
+        );
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        let coverage = event_loop.state.index.status.as_ref().map_or_else(
+            || IndexCoverage {
+                complete: true,
+                failed_regions: Vec::new(),
+                updated_at: timestamp("2026-01-02T03:04:05.006Z"),
+            },
+            |status| status.coverage.clone(),
+        );
+        event_loop.handle_event(BackendEvent::IndexUpdated(IndexUpdatedEvent {
+            index_version: IndexVersion(2),
+            state: IndexState::Ready,
+            coverage,
+            updated_at: timestamp("2026-01-02T03:04:05.006Z"),
+        }));
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert!(session.hits.is_empty());
+        assert!(session.index_version.is_none());
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::SearchQuery { request }) => {
+                assert_eq!(request.query, "q");
+                assert_eq!(request.page.offset, 0);
+            }
+            other => panic!("expected a requery after index.updated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_snippet_segments_map_source_columns_and_line_breaks() {
+        let snippet = crate::state::search::SearchSnippetView {
+            text: "ab\ncd".to_owned(),
+            source_span: source_span(2, 1, 4),
+            highlights: vec![source_span(2, 2, 3), source_span(3, 1, 2)],
+        };
+        let segments = snippet_segments(&snippet);
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "a" && !*highlighted)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "b" && *highlighted)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "c" && *highlighted)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "d" && !*highlighted)
+        );
+        assert!(source_position_in_span(2, 2, source_span(2, 2, 3)));
+        assert!(!source_position_in_span(2, 3, source_span(2, 2, 3)));
+    }
+
+    #[test]
+    fn index_request_in_progress_retries_same_key_after_delay() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        let key = match &event_loop.backend.sent[0] {
+            UiRequest::IndexUpdate {
+                idempotency_key, ..
+            } => idempotency_key.clone(),
+            other => panic!("expected an index update, got {other:?}"),
+        };
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::JobAccepted(BackendReply::from(Reply::failure(error(
+                mdctrl_protocol::runtime::errors::REQUEST_IN_PROGRESS,
+                "request still running",
+            )))),
+        );
+        assert!(event_loop.index_retry.is_some());
+        assert!(event_loop.state.index.manual_jobs.is_empty());
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(1_100));
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        match &event_loop.backend.sent[1] {
+            UiRequest::IndexUpdate {
+                idempotency_key, ..
+            } => assert_eq!(idempotency_key, &key),
+            other => panic!("expected a retried index update, got {other:?}"),
+        }
+        event_loop.handle_response(request_id(2), None, accepted_response("man-2"));
+        assert_eq!(event_loop.state.index.manual_jobs.len(), 1);
     }
 }

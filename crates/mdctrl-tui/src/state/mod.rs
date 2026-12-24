@@ -1,26 +1,25 @@
 //! View state. The interface owns focus, modes, selection, and cached views.
 
 pub(crate) mod context;
+pub(crate) mod index;
 pub(crate) mod navigation;
+pub(crate) mod search;
 pub(crate) mod tree;
 
-use std::collections::BTreeMap;
 use std::time::Instant;
 
-use mdctrl_protocol::domain::index::IndexStatus;
 use mdctrl_protocol::domain::view::View;
 use mdctrl_protocol::domain::workspace::WorkspaceStatus;
 use mdctrl_protocol::runtime::JobInfo;
-use mdctrl_protocol::{
-    DocumentPath, ErrorInfo, JobId, SubscriptionId, ViewGeneration, Viewport, Warning,
-};
-
-use context::ContextState;
-pub(crate) use navigation::Location;
-use navigation::NavigationStack;
-use tree::FileTreeState;
+use mdctrl_protocol::{DocumentPath, ErrorInfo, SubscriptionId, ViewGeneration, Viewport, Warning};
 
 use crate::input::{InputMode, TextInput};
+use context::ContextState;
+pub(crate) use index::IndexPanelState;
+pub(crate) use navigation::Location;
+use navigation::NavigationStack;
+pub(crate) use search::SearchSession;
+use tree::FileTreeState;
 
 /// Pane that can hold the focus.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -230,23 +229,22 @@ pub(crate) struct ViewSession {
     pub focus: PaneId,
     pub context_tab: ContextTab,
     pub search_input: TextInput,
+    pub search: Option<SearchSession>,
     pub path: Option<DocumentPath>,
     pub document: Option<DocumentViewState>,
     pub dirty: DirtyFlags,
     pub subscriptions: Vec<SubscriptionId>,
     pub workspace_status: Option<WorkspaceStatus>,
-    pub index_status: Option<IndexStatus>,
+    pub index: IndexPanelState,
     pub tree: FileTreeState,
     pub context: ContextState,
     pub navigation: NavigationStack,
     pub warnings: Vec<Warning>,
     pub status_message: Option<String>,
     pub toasts: Vec<Toast>,
-    pub manual_jobs: BTreeMap<JobId, JobInfo>,
     pub scroll_offset: usize,
     pub tree_scroll: usize,
     pub context_scroll: usize,
-    pub search_selection: usize,
     pub generation_counter: u64,
     overlay_stack: Vec<(InputMode, PaneId)>,
 }
@@ -258,23 +256,22 @@ impl ViewSession {
             focus,
             context_tab,
             search_input: TextInput::default(),
+            search: None,
             path: None,
             document: None,
             dirty: DirtyFlags::ALL,
             subscriptions: Vec::new(),
             workspace_status: None,
-            index_status: None,
+            index: IndexPanelState::default(),
             tree: FileTreeState::default(),
             context: ContextState::default(),
             navigation: NavigationStack::default(),
             warnings: Vec::new(),
             status_message: None,
             toasts: Vec::new(),
-            manual_jobs: BTreeMap::new(),
             scroll_offset: 0,
             tree_scroll: 0,
             context_scroll: 0,
-            search_selection: 0,
             generation_counter: 0,
             overlay_stack: Vec::new(),
         }
@@ -340,9 +337,7 @@ impl ViewSession {
     }
 
     pub(crate) fn active_manual_job(&self) -> Option<&JobInfo> {
-        self.manual_jobs
-            .values()
-            .find(|job| !job.state.is_terminal() && job.primitive.as_ref().starts_with("index."))
+        self.index.cancelable_job()
     }
 
     pub(crate) fn set_status(&mut self, message: impl Into<String>) {
