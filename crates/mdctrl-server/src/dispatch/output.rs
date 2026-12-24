@@ -79,7 +79,7 @@ pub(crate) enum Found {
 
 /// Who asked, as far as services need to know.
 #[derive(Clone, Debug)]
-#[expect(dead_code, reason = "read by views, SV-06")]
+#[expect(dead_code, reason = "read by index jobs, SV-15")]
 pub(crate) struct RequestScope {
     pub session_id: SessionId,
     pub request_id: RequestId,

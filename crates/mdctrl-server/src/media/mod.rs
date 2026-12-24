@@ -6,10 +6,6 @@
 use mdctrl_render::{DocModel, MediaMetric, MediaMetrics};
 
 /// Marks every media node as not displayable, so the layout uses its default text.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the view service, SV-06")
-)]
 pub(crate) fn placeholder_metrics(model: &DocModel) -> MediaMetrics {
     let entries = model.media.iter().map(|node| {
         let metric = MediaMetric {

@@ -300,7 +300,7 @@ pub(crate) enum Found {
 }
 ```
 
-查询处理器不修改状态。需要读取或模型时，它把内部命令 `workspace.demand` 放入 `FollowUpQueue`，由该命令提升优先级、安排读取，路径已经稳定时立即发出 `PathReady`。队列溢出时该命令可能被丢弃，请求按截止时间超时，由 client 重试。清单快照 `WorkspaceSnapshot` 由 SV-06 加入。
+查询处理器不修改状态。需要读取或模型时，它把内部命令 `workspace.demand` 放入 `FollowUpQueue`，由该命令提升优先级、安排读取，路径已经稳定时立即发出 `PathReady`。队列溢出时该命令可能被丢弃，请求按截止时间超时，由 client 重试。
 
 没有文档时，`Missing` 返回 `document.not_found`，`Unknown` 返回 `document.state_unknown`，`Rejected` 返回 `path.rejected`。请求中的未知路径读到 `Unknown` 时不建立清单条目。
 
@@ -312,8 +312,8 @@ pub(crate) enum Found {
 4. 路径稳定后检查状态：`Deleted` 返回 `document.not_found`，`Unreadable` 返回 `document.unreadable`，`Unknown` 返回 `document.state_unknown`。
 5. 带 `version` 时只比较指纹，不同则返回 `document.version_mismatch`，详情为已发布的完整版本。
 6. 模型已被淘汰时重新读取并解析。读到的内容已经变化，就按 ① 处理为新目标并继续等待。
-7. 把模型、清单快照和索引句柄交给查询线程，生成 View。
-8. 成功后调度 `history.observe_view`，更新最近观察时间。处理器本身不修改任何状态。
+7. 把模型和清单快照交给查询线程，生成 View。索引句柄由 SV-13 加入。
+8. 成功后调度 `history.observe_view`，更新最近观察时间。处理器本身不修改任何状态。该命令由 SV-07 随历史存储加入，在此之前查看文档不更新观察时间。
 
 等待受请求截止时间约束，到期返回 `runtime.timeout`，解析继续进行，完成后下次请求直接命中。文件持续变化时请求可能一直等到超时，client 收到 `document.changed` 后重试即可。
 

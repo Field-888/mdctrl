@@ -771,6 +771,68 @@ fn wait_for_scan(client: &mut EmbeddedClient) {
     });
 }
 
+/// The completion criterion of SV-06, as far as it does not need the terminal.
+#[test]
+fn a_client_scrolls_and_jumps_at_every_width() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    let plan = include_str!("../../../../docs/devPlan.md");
+    prepared.directory.write("docs/devPlan.md", plan);
+    let options = prepared.options(StartupMode::Full);
+    let started = start_with(&prepared.host, &options, catalog(), build_services);
+    let (handle, mut client, _) = connect(started);
+    let path = DocumentPath::new("docs/devPlan.md").unwrap();
+    let request = DocumentOutlineRequest { path: path.clone() };
+    let outline = ask::<DocumentOutlinePrimitive>(&mut client, request);
+    let outline = outline.into_data().unwrap();
+    assert!(outline.nodes.len() > 5);
+    for width in [120, 80, 60, 40] {
+        let mut view = |start_line, height, source_span| {
+            let request = DocumentViewRequest {
+                path: path.clone(),
+                viewport: Viewport {
+                    start_line,
+                    height,
+                    width,
+                },
+                version: Some(outline.version.clone()),
+                theme_mode: None,
+                source_position: None,
+                source_span,
+            };
+            let reply = ask::<DocumentViewPrimitive>(&mut client, request);
+            reply.into_data().unwrap()
+        };
+        let mut pages = Vec::new();
+        loop {
+            let start = u32::try_from(pages.len()).unwrap();
+            let page = view(start, 24, None);
+            assert_eq!(page.viewport.start_line, start);
+            assert!(page.lines.iter().all(|line| line.display_width <= width));
+            pages.extend(page.lines);
+            if pages.len() == page.total_lines as usize {
+                break;
+            }
+        }
+        // Scrolling line by line shows the same lines as whole pages.
+        let limit = u32::try_from(pages.len()).unwrap().min(60);
+        for start in 0..limit {
+            let window = view(start, 24, None).lines;
+            assert_eq!(window[..], pages[start as usize..][..window.len()]);
+        }
+        for node in &outline.nodes {
+            let target = view(0, 24, Some(node.source_span));
+            let mut shown = target.lines.iter();
+            assert!(
+                shown.any(|line| Some(&line.block_id) == node.block_id.as_ref()),
+                "{} at {width}",
+                node.title
+            );
+        }
+    }
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
 /// D-20 on the boundaries of W-08 to W-10 and W-22.
 #[test]
 fn a_client_reads_the_list_page_by_page() {

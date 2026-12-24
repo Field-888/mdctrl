@@ -2,11 +2,12 @@
 
 use mdctrl_core::{self as core, ErrorReport};
 use mdctrl_protocol::domain::document as wire;
-use mdctrl_protocol::{BlockId, DocumentVersion, SourceSpan};
+use mdctrl_protocol::{DocumentVersion, SourceSpan};
 use mdctrl_render::DocModel;
 
 use crate::assembly::DocumentChanged;
 use crate::dispatch::internal;
+use crate::view::block_id;
 
 /// Unknown sizes and times are left out, never replaced by zero.
 pub(super) fn summary(document: &core::Document) -> wire::DocumentSummary {
@@ -63,7 +64,7 @@ pub(super) fn outline(
             level: node.level,
             title: node.title.clone(),
             anchor: node.anchor.clone(),
-            block_id: Some(BlockId::new(format!("b{}", node.block_id.0)).map_err(internal)?),
+            block_id: Some(block_id(node.block_id)?),
             source_span: SourceSpan::new(start, end).map_err(internal)?,
         })
     };

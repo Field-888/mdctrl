@@ -48,6 +48,8 @@ flowchart LR
 ```rust
 pub(crate) struct ViewInputs {
     pub document: Arc<PublishedDocument>,
+    /// Version of the document that `model` belongs to.
+    pub version: DocumentVersion,
     pub model: Arc<DocModel>,
     pub viewport: Viewport,
     pub locate: Option<Locate>,
@@ -59,12 +61,10 @@ pub(crate) enum Locate {
     Span(SourceSpan),
 }
 
-/// Everything here is optional evidence except the snapshot.
 pub(crate) struct LinkContext {
-    pub snapshot: Arc<WorkspaceSnapshot>,
-    pub resources: Arc<dyn ResourceProbe>,
-    /// Read through `try_read`, so a switch never blocks the view.
-    pub index: Option<IndexHandle>,
+    pub snapshot: WorkspaceSnapshot,
+    /// Looks up files that the snapshot does not contain.
+    pub workspace: Arc<WorkspaceHandle>,
 }
 
 impl ViewAssembler {
@@ -75,6 +75,8 @@ impl ViewAssembler {
     ) -> Result<View, ErrorReport>;
 }
 ```
+
+SV-13 在 `LinkContext` 中加入可选的索引句柄，用 `try_read` 读取，切换索引时不阻塞 View。
 
 `assemble` 在查询线程上执行，输入全部不可变。长期签名中的 `&IndexReader` 变为可选，`&HealthFindings` 在 MVP1 中不存在。MVP2 接入健康检查时，在 `ViewInputs` 增加一个诊断列表即可。
 
@@ -123,15 +125,11 @@ impl ViewAssembler {
 有定位参数时先求目标布局行：
 
 ```rust
-pub(crate) fn target_line(
-    layout: &DocLayout,
-    source: &SourceMap,
-    locate: &Locate,
-) -> Option<u32>;
+fn target_line(layout: &DocLayout, source: &SourceMap, locate: Locate) -> Option<u32>;
 ```
 
-1. 位置用 `line_for_source` 查找。区间先用起点查找，失败再用 `lines_for_source` 取第一行。
-2. 仍没有结果时，说明位置在 frontmatter、链接引用定义或空行中，取该位置之后第一条有源码区间的布局行。
+1. 先按片段的 `source_span` 查找包含该位置的行。区间的起点落在不显示的标记上时，例如链接的 `[`，取第一条与区间相交的行。仍没有时用 `line_for_source`，区间再用 `lines_for_source` 取第一行。布局行的区间是全部片段的并集，表格单元格折行后，首行的区间也包含后面各行的文字；`lines_for_source` 只精确到源码行。因此片段优先，窄终端下才不会偏离目标。
+2. 仍没有结果时，说明位置在 frontmatter、链接引用定义或空行中，取源码位置在它之后且最靠近它的布局行。脚注显示在文末，不能按布局顺序取第一条。
 3. 之后也没有布局行，取最后一条布局行。
 4. 文档没有任何布局行时返回 `None`，View 为 `start_line = 0`、`total_lines = 0` 和空行列表。
 5. 位置超出当前源码的行列范围时忽略定位，使用请求的 `start_line`。
@@ -174,7 +172,11 @@ View 中的 `Span` 按 render 的切分规则与源码对应：区间在同一�
 
 没有证据判断跨文档锚点时，链接保持 `Document` 并保留锚点，不标为断链。client 跳转时会请求目标大纲，找不到锚点再提示并从头打开。索引可用后，同一链接会得到确定的分类。
 
-扫描尚未完成时，清单中没有的目标再用文件元数据确认一次，避免把还没扫到的文档显示成断链。
+扫描尚未完成时，清单中没有的目标再用文件元数据确认一次，规则与打开文档相同，避免把还没扫到的文档显示成断链。
+
+`.md` 与 `.markdown` 文件不在清单中时，例如被忽略规则排除，按断链处理。它们不能作为文档打开，显示为资源会误导读者。
+
+render 不给图片的降级文本附加图片自身的链接，因此 View 中只有 `[文字](图片)` 形式的链接会指向图片。外层带链接的图片使用外层链接。
 
 ## 6 媒体与诊断
 

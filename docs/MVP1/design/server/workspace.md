@@ -41,7 +41,7 @@ src/workspace/
   fs.rs           Fs trait 与标准实现
   path.rs         WorkspaceHandle、ResolvedPath、边界校验、缺失确认
   read.rs         受控读取
-  link_target.rs  链接目标解析，供 view 与 index 共用（SV-06）
+  link_target.rs  链接目标解析，供 view 与 index 共用
   rules.rs        include、exclude、硬排除与遍历过滤
   git_rules.rs    Git 忽略规则的读取与匹配
   scan.rs         扫描线程上的枚举与缺失说明
@@ -426,7 +426,7 @@ impl WorkspaceHandle {
 
 硬链接数为 0 表示查到的文件刚被删除或替换，例如编辑器用改名覆盖保存，它不是别名。此时按路径最多查看 3 次；仍为 0 时，请求返回 `document.state_unknown`，扫描把该路径记为 `read_failed` 的未覆盖区域。
 
-文档读取与资源探测都要[核验文件身份和别名](../../../crates/mdctrl-server/workspace.md#实现验证)。按已打开的句柄检查文件身份和硬链接数，不能仅靠规范化路径判定。若存在多个硬链接，只有能确认全部别名均在允许范围内时才按各自路径处理。发现指向内部文件的别名或无法确认边界时返回 `path.rejected`，扫描跳过该项，资源探测不把它当作有效目标。
+文档读取与资源探测都要[核验文件身份和别名](../../../crates/mdctrl-server/workspace.md#实现验证)。读取时按已打开的句柄检查文件身份和硬链接数，不能仅靠规范化路径判定。资源探测不打开文件：校验边界后查看元数据，再校验一次边界和根目录，两次结果一致才算有效。若存在多个硬链接，只有能确认全部别名均在允许范围内时才按各自路径处理。发现指向内部文件的别名或无法确认边界时返回 `path.rejected`，扫描跳过该项，资源探测不把它当作有效目标。
 
 ### 7.2 读取
 
@@ -485,8 +485,6 @@ pub(crate) enum ReadOutcome {
 
 ## 8 已发布清单与状态
 
-以下为完成 SV-06 后的结构。当前 `Listing` 为按路径排序的数组，替换时复制一次引用。`WorkspaceSnapshot` 与 `Arc::make_mut` 目前没有使用者，随 SV-06 加入。
-
 ```rust
 pub(crate) struct Catalog {
     /// Live state, updated on every publication.
@@ -498,7 +496,8 @@ pub(crate) struct Catalog {
 }
 
 pub(crate) struct Listing {
-    pub documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
+    /// Visible documents in byte order of their paths.
+    pub documents: Vec<Arc<PublishedDocument>>,
     pub summary: ScanSummary,
     /// Strictly increasing within one server lifetime.
     pub updated_at: Timestamp,
@@ -517,11 +516,13 @@ pub(crate) struct PublishedDocument {
 }
 
 pub(crate) struct WorkspaceSnapshot {
-    pub documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
-    pub scan: ScanSummary,
-    pub config: Arc<ActiveConfig>,
+    documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
+    /// Whether the scan has met every document.
+    pub is_complete: bool,
 }
 ```
+
+`Listing` 只含可见文档，使用数组，按偏移分页不必从头遍历。`WorkspaceSnapshot` 目前只有 View 使用，`is_complete` 取自实时进度，不受 `Listing` 最多 250 ms 的滞后影响。索引需要的配置由 SV-10 加入。
 
 清单只由分派线程修改。修改前使用 `Arc::make_mut`，只有查询仍持有旧快照时才复制映射，文档本身始终共享。快照由分派线程创建，随任务传给其他线程，因此不需要全局锁，同一任务看到的内容也不会变化。
 

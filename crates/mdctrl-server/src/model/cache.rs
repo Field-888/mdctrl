@@ -105,7 +105,6 @@ impl ModelCache {
 
     /// Returns the layout of a model for one width. Computed outside of the lock, so two threads may
     /// do the same work. Both use the result that was finished first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by views, SV-06"))]
     pub(crate) fn layout(
         &self,
         key: &DocLayoutKey,

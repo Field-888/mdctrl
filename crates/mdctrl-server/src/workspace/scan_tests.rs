@@ -1346,3 +1346,44 @@ mod unix {
         );
     }
 }
+
+/// W-22, W-08: a link may lead to any file inside the boundary, and to nothing else.
+#[cfg(unix)]
+#[test]
+fn only_plain_files_inside_the_workspace_are_resources() {
+    use std::os::unix::fs::symlink;
+    let directory = workspace();
+    let outside = TempDir::new();
+    let secret = outside.write("secret.png", "s");
+    directory.write("img/a.png", "a");
+    directory.write("img/ignored.png", "i");
+    directory.write(".gitignore", "ignored.png\n");
+    directory.write("nested/.mdctrl/meta.toml", "");
+    directory.write("nested/b.png", "b");
+    let root = directory.path();
+    fs::hard_link(root.join(".gitignore"), root.join("alias.png")).unwrap();
+    symlink(&secret, root.join("out.png")).unwrap();
+    symlink(root.join("img/a.png"), root.join("in.png")).unwrap();
+    symlink(root.join("img"), root.join("dir")).unwrap();
+    let found = |workspace: &WorkspaceHandle| {
+        let names = [
+            "img/a.png",
+            "img/ignored.png",
+            "img",
+            "img/none.png",
+            "img/a.png/x",
+            "nested/b.png",
+            "alias.png",
+            "out.png",
+            "in.png",
+            "dir/a.png",
+        ];
+        let is_file = |name: &&str| workspace.has_file(&path(name));
+        names.into_iter().filter(is_file).collect::<Vec<_>>()
+    };
+    assert_eq!(found(&handle(&directory)), ["img/a.png", "img/ignored.png"]);
+    assert_eq!(
+        found(&following(&directory)),
+        ["img/a.png", "img/ignored.png", "in.png", "dir/a.png"]
+    );
+}

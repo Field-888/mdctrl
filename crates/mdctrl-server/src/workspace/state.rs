@@ -14,7 +14,7 @@ use mdctrl_core::{DocumentState, ErrorReport, ObservationSource};
 use mdctrl_protocol::domain::workspace::{ScanState, ScanSummary, topics};
 use mdctrl_protocol::{CoverageReason, DocumentPath, EventScope, Timestamp};
 
-use super::catalog::{Listing, PublishedDocument, ScanProgress};
+use super::catalog::{Listing, PublishedDocument, ScanProgress, WorkspaceSnapshot};
 use super::path::WorkspaceHandle;
 use super::read::{ReadOutcome, UnreadableReason};
 use super::rules::ScanRules;
@@ -27,7 +27,7 @@ use crate::assembly::{
 };
 use crate::dispatch::{CancelToken, CommandBody, Found};
 use crate::logging::Log;
-use crate::model::{Gap, MAX_DOCUMENT_BYTES, Observed, ParseDone, Seen};
+use crate::model::{Gap, MAX_DOCUMENT_BYTES, ModelCache, Observed, ParseDone, Seen};
 use crate::util::{Clock, to_timestamp};
 
 /// Longest time that a change waits before clients can see it in the list.
@@ -338,6 +338,19 @@ impl WorkspaceState {
     /// Published state of a document, including deleted ones.
     pub(crate) fn document(&self, path: &DocumentPath) -> Option<&Arc<PublishedDocument>> {
         self.pipeline.catalog.get(path)
+    }
+
+    pub(crate) fn snapshot(&self) -> WorkspaceSnapshot {
+        self.pipeline.catalog.snapshot()
+    }
+
+    /// Access to the files under the current rules.
+    pub(crate) fn workspace(&self) -> &Arc<WorkspaceHandle> {
+        &self.workspace
+    }
+
+    pub(crate) fn models(&self) -> &Arc<ModelCache> {
+        self.pipeline.models()
     }
 
     /// Changes that subscribers have to know, in the order of their publication.

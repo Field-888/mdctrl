@@ -17,7 +17,7 @@ use crate::logging::Log;
 pub(crate) struct ProtocolQuery<P: Primitive> {
     id: QueryId,
     pub payload: P::Request,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by views, SV-06"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "no query needs the caller yet"))]
     pub context: RequestScope,
 }
 

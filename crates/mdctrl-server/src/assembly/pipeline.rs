@@ -111,6 +111,10 @@ impl Pipeline {
         })
     }
 
+    pub(crate) fn models(&self) -> &Arc<ModelCache> {
+        &self.models
+    }
+
     pub(crate) fn take_news(&mut self) -> News {
         std::mem::take(&mut self.news)
     }
@@ -427,11 +431,6 @@ impl Pipeline {
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
         self.slots.values().all(PathSlot::is_idle)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn models(&self) -> &ModelCache {
-        &self.models
     }
 }
 

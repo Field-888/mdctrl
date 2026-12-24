@@ -14,6 +14,7 @@ pub(super) const IMPLEMENTED: &[&str] = &[
     "document.list",
     "document.metadata",
     "document.outline",
+    "document.view",
 ];
 
 /// Builds the services in registration order.
@@ -21,11 +22,7 @@ pub(super) fn build_services(context: ServiceContext) -> Result<Vec<ServiceSpec>
     let state = workspace::start(&context)?;
     let mut services = vec![workspace::service(&context, &state)];
     if context.mode == StartupMode::Full {
-        services.push(document::service(
-            &state,
-            &context.links,
-            LIMITS.max_results,
-        ));
+        services.push(document::service(&context, &state, &LIMITS));
     }
     Ok(services)
 }

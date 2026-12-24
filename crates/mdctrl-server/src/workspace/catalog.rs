@@ -225,8 +225,26 @@ pub(crate) struct Listing {
     pub summary: ScanSummary,
 }
 
+type Documents = BTreeMap<DocumentPath, Arc<PublishedDocument>>;
+
+/// Published state at one moment, for work on other threads.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceSnapshot {
+    documents: Arc<Documents>,
+    /// Whether the scan has met every document.
+    pub is_complete: bool,
+}
+
+impl WorkspaceSnapshot {
+    /// Returns a document that is not deleted.
+    pub(crate) fn get(&self, path: &DocumentPath) -> Option<&Arc<PublishedDocument>> {
+        self.documents.get(path).filter(|found| is_visible(found))
+    }
+}
+
 pub(crate) struct Catalog {
-    documents: BTreeMap<DocumentPath, Arc<PublishedDocument>>,
+    /// Copied by the first change after a snapshot, as long as the snapshot is in use.
+    documents: Arc<Documents>,
     progress: ScanProgress,
     listing: Arc<Listing>,
     /// The listing could not be replaced, because no larger time exists. Kept until restart.
@@ -247,7 +265,7 @@ impl Catalog {
             summary: progress.summary(0, clock.now()),
         };
         Self {
-            documents: BTreeMap::new(),
+            documents: Arc::default(),
             progress,
             listing: Arc::new(listing),
             is_exhausted: false,
@@ -264,6 +282,13 @@ impl Catalog {
     /// Returns whether a document is known and not deleted.
     pub(crate) fn has(&self, path: &DocumentPath) -> bool {
         self.documents.get(path).is_some_and(is_visible)
+    }
+
+    pub(crate) fn snapshot(&self) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            documents: Arc::clone(&self.documents),
+            is_complete: self.progress.state == ScanState::Ready,
+        }
     }
 
     /// Paths of all documents that are not deleted.
@@ -300,7 +325,7 @@ impl Catalog {
         let path = published.document.path().clone();
         let previous = self.documents.get(&path);
         self.is_changed |= previous.map(|found| &found.document) != Some(&published.document);
-        self.documents.insert(path, Arc::clone(&published));
+        Arc::make_mut(&mut self.documents).insert(path, Arc::clone(&published));
         published
     }
 
@@ -315,14 +340,14 @@ impl Catalog {
 
     /// Notes whether the last readable content has a model.
     pub(crate) fn set_parse(&mut self, path: &DocumentPath, parse: Result<(), ParseFailure>) {
-        if let Some(found) = self.documents.get_mut(path) {
+        if let Some(found) = Arc::make_mut(&mut self.documents).get_mut(path) {
             Arc::make_mut(found).parse = parse;
         }
     }
 
     /// Forgets a document that exists but is no longer part of the workspace.
     pub(crate) fn remove(&mut self, path: &DocumentPath) {
-        if let Some(removed) = self.documents.remove(path) {
+        if let Some(removed) = Arc::make_mut(&mut self.documents).remove(path) {
             self.is_changed |= is_visible(&removed);
         }
     }

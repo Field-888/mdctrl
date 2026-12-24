@@ -1,29 +1,42 @@
 //! Document service.
 //!
-//! The list and the metadata show what is published. The outline waits until the last content that
-//! was read is published, so its positions fit the view that a client requests next.
+//! The list and the metadata show what is published. The outline and the view wait until the last
+//! content that was read is published, so the positions of one fit the other.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use mdctrl_core::{DocumentError, DocumentState, ErrorReport, WorkspaceError};
-use mdctrl_protocol::DocumentPath;
-use mdctrl_protocol::EventScope;
 use mdctrl_protocol::domain::document::{
     DocumentListPrimitive, DocumentMetadata, DocumentMetadataPrimitive, DocumentOutline,
-    DocumentOutlinePrimitive, topics,
+    DocumentOutlinePrimitive, DocumentViewPrimitive, DocumentViewRequest, topics,
 };
+use mdctrl_protocol::domain::view::View;
+use mdctrl_protocol::runtime::RuntimeLimits;
+use mdctrl_protocol::{DocumentPath, DocumentVersion, EventScope};
 use mdctrl_render::DocModel;
 
 use super::{list, project};
-use crate::assembly::{DocumentChanged, ServiceLinks, ServiceSpec};
+use crate::assembly::{DocumentChanged, ServiceContext, ServiceSpec};
 use crate::dispatch::{Found, PathReady, QueryOutput, QueryTask, internal};
 use crate::model::ParseFailure;
+use crate::view::{LinkContext, Locate, ViewAssembler, ViewInputs, check_viewport};
 use crate::workspace::{Demand, PublishedDocument, SharedState};
 
 /// Describes the document service.
-pub(crate) fn service(state: &SharedState, links: &ServiceLinks, max_results: u32) -> ServiceSpec {
-    let (state, links) = (Rc::clone(state), links.clone());
+pub(crate) fn service(
+    context: &ServiceContext,
+    state: &SharedState,
+    limits: &RuntimeLimits,
+) -> ServiceSpec {
+    let (state, links) = (Rc::clone(state), context.links.clone());
+    let RuntimeLimits {
+        max_results,
+        max_view_lines,
+        ..
+    } = *limits;
+    let models = Arc::clone(state.borrow().models());
+    let views = ViewAssembler::new(models, context.host.log.clone());
     ServiceSpec::new("document", move |scope| {
         let shared = Rc::clone(&state);
         scope.query::<DocumentListPrimitive>(move |query| {
@@ -38,9 +51,10 @@ pub(crate) fn service(state: &SharedState, links: &ServiceLinks, max_results: u3
             follow_ups.push_for(path.clone(), Demand { path });
         };
         let load = demand.clone();
+        let shared = Rc::clone(&state);
         scope.query::<DocumentMetadataPrimitive>(move |query| {
             let path = query.payload.path;
-            if let Some(published) = state.borrow().document(&path)
+            if let Some(published) = shared.borrow().document(&path)
                 && published.document.state() != DocumentState::Deleted
             {
                 let metadata = project::metadata(&published.document);
@@ -54,13 +68,26 @@ pub(crate) fn service(state: &SharedState, links: &ServiceLinks, max_results: u3
                 resume: Box::new(resume_metadata),
             })
         })?;
+        let load = demand.clone();
         scope.query::<DocumentOutlinePrimitive>(move |query| {
             let path = query.payload.path;
-            demand(&path);
+            load(&path);
             Ok(QueryOutput::WaitForPath {
                 path,
                 need_model: true,
                 resume: Box::new(resume_outline),
+            })
+        })?;
+        scope.query::<DocumentViewPrimitive>(move |query| {
+            let request = query.payload;
+            check_viewport(request.viewport, max_view_lines)?;
+            let path = request.path.clone();
+            demand(&path);
+            let (state, views) = (Rc::clone(&state), views.clone());
+            Ok(QueryOutput::WaitForPath {
+                path,
+                need_model: true,
+                resume: Box::new(move |ready| resume_view(ready, request, &state, views)),
             })
         })?;
         scope.event(topics::CHANGED.as_ref(), move |event: &DocumentChanged| {
@@ -73,6 +100,7 @@ pub(crate) fn service(state: &SharedState, links: &ServiceLinks, max_results: u3
     .query::<DocumentListPrimitive>()
     .query::<DocumentMetadataPrimitive>()
     .query::<DocumentOutlinePrimitive>()
+    .query::<DocumentViewPrimitive>()
 }
 
 fn resume_metadata(ready: PathReady) -> Result<QueryTask<DocumentMetadata>, ErrorReport> {
@@ -84,11 +112,56 @@ fn resume_metadata(ready: PathReady) -> Result<QueryTask<DocumentMetadata>, Erro
 
 fn resume_outline(ready: PathReady) -> Result<QueryTask<DocumentOutline>, ErrorReport> {
     let (published, model) = existing(ready)?;
-    let model = readable(&published, model)?;
-    let version = published.document.version().cloned();
-    let version = version.ok_or_else(|| internal("a readable document has no version"))?;
+    let (version, model) = readable(&published, model)?;
     Ok(Box::new(move |_| {
         Ok(project::outline(version, &model)?.into())
+    }))
+}
+
+/// Collects what the view needs on the dispatcher thread. A query thread makes the view.
+fn resume_view(
+    ready: PathReady,
+    request: DocumentViewRequest,
+    state: &SharedState,
+    views: ViewAssembler,
+) -> Result<QueryTask<View>, ErrorReport> {
+    let (document, model) = existing(ready)?;
+    if let Some(expected) = request.version {
+        check_version(&document, expected)?;
+    }
+    let (version, model) = readable(&document, model)?;
+    let position = request.source_position.map(Locate::Position);
+    let state = state.borrow();
+    let inputs = ViewInputs {
+        document,
+        version,
+        model,
+        viewport: request.viewport,
+        locate: position.or(request.source_span.map(Locate::Span)),
+        links: LinkContext {
+            snapshot: state.snapshot(),
+            workspace: Arc::clone(state.workspace()),
+        },
+    };
+    Ok(Box::new(move |context| {
+        Ok(views.assemble(inputs, context)?.into())
+    }))
+}
+
+/// Compares the contents only. A content that returned has a new revision and is still the same.
+fn check_version(
+    published: &PublishedDocument,
+    expected: DocumentVersion,
+) -> Result<(), ErrorReport> {
+    // The state explains more than the version of the last readable content.
+    if published.document.state() != DocumentState::Present
+        || published.has_content(&expected.fingerprint)
+    {
+        return Ok(());
+    }
+    Err(ErrorReport::new(DocumentError::VersionMismatch {
+        expected,
+        current: published.document.version().cloned(),
     }))
 }
 
@@ -114,11 +187,11 @@ fn existing(ready: PathReady) -> Result<Loaded, ErrorReport> {
     }
 }
 
-/// Returns the model of a stable document, or the reason why there is none.
+/// Returns the version of a stable document and its model, or the reason why there is none.
 fn readable(
     published: &PublishedDocument,
     model: Option<Arc<DocModel>>,
-) -> Result<Arc<DocModel>, ErrorReport> {
+) -> Result<(DocumentVersion, Arc<DocModel>), ErrorReport> {
     let path = published.document.path().clone();
     let unreadable = |reason: &str| {
         ErrorReport::new(DocumentError::Unreadable {
@@ -128,7 +201,10 @@ fn readable(
     };
     match (published.document.state(), published.parse) {
         (DocumentState::Present, Ok(())) => {
-            model.ok_or_else(|| internal("the model of a stable document is missing"))
+            let version = published.document.version().cloned();
+            version
+                .zip(model)
+                .ok_or_else(|| internal("a stable document has no version or no model"))
         }
         (DocumentState::Present, Err(ParseFailure::Limit)) => Err(unreadable("parse_limit")),
         (DocumentState::Present, Err(ParseFailure::Internal)) => {

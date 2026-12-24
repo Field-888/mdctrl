@@ -13,7 +13,7 @@ use mdctrl_protocol::domain::document::{
     self as document_domain, DocumentChangedEvent, DocumentLifecycleState, DocumentListPrimitive,
     DocumentListReply, DocumentListRequest, DocumentMetadata, DocumentMetadataPrimitive,
     DocumentMetadataRequest, DocumentOutline, DocumentOutlinePrimitive, DocumentOutlineRequest,
-    DocumentState, DocumentSummary,
+    DocumentState, DocumentSummary, DocumentViewPrimitive,
 };
 use mdctrl_protocol::domain::index::IndexStatusPrimitive;
 use mdctrl_protocol::domain::workspace::{
@@ -22,7 +22,7 @@ use mdctrl_protocol::domain::workspace::{
 };
 use mdctrl_protocol::{
     ByteSize, CoverageReason, DocumentPath, EventScope, PageRequest, Primitive, PrimitiveRegistry,
-    Reply, Value, codec, runtime,
+    Reply, Value, WireRequest, codec, runtime,
 };
 
 use super::catalog::{ServiceSpec, build_catalog, register_services};
@@ -46,7 +46,7 @@ use crate::{document, workspace};
 
 const WINDOW: Duration = Duration::from_millis(250);
 
-fn init(directory: &TempDir) {
+pub(super) fn init(directory: &TempDir) {
     let options = InitOptions {
         root_hint: None,
         cwd: directory.path().to_path_buf(),
@@ -62,6 +62,7 @@ pub(super) fn catalog() -> PrimitiveRegistry {
         DocumentListPrimitive::descriptor(),
         DocumentMetadataPrimitive::descriptor(),
         DocumentOutlinePrimitive::descriptor(),
+        DocumentViewPrimitive::descriptor(),
     ];
     for descriptor in runtime::descriptors().iter().copied().chain(finished) {
         catalog.register(descriptor.clone()).unwrap();
@@ -73,13 +74,13 @@ fn page(offset: u32, limit: u32) -> PageRequest {
     PageRequest { offset, limit }
 }
 
-fn value<P: Primitive>(reply: &Reply<Value>) -> P::Reply {
+pub(super) fn value<P: Primitive>(reply: &Reply<Value>) -> P::Reply {
     assert!(reply.error().is_none(), "{:?}", reply.error());
     codec::decode_value(reply.data().unwrap()).unwrap()
 }
 
 /// Reply value, or the code of the error and its reason.
-fn result<P: Primitive>(reply: &Reply<Value>) -> Result<P::Reply, String> {
+pub(super) fn result<P: Primitive>(reply: &Reply<Value>) -> Result<P::Reply, String> {
     let Some(error) = reply.error() else {
         return Ok(value::<P>(reply));
     };
@@ -93,7 +94,7 @@ fn result<P: Primitive>(reply: &Reply<Value>) -> Result<P::Reply, String> {
     })
 }
 
-fn path(name: &str) -> DocumentPath {
+pub(super) fn path(name: &str) -> DocumentPath {
     DocumentPath::new(name).unwrap()
 }
 
@@ -101,13 +102,13 @@ fn outline_request(name: &str) -> DocumentOutlineRequest {
     DocumentOutlineRequest { path: path(name) }
 }
 
-struct Fixture {
-    directory: TempDir,
+pub(super) struct Fixture {
+    pub(super) directory: TempDir,
     clock: Arc<ManualClock>,
     runtime: Runtime,
     core: ServerCore,
-    inbox: Receiver<CoreMessage>,
-    state: SharedState,
+    pub(super) inbox: Receiver<CoreMessage>,
+    pub(super) state: SharedState,
     links: ServiceLinks,
     events: Recorder<ServerEvent>,
     _lock: WorkspaceLock,
@@ -115,11 +116,11 @@ struct Fixture {
 
 impl Fixture {
     /// Starts the services. The first scan is running, but none of its results are handled.
-    fn start(directory: TempDir) -> Self {
+    pub(super) fn start(directory: TempDir) -> Self {
         Self::start_on(directory, Arc::new(RealFs))
     }
 
-    fn start_on(directory: TempDir, fs: Arc<dyn Fs>) -> Self {
+    pub(super) fn start_on(directory: TempDir, fs: Arc<dyn Fs>) -> Self {
         let host = Host {
             fs,
             ..Host::default()
@@ -128,7 +129,7 @@ impl Fixture {
     }
 
     /// Starts with this file system and parser.
-    fn start_with(directory: TempDir, host: Host) -> Self {
+    pub(super) fn start_with(directory: TempDir, host: Host) -> Self {
         let now = to_timestamp(SystemTime::now()).unix_millis().unwrap();
         let clock = Arc::new(ManualClock::new(now));
         let host = Host {
@@ -164,7 +165,7 @@ impl Fixture {
         let state = workspace::start(&context).unwrap();
         let services = vec![
             workspace::service(&context, &state),
-            document::service(&state, &links, LIMITS.max_results),
+            document::service(&context, &state, &LIMITS),
         ];
         let mut bus = Bus::default();
         let routes = register_services(&mut bus, services, &catalog).unwrap();
@@ -207,7 +208,7 @@ impl Fixture {
     }
 
     /// Handles messages until no scan and no read is left, then ends the merge window.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         self.runtime.advance();
         while !self.state.borrow().is_idle() {
             match self.inbox.recv_timeout(Duration::from_secs(20)) {
@@ -221,7 +222,7 @@ impl Fixture {
         self.runtime.advance();
     }
 
-    fn reconcile(&mut self) {
+    pub(super) fn reconcile(&mut self) {
         // Longer than the resolution of file times that the scan allows for.
         self.clock.advance(Duration::from_secs(10));
         self.links.follow_ups.push(Reconcile);
@@ -229,9 +230,20 @@ impl Fixture {
     }
 
     /// Sends a request and handles nothing.
-    fn send<P: Primitive>(&self, payload: P::Request, limit: Duration) -> Recorder<Reply<Value>> {
+    pub(super) fn send<P: Primitive>(
+        &self,
+        payload: P::Request,
+        limit: Duration,
+    ) -> Recorder<Reply<Value>> {
+        self.send_wire(wire_request::<P>("r-1", payload), limit)
+    }
+
+    pub(super) fn send_wire(
+        &self,
+        request: WireRequest,
+        limit: Duration,
+    ) -> Recorder<Reply<Value>> {
         let replies = Recorder::default();
-        let request = wire_request::<P>("r-1", payload);
         let context = DispatchContext {
             deadline: self.clock.instant() + limit,
             ..context("r-1", None)
@@ -241,7 +253,12 @@ impl Fixture {
         replies
     }
 
-    fn wait_for(&mut self, replies: &Recorder<Reply<Value>>) -> Reply<Value> {
+    pub(super) fn handle(&mut self, message: CoreMessage) {
+        self.runtime.handle(message);
+        self.runtime.advance();
+    }
+
+    pub(super) fn wait_for(&mut self, replies: &Recorder<Reply<Value>>) -> Reply<Value> {
         loop {
             if let Some(reply) = replies.take().pop() {
                 return reply;
@@ -252,23 +269,23 @@ impl Fixture {
         }
     }
 
-    fn ask<P: Primitive>(&mut self, payload: P::Request) -> Reply<Value> {
+    pub(super) fn ask<P: Primitive>(&mut self, payload: P::Request) -> Reply<Value> {
         let replies = self.send::<P>(payload, Duration::from_secs(30));
         self.wait_for(&replies)
     }
 
-    fn metadata(&mut self, name: &str) -> Result<DocumentMetadata, String> {
+    pub(super) fn metadata(&mut self, name: &str) -> Result<DocumentMetadata, String> {
         let request = DocumentMetadataRequest { path: path(name) };
         result::<DocumentMetadataPrimitive>(&self.ask::<DocumentMetadataPrimitive>(request))
     }
 
-    fn outline(&mut self, name: &str) -> Result<DocumentOutline, String> {
+    pub(super) fn outline(&mut self, name: &str) -> Result<DocumentOutline, String> {
         let request = outline_request(name);
         result::<DocumentOutlinePrimitive>(&self.ask::<DocumentOutlinePrimitive>(request))
     }
 
     /// Changes of documents since the last call, as path and reason.
-    fn changes(&self) -> Vec<String> {
+    pub(super) fn changes(&self) -> Vec<String> {
         let events = self.events.take().into_iter();
         let changes = events.filter(|event| event.topic == document_domain::topics::CHANGED);
         changes
@@ -294,7 +311,7 @@ impl Fixture {
         names(&self.list())
     }
 
-    fn find(&mut self, name: &str) -> DocumentSummary {
+    pub(super) fn find(&mut self, name: &str) -> DocumentSummary {
         let listed = self.list().documents.into_iter();
         let mut found = listed.filter(|document| document.path.as_str() == name);
         found
@@ -318,7 +335,7 @@ impl Fixture {
         events.collect()
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.directory.path().join(name)
     }
 }
@@ -752,7 +769,7 @@ fn requests_for_a_scan_are_merged_while_one_is_running() {
 // Metadata and outlines.
 
 /// Workspace with one document that uses everything that metadata and outlines show.
-fn with_text(text: &str) -> Fixture {
+pub(super) fn with_text(text: &str) -> Fixture {
     let directory = TempDir::new();
     init(&directory);
     directory.write("a.md", text);
@@ -832,7 +849,7 @@ fn contents_beyond_the_limits_are_explained() {
 }
 
 /// Host whose parser first asks `hook`.
-fn with_parser(fs: Arc<dyn Fs>, hook: impl Fn(&str) + Send + Sync + 'static) -> Host {
+pub(super) fn with_parser(fs: Arc<dyn Fs>, hook: impl Fn(&str) + Send + Sync + 'static) -> Host {
     Host {
         fs,
         parse: Arc::new(move |text| {
@@ -1049,7 +1066,7 @@ fn the_result_of_an_outdated_read_is_not_published() {
 }
 
 /// Starts with `a.md` while the parser can be held up.
-fn with_slow_parser() -> (Fixture, Arc<Gate>) {
+pub(super) fn with_slow_parser() -> (Fixture, Arc<Gate>) {
     let gate = Arc::new(Gate::default());
     let directory = TempDir::new();
     init(&directory);
@@ -1072,7 +1089,7 @@ fn with_slow_parser() -> (Fixture, Arc<Gate>) {
 }
 
 /// Runs a scan to its end while the parser is held up.
-fn scan_only(fixture: &mut Fixture) {
+pub(super) fn scan_only(fixture: &mut Fixture) {
     fixture.links.follow_ups.push(Reconcile);
     fixture.runtime.advance();
     while fixture.state.borrow().is_scanning() || fixture.state.borrow().running_reads() > 0 {

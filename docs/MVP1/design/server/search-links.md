@@ -235,8 +235,8 @@ pub(crate) fn find(
 pub(crate) enum TargetPath {
     External,
     SameDocument,
-    Workspace(WorkspacePath),       // lexically valid, existence unknown
-    Rejected(ResolvedTarget),       // core type: Invalid, OutsideWorkspace, Internal
+    Workspace(DocumentPath),        // lexically valid, existence unknown
+    Rejected(ResolvedTarget),       // core type: Invalid, OutsideWorkspace, Internal, Directory
 }
 
 /// A link whose texts no longer depend on the `DocModel`.
@@ -253,7 +253,7 @@ pub(crate) struct LinkSource {
 pub(crate) fn materialize_link(
     source_map: &SourceMap,
     link: &DocLink,
-) -> Result<LinkSource, SourceError>;
+) -> Result<LinkSource, ErrorReport>;
 
 pub(crate) fn resolve_target(
     source: &DocumentPath,
@@ -261,10 +261,11 @@ pub(crate) fn resolve_target(
 ) -> TargetPath;
 
 pub(crate) trait TargetEvidence {
-    fn document(&self, path: &WorkspacePath) -> bool;
-    fn resource(&self, path: &WorkspacePath) -> ResourceKind;   // File, Directory, Missing
+    fn has_document(&self, path: &DocumentPath) -> bool;
+    /// Directories do not count.
+    fn has_resource(&self, path: &DocumentPath) -> bool;
     /// `None` when the anchors of that document are not known.
-    fn anchor(&self, path: &DocumentPath, anchor: &str) -> Option<bool>;
+    fn has_anchor(&self, path: &DocumentPath, anchor: &AnchorId) -> Option<bool>;
 }
 
 pub(crate) fn classify_link(
@@ -284,7 +285,10 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 | --- | --- |
 | `http:`、`https:`、`mailto:`，或以 `//` 开头 | `External`，不访问网络 |
 | 其他 scheme，如 `javascript:`、`file:`、`data:` | `Invalid` |
-| 只有 `#anchor` | `SameDocument` |
+| 没有 scheme 的自动链接，如 `www.example.org`、`me@example.org` | `External` |
+| 只有 `#anchor`，或目标为空 | `SameDocument` |
+| 路径以 `/`、`.` 或 `..` 结尾 | `Directory`，按断链处理 |
+| 经过归一化后位于 `.mdctrl/` 或 `.git/` 内 | `Internal` |
 | 相对路径 | 百分号解码一次，相对文档所在目录归一化，再做[路径校验](workspace.md#71-边界校验) |
 | 解码后不是合法 UTF-8，或含 NUL、反斜杠、盘符 | `Invalid` |
 | 归一化后越过根目录 | `OutsideWorkspace` |
@@ -292,7 +296,7 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 | 含 `?` | 按文件名字面处理 |
 | wiki 链接 | 同一规则，不补扩展名，也不全库搜索同名文件 |
 
-校验在解码之后进行，所以 `%2e%2e/` 不能绕过检查。锚点也解码一次，再与目标大纲中的锚点逐字比较，空锚点视为没有锚点。
+校验在解码之后进行，所以 `%2e%2e/` 不能绕过检查。`%` 之后不是两位十六进制数字时按原文保留。锚点也解码一次，再与目标大纲中的锚点逐字比较，空锚点视为没有锚点。解码后不是合法锚点时按断链处理。
 
 `classify_link` 取得存在性证据后调用 core 的 `DocumentLink::classify`，最终分类由 core 决定。锚点证据为 `None` 时按存在处理，保留为 `Document`。
 
