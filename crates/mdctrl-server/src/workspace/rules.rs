@@ -136,6 +136,11 @@ impl ScanRules {
         Ok(!scope.is_ignored(&file, false))
     }
 
+    /// Returns whether Git ignores the workspace as a whole, so that it has no documents.
+    pub(super) fn is_root_ignored(&self, root: &Path) -> bool {
+        self.scope(root).is_root_ignored()
+    }
+
     /// Reads all rule files again when they are needed next.
     pub(super) fn forget_git_rules(&self) {
         self.git_rules.clear();

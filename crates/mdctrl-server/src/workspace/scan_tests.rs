@@ -12,6 +12,7 @@ use mdctrl_core::EffectiveConfig;
 use mdctrl_protocol::{CoverageReason, DocumentPath};
 
 use super::anchor::Anchor;
+use super::boundary_tests::git;
 use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::path::{Listings, Presence, WorkspaceHandle};
 use super::read::{MAX_DOCUMENT_BYTES, ReadOutcome, SourceBytes, UnreadableReason};
@@ -248,6 +249,228 @@ fn rules_above_the_root_count_only_inside_the_same_repository() {
     assert_eq!(list(), ["a.md", "draft.md"]);
     outer.write(".git/HEAD", "ref: refs/heads/main\n");
     assert_eq!(list(), ["a.md"]);
+}
+
+/// Returns whether Git ignores a file, asked from its own directory as a user would.
+fn is_ignored_by_git(file: &Path) -> bool {
+    let name = file.file_name().unwrap().to_str().unwrap();
+    let arguments = ["check-ignore", "--no-index", "-q", "--", name];
+    match git(file.parent().unwrap(), &arguments).code() {
+        Some(0) => true,
+        Some(1) => false,
+        other => panic!("git cannot answer for {}: {other:?}", file.display()),
+    }
+}
+
+/// Asks every part of the server whether a file is a document. All of them must agree.
+fn is_document(workspace: &WorkspaceHandle, name: &str) -> bool {
+    let is_listed = listed(workspace).contains(&name.to_owned());
+    let outcome = read(workspace, name);
+    let absence = confirm(workspace, vec![path(name)], &CancelToken::default());
+    if is_listed {
+        assert!(workspace.resolve(&path(name)).is_ok(), "{name}");
+        assert!(matches!(outcome, ReadOutcome::Readable(_)), "{name}");
+        assert_eq!(absence, Some(vec![(path(name), Absence::Listed)]));
+    } else {
+        assert_eq!(refusal(workspace, name), "document.not_found", "{name}");
+        assert_eq!(outcome, ReadOutcome::Excluded, "{name}");
+        assert_eq!(absence, Some(vec![(path(name), Absence::Unlisted)]));
+    }
+    is_listed
+}
+
+struct GitCase {
+    title: &'static str,
+    /// Directories with a repository. The empty name is the directory above the workspace.
+    repositories: &'static [&'static str],
+    rules: &'static [(&'static str, &'static str)],
+    /// Workspace relative to the outer directory.
+    root: &'static str,
+    /// Documents relative to the workspace, and whether they are visible.
+    documents: &'static [(&'static str, bool)],
+}
+
+const GIT_CASES: [GitCase; 11] = [
+    GitCase {
+        title: "the repository above ignores the root",
+        repositories: &[""],
+        rules: &[(".gitignore", "/docs/\n")],
+        root: "docs",
+        documents: &[("a.md", false), ("sub/b.md", false)],
+    },
+    GitCase {
+        title: "the repository above ignores a parent of the root, which nothing can undo",
+        repositories: &[""],
+        rules: &[
+            (".gitignore", "/outer/\n!/outer/docs/\n"),
+            ("outer/.gitignore", "!*\n"),
+            ("outer/docs/.gitignore", "!a.md\n"),
+        ],
+        root: "outer/docs",
+        documents: &[("a.md", false)],
+    },
+    GitCase {
+        title: "info/exclude ignores the root",
+        repositories: &[""],
+        rules: &[(".git/info/exclude", "docs\n")],
+        root: "docs",
+        documents: &[("a.md", false)],
+    },
+    GitCase {
+        title: "a rule for the root is undone before the root",
+        repositories: &[""],
+        rules: &[(".gitignore", "/*\n!/docs/\n")],
+        root: "docs",
+        documents: &[("a.md", true)],
+    },
+    GitCase {
+        title: "an ignored repository in between has rules of its own",
+        repositories: &["", "outer"],
+        rules: &[
+            (".gitignore", "outer/\na.md\n"),
+            ("outer/.gitignore", "b.md\n"),
+        ],
+        root: "outer/docs",
+        documents: &[("a.md", true), ("b.md", false)],
+    },
+    GitCase {
+        title: "the workspace is an ignored repository itself",
+        repositories: &["", "docs"],
+        rules: &[(".gitignore", "docs/\n")],
+        root: "docs",
+        documents: &[("a.md", true)],
+    },
+    GitCase {
+        title: "a repository in a workspace without one",
+        repositories: &["docs/nested"],
+        rules: &[
+            ("docs/.gitignore", "a.md\n"),
+            ("docs/nested/.gitignore", "b.md\n"),
+            ("docs/nested/.git/info/exclude", "c.md\n"),
+        ],
+        root: "docs",
+        documents: &[
+            ("nested/a.md", true),
+            ("nested/b.md", false),
+            ("nested/c.md", false),
+            ("nested/deep/a.md", true),
+            ("nested/deep/b.md", false),
+        ],
+    },
+    GitCase {
+        title: "a repository in a repository, next to ordinary directories",
+        repositories: &["docs", "docs/m"],
+        rules: &[
+            ("docs/.gitignore", "a.md\n"),
+            ("docs/.git/info/exclude", "b.md\n"),
+            ("docs/m/.gitignore", "c.md\n"),
+        ],
+        root: "docs",
+        documents: &[
+            ("a.md", false),
+            ("b.md", false),
+            ("c.md", true),
+            ("k/a.md", false),
+            ("k/b.md", false),
+            ("k/c.md", true),
+            ("m/a.md", true),
+            ("m/b.md", true),
+            ("m/c.md", false),
+            ("z/a.md", false),
+            ("z/c.md", true),
+        ],
+    },
+    GitCase {
+        title: "every .gitignore precedes info/exclude",
+        repositories: &["docs"],
+        rules: &[
+            ("docs/.git/info/exclude", "a.md\n!b.md\nc.md\n"),
+            ("docs/.gitignore", "!a.md\nb.md\n"),
+            ("docs/sub/.gitignore", "!b.md\n"),
+        ],
+        root: "docs",
+        documents: &[
+            ("a.md", true),
+            ("b.md", false),
+            ("c.md", false),
+            ("sub/a.md", true),
+            ("sub/b.md", true),
+            ("sub/c.md", false),
+        ],
+    },
+    GitCase {
+        title: "a file in an excluded directory cannot come back",
+        repositories: &["docs"],
+        rules: &[
+            ("docs/.gitignore", "old/\n!old/a.md\nnew/*\n!new/a.md\n"),
+            ("docs/old/.gitignore", "!a.md\n"),
+        ],
+        root: "docs",
+        documents: &[("old/a.md", false), ("new/a.md", true), ("new/b.md", false)],
+    },
+    GitCase {
+        title: "rules between the repository and the root apply to the documents",
+        repositories: &[""],
+        rules: &[
+            (".gitignore", "a.md\nb.md\n"),
+            ("outer/.gitignore", "!b.md\n"),
+            ("outer/docs/.gitignore", "c.md\n"),
+        ],
+        root: "outer/docs",
+        documents: &[("a.md", false), ("b.md", true), ("c.md", false)],
+    },
+];
+
+/// Git itself is the reference wherever a repository covers the document.
+#[test]
+fn documents_are_visible_exactly_when_git_does_not_ignore_them() {
+    let mut wrong = Vec::new();
+    for case in &GIT_CASES {
+        let outer = TempDir::new();
+        let root = outer.path().join(case.root);
+        fs::create_dir_all(root.join(".mdctrl")).unwrap();
+        for (name, _) in case.documents {
+            outer.write(&format!("{}/{name}", case.root), "");
+        }
+        for name in case.repositories {
+            assert!(git(&outer.path().join(name), &["init", "-q"]).success());
+        }
+        for (name, content) in case.rules {
+            outer.write(name, content);
+        }
+        let open = |include_ignored: bool| {
+            let mut config = EffectiveConfig::default();
+            config.index.include_ignored = include_ignored;
+            let rules = ScanRules::new(&root, &config).unwrap();
+            WorkspaceHandle::new(Arc::new(RealFs), anchor(&root), rules)
+        };
+        let (workspace, everything) = (open(false), open(true));
+        for (name, is_visible) in case.documents {
+            let place = format!("{name}: {}", case.title);
+            assert_eq!(!is_ignored_by_git(&root.join(name)), *is_visible, "{place}");
+            assert!(is_document(&everything, name), "{place}");
+            if is_document(&workspace, name) != *is_visible {
+                wrong.push(place);
+            }
+        }
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
+/// The rules of the workspace decide about the directory of a repository, and the repository about
+/// what is in it.
+#[test]
+fn a_nested_repository_can_be_ignored_as_a_whole() {
+    for has_repository in [true, false] {
+        let directory = workspace();
+        if has_repository {
+            assert!(git(directory.path(), &["init", "-q"]).success());
+        }
+        directory.write(".gitignore", "vendor/\n");
+        directory.write("vendor/a.md", "");
+        assert!(git(&directory.path().join("vendor"), &["init", "-q"]).success());
+        assert!(!is_document(&handle(&directory), "vendor/a.md"));
+    }
 }
 
 #[test]

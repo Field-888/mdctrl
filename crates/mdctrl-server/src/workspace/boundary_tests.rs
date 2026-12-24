@@ -336,13 +336,17 @@ fn a_shared_git_ignore_is_never_extended() {
 }
 
 /// Runs Git without the configuration of the user or of the machine.
-fn git(root: &Path, arguments: &[&str]) -> std::process::ExitStatus {
+pub(super) fn git(root: &Path, arguments: &[&str]) -> std::process::ExitStatus {
     std::process::Command::new("git")
         .args(arguments)
         .current_dir(root)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CEILING_DIRECTORIES", root.parent().unwrap())
+        // A repository around the temporary directory has no part in the test.
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            std::env::temp_dir().canonicalize().unwrap(),
+        )
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()

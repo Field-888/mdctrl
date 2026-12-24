@@ -233,6 +233,9 @@ pub(crate) fn enumerate(
         return Some(coverage);
     }
     workspace.rules.forget_git_rules();
+    if workspace.rules.is_root_ignored(&workspace.root) {
+        log.warn("Git ignores the whole workspace, so without index.include_ignored it is empty");
+    }
     let refused = RefusedEntries::default();
     let mut batch = Vec::new();
     let mut skipped = 0_usize;

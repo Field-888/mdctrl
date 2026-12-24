@@ -66,8 +66,9 @@ pub(super) struct GitScope {
     cache: Arc<RuleCache>,
     /// Outermost directory first. Empty when Git rules are not used.
     levels: Vec<Level>,
-    /// Whether the workspace is part of a repository. Rules then end at repository borders.
-    is_in_repository: bool,
+    /// Whether the repository around the workspace ignores the root or a directory above it. No rule
+    /// further down can bring a file back then.
+    is_root_ignored: bool,
     is_used: bool,
 }
 
@@ -110,24 +111,30 @@ impl RuleCache {
 impl GitScope {
     /// Loads the rules that apply to the whole workspace. Without `is_used`, nothing is ignored.
     pub(super) fn new(cache: &Arc<RuleCache>, root: &Path, is_used: bool) -> Self {
-        // Rules above the root belong to the workspace only if both are in the same repository.
-        let height = root.ancestors().position(has_git);
         let mut scope = Self {
             cache: Arc::clone(cache),
             levels: Vec::new(),
-            is_in_repository: height.is_some(),
+            is_root_ignored: false,
             is_used,
         };
         if is_used {
-            let directories: Vec<_> = root
-                .ancestors()
-                .take(height.unwrap_or_default() + 1)
-                .collect();
+            // Rules above the root belong to the workspace only if both are in the same repository.
+            let height = root.ancestors().position(has_git).unwrap_or_default();
+            let directories: Vec<_> = root.ancestors().take(height + 1).collect();
             for directory in directories.into_iter().rev() {
+                if scope.is_ignored(directory, true) {
+                    scope.is_root_ignored = true;
+                    break;
+                }
                 scope.add(directory);
             }
         }
         scope
+    }
+
+    /// Returns whether Git ignores the workspace as a whole.
+    pub(super) fn is_root_ignored(&self) -> bool {
+        self.is_root_ignored
     }
 
     /// Worst state of all rules that are loaded.
@@ -151,25 +158,24 @@ impl GitScope {
 
     /// Returns whether Git ignores an entry whose parent directory was entered.
     pub(super) fn is_ignored(&mut self, path: &Path, is_directory: bool) -> bool {
+        if self.is_root_ignored {
+            return true;
+        }
         self.leave_for(path);
-        let mut excluded = false;
-        let mut is_decided = false;
         for level in self.levels.iter().rev() {
             match level.ignore.matcher.matched(path, is_directory) {
                 Match::Ignore(_) => return true,
                 Match::Whitelist(_) => return false,
                 Match::None => {}
             }
-            // Every `.gitignore` on the way has precedence over `info/exclude`.
-            let by_exclude = level.exclude.matcher.matched(path, is_directory);
-            if !is_decided && !by_exclude.is_none() {
-                (is_decided, excluded) = (true, by_exclude.is_ignore());
-            }
-            if self.is_in_repository && level.is_repository {
-                break;
+            // Rules end at the border of a repository, whether the workspace is in one or not.
+            // `info/exclude` comes last, because every `.gitignore` has precedence over it.
+            if level.is_repository {
+                let excluded = level.exclude.matcher.matched(path, is_directory);
+                return excluded.is_ignore();
             }
         }
-        excluded
+        false
     }
 
     fn leave_for(&mut self, path: &Path) {
