@@ -260,6 +260,14 @@ impl Harness {
         replies
     }
 
+    /// Handles the request that was just sent and nothing else. A fast query thread may have queued
+    /// its result already, which [`step`](Self::step) would handle as well.
+    fn start_request(&mut self) {
+        let message = self.inbox.try_recv().unwrap();
+        assert!(matches!(message, CoreMessage::Request(_)));
+        self.runtime.handle(message);
+    }
+
     /// Handles everything that is queued now.
     fn step(&mut self) {
         while let Ok(message) = self.inbox.try_recv() {
@@ -799,7 +807,7 @@ fn a_result_that_waits_in_the_queue_beyond_the_deadline_is_a_timeout() {
     let task = |_: &ManualClock| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
     let mut harness = outline_harness(task);
     let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
-    harness.step();
+    harness.start_request();
     let done = harness.inbox.recv_timeout(Duration::from_secs(10)).unwrap();
     harness.clock.advance(TOO_LONG);
     harness.runtime.handle(done);
@@ -867,7 +875,7 @@ fn the_first_of_cancellation_and_result_decides() {
         let task = |_: &ManualClock| Ok(QueryOutput::Run(Box::new(|_| Ok(outline().into()))));
         let mut harness = outline_harness(task);
         let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
-        harness.step();
+        harness.start_request();
         let done = harness.inbox.recv_timeout(Duration::from_secs(10)).unwrap();
         let cancel = CoreMessage::CancelRequest {
             session_id: SessionId::new("s-1").unwrap(),
