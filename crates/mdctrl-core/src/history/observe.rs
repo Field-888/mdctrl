@@ -159,9 +159,7 @@ impl HistoryTree {
         ));
         node.change_count += 1;
         node.ended_at = Some(observation.observed_at.clone());
-        if observation.version.is_some() {
-            node.version = observation.version.clone();
-        }
+        node.version = observation.version.clone();
         Some(Recorded {
             node_id: node.id.clone(),
             change_id,

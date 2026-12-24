@@ -108,11 +108,30 @@ mod tests {
     #[test]
     fn path_prefixes_keep_their_trailing_separator_meaning() {
         for valid in ["", "docs", "docs/", "docs/dev", "docs/设计/"] {
+            let original = valid.to_owned();
             assert!(validate_path_prefix(valid).is_ok(), "{valid}");
+            assert_eq!(valid, original);
         }
-        for invalid in ["/docs", "docs//", "../docs", ".git/", "/", "C:/docs"] {
+        for invalid in [
+            "/docs",
+            "docs//",
+            "../docs",
+            "..\\docs",
+            "docs\\..\\x",
+            ".git/",
+            "/",
+            "C:/docs",
+            "C:\\docs",
+        ] {
             assert!(validate_path_prefix(invalid).is_err(), "{invalid}");
         }
+        let too_long = "a".repeat(crate::base::MAX_PATH_BYTES + 1);
+        assert_eq!(
+            validate_path_prefix(&too_long),
+            Err(ValidationError::LimitExceeded {
+                kind: LimitKind::PathBytes
+            })
+        );
     }
 
     #[test]
@@ -136,6 +155,28 @@ mod tests {
         assert_eq!(
             kind(Value::Array(vec![Value::Array(vec![Value::Null])])),
             Some(LimitKind::ValueDepth)
+        );
+        assert_eq!(
+            kind(Value::Object([("abcd".to_owned(), Value::Null)].into())),
+            Some(LimitKind::ValueStringBytes)
+        );
+        let scalar_limits = ValueLimits {
+            max_depth: 1,
+            max_string_bytes: ByteSize(3),
+            max_collection_len: 1,
+        };
+        assert!(check_value(&Value::Null, &scalar_limits).is_ok());
+        assert_eq!(
+            check_value(
+                &Value::Array(vec![Value::Null]),
+                &ValueLimits {
+                    max_depth: 0,
+                    ..scalar_limits
+                }
+            ),
+            Err(ValidationError::LimitExceeded {
+                kind: LimitKind::ValueDepth
+            })
         );
         assert!(check_message_size(5, ByteSize(4)).is_err());
         assert!(check_result_count(4, 4).is_ok());

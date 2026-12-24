@@ -1,10 +1,16 @@
 //! Conversion of source ranges to normalized text.
 
+use std::borrow::Cow;
+
+use super::entities;
 use super::map::SourceMap;
 use super::span::{ByteSpan, SourceError};
 
 /// Marks bytes inside a multi-byte character.
 const INTERIOR: u32 = u32::MAX;
+
+/// Longest source text scanned for one HTML entity reference, including `&` and `;`.
+const MAX_ENTITY_BYTES: usize = 34;
 
 /// Maps offsets of normalized text back to the source.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,7 +54,14 @@ pub fn code_span_text(source: &SourceMap, span: ByteSpan) -> Result<Materialized
     let raw = source.slice(span)?;
     let mut builder = Builder::new(raw, span.start());
     while let Some((character, length)) = builder.next_character() {
-        builder.push(if character == '\n' { ' ' } else { character }, length);
+        builder.push(
+            if matches!(character, '\n' | '\r') {
+                ' '
+            } else {
+                character
+            },
+            length,
+        );
     }
     let is_padded = builder.text.len() >= 2
         && builder.text.starts_with(' ')
@@ -97,6 +110,178 @@ pub fn normalize_label(raw: &str) -> String {
         .to_lowercase()
 }
 
+/// A contiguous source span and its normalized text for layout mapping.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TextPiece {
+    pub(crate) text: String,
+    pub(crate) source: ByteSpan,
+    pub(crate) transformed: bool,
+}
+
+fn piece(
+    text: String,
+    base: u32,
+    start: usize,
+    end: usize,
+    transformed: bool,
+) -> Result<TextPiece, SourceError> {
+    let source_start = base
+        .checked_add(u32::try_from(start).map_err(|_| SourceError::TooLarge { size: start })?)
+        .ok_or(SourceError::TooLarge { size: start })?;
+    let source_end = base
+        .checked_add(u32::try_from(end).map_err(|_| SourceError::TooLarge { size: end })?)
+        .ok_or(SourceError::TooLarge { size: end })?;
+    Ok(TextPiece {
+        text,
+        source: ByteSpan::new(source_start, source_end)?,
+        transformed,
+    })
+}
+
+/// Splits normalized plain text into source-mapped conversion units.
+pub(crate) fn plain_text_pieces(
+    source_map: &SourceMap,
+    span: ByteSpan,
+) -> Result<Vec<TextPiece>, SourceError> {
+    let raw = source_map.slice(span)?;
+    let base = span.start();
+    let mut pieces = Vec::new();
+    let mut position = 0usize;
+    while position < raw.len() {
+        let rest = &raw[position..];
+        if rest.starts_with("\r\n") {
+            pieces.push(piece("\n".to_owned(), base, position, position + 2, true)?);
+            position += 2;
+            continue;
+        }
+        let character = rest
+            .chars()
+            .next()
+            .ok_or(SourceError::OutOfBounds { offset: base })?;
+        let length = character.len_utf8();
+        if character == '\\' {
+            let escaped = rest.get(1..).and_then(|text| text.chars().next());
+            if let Some(escaped) = escaped.filter(char::is_ascii_punctuation) {
+                let escaped_length = 1 + escaped.len_utf8();
+                pieces.push(piece(
+                    escaped.to_string(),
+                    base,
+                    position,
+                    position + escaped_length,
+                    true,
+                )?);
+                position += escaped_length;
+                continue;
+            }
+        }
+        if character == '&'
+            && let Some((decoded, length)) = decode_entity(rest)
+        {
+            pieces.push(piece(
+                decoded.into_owned(),
+                base,
+                position,
+                position + length,
+                true,
+            )?);
+            position += length;
+            continue;
+        }
+        pieces.push(piece(
+            character.to_string(),
+            base,
+            position,
+            position + length,
+            false,
+        )?);
+        position += length;
+    }
+    Ok(pieces)
+}
+
+/// Splits normalized inline code text into source-mapped conversion units.
+pub(crate) fn code_span_text_pieces(
+    source_map: &SourceMap,
+    span: ByteSpan,
+) -> Result<Vec<TextPiece>, SourceError> {
+    let raw = source_map.slice(span)?;
+    let base = span.start();
+    let mut pieces = Vec::new();
+    let mut position = 0usize;
+    while position < raw.len() {
+        let rest = &raw[position..];
+        if rest.starts_with("\r\n") {
+            pieces.push(piece(" ".to_owned(), base, position, position + 2, true)?);
+            position += 2;
+            continue;
+        }
+        let character = rest
+            .chars()
+            .next()
+            .ok_or(SourceError::OutOfBounds { offset: base })?;
+        let length = character.len_utf8();
+        if matches!(character, '\n' | '\r') {
+            pieces.push(piece(
+                " ".to_owned(),
+                base,
+                position,
+                position + length,
+                true,
+            )?);
+            position += length;
+            continue;
+        }
+        // Inline code keeps backslash escapes and entity syntax verbatim.
+        pieces.push(piece(
+            character.to_string(),
+            base,
+            position,
+            position + length,
+            false,
+        )?);
+        position += length;
+    }
+    let normalized: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+    let padded = normalized.len() >= 2
+        && normalized.starts_with(' ')
+        && normalized.ends_with(' ')
+        && normalized.contains(|character| character != ' ');
+    if padded {
+        trim_first_piece_character(&mut pieces);
+        trim_last_piece_character(&mut pieces);
+    }
+    Ok(pieces)
+}
+
+fn trim_first_piece_character(pieces: &mut Vec<TextPiece>) {
+    let Some(first) = pieces.first_mut() else {
+        return;
+    };
+    let mut characters = first.text.chars();
+    if characters.next() != Some(' ') {
+        return;
+    }
+    let rest = characters.as_str().to_owned();
+    if rest.is_empty() {
+        pieces.remove(0);
+    } else {
+        first.text = rest;
+    }
+}
+
+fn trim_last_piece_character(pieces: &mut Vec<TextPiece>) {
+    let Some(last) = pieces.last_mut() else {
+        return;
+    };
+    if !last.text.ends_with(' ') {
+        return;
+    }
+    last.text.pop();
+    if last.text.is_empty() {
+        pieces.pop();
+    }
+}
+
 fn decode(source: &SourceMap, span: ByteSpan) -> Result<MaterializedText, SourceError> {
     let raw = source.slice(span)?;
     let mut builder = Builder::new(raw, span.start());
@@ -112,7 +297,7 @@ fn decode(source: &SourceMap, span: ByteSpan) -> Result<MaterializedText, Source
         if character == '&'
             && let Some((decoded, length)) = decode_entity(rest)
         {
-            builder.push(decoded, length);
+            builder.push_decoded(&decoded, length);
             continue;
         }
         builder.push(character, length);
@@ -121,40 +306,37 @@ fn decode(source: &SourceMap, span: ByteSpan) -> Result<MaterializedText, Source
 }
 
 /// Decodes the entity at the start of `text` and returns its source length.
-///
-/// Placeholder (FD-08): only numeric references and the most common names are decoded. The full
-/// HTML table comes with the parser dependency. Other names stay as written.
-fn decode_entity(text: &str) -> Option<(char, usize)> {
-    let end = text.bytes().take(12).position(|byte| byte == b';')?;
+fn decode_entity(text: &str) -> Option<(Cow<'static, str>, usize)> {
+    let end = text
+        .bytes()
+        .take(MAX_ENTITY_BYTES)
+        .position(|byte| byte == b';')?;
     let name = &text[1..end];
-    let decoded = if let Some(number) = name.strip_prefix('#') {
+    if let Some(number) = name.strip_prefix('#') {
         let (digits, radix, limit) = match number.strip_prefix(['x', 'X']) {
             Some(digits) => (digits, 16, 6),
             None => (number, 10, 7),
         };
-        let is_number = !digits.is_empty()
+        let valid = !digits.is_empty()
             && digits.len() <= limit
-            && digits.chars().all(|digit| digit.is_digit(radix));
-        if !is_number {
+            && if radix == 16 {
+                digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+            } else {
+                digits.bytes().all(|byte| byte.is_ascii_digit())
+            };
+        if !valid {
             return None;
         }
-        u32::from_str_radix(digits, radix)
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|character| *character != '\0')
-            .unwrap_or(char::REPLACEMENT_CHARACTER)
-    } else {
-        match name {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" => '\'',
-            "nbsp" => '\u{a0}',
-            _ => return None,
-        }
-    };
-    Some((decoded, end + 1))
+        let codepoint = u32::from_str_radix(digits, radix).ok()?;
+        let decoded =
+            if codepoint == 0 || codepoint > 0x10_FFFF || (0xD800..=0xDFFF).contains(&codepoint) {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                char::from_u32(codepoint).unwrap_or(char::REPLACEMENT_CHARACTER)
+            };
+        return Some((Cow::Owned(decoded.to_string()), end + 1));
+    }
+    entities::lookup(name).map(|decoded| (Cow::Borrowed(decoded), end + 1))
 }
 
 struct Builder<'a> {
@@ -192,11 +374,40 @@ impl<'a> Builder<'a> {
 
     /// Appends a character that came from `source_length` source bytes.
     fn push(&mut self, character: char, source_length: usize) {
-        self.offsets.push(self.source_offset());
+        let offset = self.source_offset();
+        self.push_mapped(character, offset);
+        self.position += source_length;
+    }
+
+    /// Appends a decoded entity, mapping every decoded character back into the entity range.
+    fn push_decoded(&mut self, decoded: &str, source_length: usize) {
+        let count = decoded.chars().count();
+        if count == 0 {
+            self.position += source_length;
+            return;
+        }
+        if count == 1 {
+            if let Some(character) = decoded.chars().next() {
+                self.push(character, source_length);
+            }
+            return;
+        }
+        let start = self.source_offset();
+        let mut characters = decoded.chars();
+        if let Some(character) = characters.next() {
+            self.push_mapped(character, start);
+        }
+        for character in characters {
+            self.push_mapped(character, INTERIOR);
+        }
+        self.position += source_length;
+    }
+
+    fn push_mapped(&mut self, character: char, offset: u32) {
+        self.offsets.push(offset);
         self.offsets
             .extend(std::iter::repeat_n(INTERIOR, character.len_utf8() - 1));
         self.text.push(character);
-        self.position += source_length;
     }
 
     /// Source offset of the current position.

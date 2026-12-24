@@ -176,3 +176,106 @@ always_valid!(
     WorkspaceInfo,
     RuntimeLimits,
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Validate;
+
+    fn terminal() -> TerminalProfile {
+        TerminalProfile {
+            width: 120,
+            height: 40,
+            cell_width_px: Some(8),
+            cell_height_px: None,
+            color_depth: ColorDepth::TrueColor,
+            image_protocol: ImageProtocol::ITerm2,
+            theme_mode: ThemeMode::Dark,
+        }
+    }
+
+    fn hello() -> Hello {
+        Hello {
+            protocol: ProtocolVersion::CURRENT,
+            wire_schema_version: WireSchemaVersion::CURRENT,
+            client: ClientInfo {
+                kind: ClientKind::Cli,
+                name: "mdctrl".to_owned(),
+                version: "0.1.0".to_owned(),
+            },
+            required_primitives: vec![PrimitiveId::new("runtime.hello").unwrap()],
+            optional_primitives: Vec::new(),
+            required_server_capabilities: Vec::new(),
+            optional_server_capabilities: vec![CapabilityId::new("workspace.read").unwrap()],
+            client_capabilities: Vec::new(),
+            terminal: terminal(),
+        }
+    }
+
+    fn welcome() -> Welcome {
+        Welcome {
+            protocol: ProtocolVersion::CURRENT,
+            wire_schema_version: WireSchemaVersion::CURRENT,
+            session_id: SessionId::new("s-1").unwrap(),
+            server: ServerInfo {
+                name: "mdctrl-server".to_owned(),
+                version: "0.1.0".to_owned(),
+            },
+            workspace: WorkspaceInfo {
+                workspace_id: WorkspaceId::new("w-1").unwrap(),
+                schema_version: WorkspaceSchemaVersion(1),
+                display_name: "项目".to_owned(),
+            },
+            principal: Principal::User,
+            primitives: vec![PrimitiveId::new("runtime.hello").unwrap()],
+            server_capabilities: Vec::new(),
+            client_capabilities: Vec::new(),
+            limits: RuntimeLimits {
+                max_message_bytes: ByteSize(1024),
+                max_inflight_requests: 16,
+                max_event_queue: 32,
+                max_results: 100,
+                max_view_lines: 200,
+            },
+        }
+    }
+
+    #[test]
+    fn handshake_payloads_round_trip() {
+        let hello = hello();
+        assert!(hello.validate().is_ok());
+        let encoded = serde_json::to_string(&hello).unwrap();
+        assert_eq!(serde_json::from_str::<Hello>(&encoded).unwrap(), hello);
+
+        let welcome = welcome();
+        assert!(welcome.validate().is_ok());
+        let encoded = serde_json::to_string(&welcome).unwrap();
+        assert_eq!(serde_json::from_str::<Welcome>(&encoded).unwrap(), welcome);
+        assert!(encoded.contains(r#""display_name":"项目""#));
+        assert!(encoded.contains(r#""wire_schema_version":1"#));
+    }
+
+    #[test]
+    fn terminal_and_wire_names_follow_contract() {
+        let profile = terminal();
+        let value = serde_json::to_value(&profile).unwrap();
+        let object = value.as_object().unwrap();
+        assert_eq!(object["image_protocol"], "iterm2");
+        assert_eq!(object["theme_mode"], "dark");
+        assert!(!object.contains_key("cell_height_px"));
+        assert_eq!(
+            serde_json::from_value::<ImageProtocol>(serde_json::Value::String("iterm2".to_owned()))
+                .unwrap(),
+            ImageProtocol::ITerm2
+        );
+        assert_eq!(
+            serde_json::from_value::<ThemeMode>(serde_json::Value::String("sepia".to_owned()))
+                .unwrap(),
+            ThemeMode::Unknown
+        );
+        assert!(
+            serde_json::from_value::<ImageProtocol>(serde_json::Value::String("future".to_owned()))
+                .is_err()
+        );
+    }
+}

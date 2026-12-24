@@ -1,6 +1,6 @@
 //! Semantic view of a document.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::common::{LinkKind, Severity};
 use crate::base::{DocumentPath, DocumentVersion, SourceSpan, Viewport};
@@ -121,7 +121,19 @@ pub struct ViewDiagnostic {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_span: Option<SourceSpan>,
     /// Related source ranges.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_related",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub related: Vec<SourceSpan>,
+}
+
+fn deserialize_related<'de, D>(deserializer: D) -> Result<Vec<SourceSpan>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<SourceSpan>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Media referenced by a view.
@@ -246,5 +258,225 @@ pub mod tokens {
         DIAGNOSTIC_WARNING = "diagnostic_warning",
         /// Informational diagnostic.
         DIAGNOSTIC_INFO = "diagnostic_info",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::base::{
+        DocumentFingerprint, DocumentRevision, DocumentVersion, SourcePosition, SourceSpan,
+        Viewport,
+    };
+    use crate::ids::{ErrorCode, ResourceId, StyleToken};
+
+    fn span(line: u32, start: u32, end: u32) -> SourceSpan {
+        SourceSpan::new(
+            SourcePosition::new(line, start).unwrap(),
+            SourcePosition::new(line, end).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn view(media: Vec<MediaDescriptor>) -> View {
+        View {
+            document: DocumentPath::new("docs/a.md").unwrap(),
+            version: DocumentVersion {
+                fingerprint: DocumentFingerprint::new("fp-1").unwrap(),
+                revision: DocumentRevision(1),
+            },
+            viewport: Viewport {
+                start_line: 0,
+                height: 24,
+                width: 80,
+            },
+            total_lines: 1,
+            lines: vec![ViewLine {
+                block_id: BlockId::new("b1").unwrap(),
+                kind: LineKind::Text,
+                display_width: 4,
+                source_span: Some(span(1, 1, 5)),
+                media_id: None,
+                spans: vec![Span {
+                    text: "正文".to_owned(),
+                    style_token: StyleToken::new("text").unwrap(),
+                    emphasis: None,
+                    strong: Some(true),
+                    strikethrough: None,
+                    code: None,
+                    display_width: 4,
+                    source_span: Some(span(1, 1, 3)),
+                    anchor: Some(AnchorId::new("正文").unwrap()),
+                    link: Some(ViewLink {
+                        target: "docs/b.md".to_owned(),
+                        kind: LinkKind::Document,
+                        anchor: None,
+                        resolved_path: Some(DocumentPath::new("docs/b.md").unwrap()),
+                    }),
+                }],
+            }],
+            media,
+            diagnostics: vec![ViewDiagnostic {
+                severity: Severity::Warning,
+                code: ErrorCode::new("document.tag_conflict").unwrap(),
+                message: "multiple built-in tags".to_owned(),
+                source_span: Some(span(1, 1, 1)),
+                related: vec![span(1, 2, 2)],
+            }],
+        }
+    }
+
+    #[test]
+    fn view_round_trips_and_keeps_empty_media_shape() {
+        let view = view(Vec::new());
+        let encoded = serde_json::to_string(&view).unwrap();
+        assert!(encoded.contains(r#""media":[]"#));
+        assert!(!encoded.contains("media_id"));
+        let decoded: View = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, view);
+        assert!(decoded.media.is_empty());
+        assert_eq!(
+            decoded.diagnostics[0].code.as_ref(),
+            "document.tag_conflict"
+        );
+        assert_eq!(serde_json::to_value(decoded.lines[0].kind).unwrap(), "text");
+    }
+
+    #[test]
+    fn view_fields_preserve_control_characters_for_k06() {
+        let mut view = view(Vec::new());
+        let raw = "A\u{1b}B\u{07}C\u{7f}D\u{9b}E\u{202e}F\u{2066}G\rH\nI\u{2028}J\tK👨‍👩‍👧‍👦";
+        view.lines[0].spans[0].text = raw.to_owned();
+        view.lines[0].spans[0].link.as_mut().unwrap().target = raw.to_owned();
+        view.diagnostics[0].message = raw.to_owned();
+        let encoded = serde_json::to_string(&view).unwrap();
+        let decoded: View = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, view);
+        assert_eq!(decoded.lines[0].spans[0].text, raw);
+        assert_eq!(decoded.lines[0].spans[0].link.as_ref().unwrap().target, raw);
+        assert_eq!(decoded.diagnostics[0].message, raw);
+        assert!(decoded.media.is_empty());
+        assert!(decoded.lines.iter().all(|line| line.media_id.is_none()));
+    }
+
+    #[test]
+    fn line_kinds_render_media_and_styles_follow_wire_shapes() {
+        for (kind, wire) in [
+            (LineKind::Text, "text"),
+            (LineKind::Code, "code"),
+            (LineKind::TableRow, "table_row"),
+            (LineKind::Rule, "rule"),
+            (LineKind::Media, "media"),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{wire}\""));
+        }
+        assert!(serde_json::from_str::<LineKind>("\"future\"").is_err());
+
+        let descriptor = MediaDescriptor {
+            id: ResourceId::new("res-1").unwrap(),
+            kind: MediaKind::Formula,
+            state: MediaState::Pending,
+            alt: None,
+            reserved: MediaExtent {
+                columns: 10,
+                rows: 2,
+            },
+            actual: None,
+            fallback: Some(MediaFallback::Source("x^2".to_owned())),
+        };
+        let encoded = serde_json::to_string(&descriptor).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MediaDescriptor>(&encoded).unwrap(),
+            descriptor
+        );
+        assert!(encoded.contains(r#""kind":"formula""#));
+        assert!(encoded.contains(r#""state":"pending""#));
+        let fallback = MediaFallback::Text("fallback".to_owned());
+        assert_eq!(
+            serde_json::from_str::<MediaFallback>(&serde_json::to_string(&fallback).unwrap())
+                .unwrap(),
+            fallback
+        );
+
+        let tokens = [
+            tokens::TEXT,
+            tokens::MUTED,
+            tokens::ACCENT,
+            tokens::LINK,
+            tokens::CODE,
+            tokens::HEADING1,
+            tokens::HEADING2,
+            tokens::HEADING3,
+            tokens::HEADING4,
+            tokens::HEADING5,
+            tokens::HEADING6,
+            tokens::QUOTE,
+            tokens::TABLE_HEADER,
+            tokens::MARKER,
+            tokens::SUCCESS,
+            tokens::WARNING,
+            tokens::DANGER,
+            tokens::DIAGNOSTIC_ERROR,
+            tokens::DIAGNOSTIC_WARNING,
+            tokens::DIAGNOSTIC_INFO,
+        ];
+        for token in tokens {
+            assert_eq!(StyleToken::new(token.as_ref()).unwrap(), token);
+        }
+    }
+
+    #[test]
+    fn view_diagnostic_related_is_optional_on_the_wire() {
+        let missing: ViewDiagnostic =
+            serde_json::from_str(r#"{"severity":"warning","code":"x.y","message":"m"}"#).unwrap();
+        assert!(missing.related.is_empty());
+        let empty: ViewDiagnostic = serde_json::from_str(
+            r#"{"severity":"warning","code":"x.y","message":"m","related":null}"#,
+        )
+        .unwrap();
+        assert!(empty.related.is_empty());
+        let encoded = serde_json::to_string(&missing).unwrap();
+        assert!(!encoded.contains("\"related\""), "{encoded}");
+    }
+
+    #[test]
+    fn optional_span_and_line_fields_are_omitted_when_absent() {
+        let span = Span {
+            text: String::new(),
+            style_token: StyleToken::new("text").unwrap(),
+            emphasis: None,
+            strong: None,
+            strikethrough: None,
+            code: None,
+            display_width: 0,
+            source_span: None,
+            anchor: None,
+            link: None,
+        };
+        let value = serde_json::to_value(&span).unwrap();
+        let object = value.as_object().unwrap();
+        for field in [
+            "emphasis",
+            "strong",
+            "strikethrough",
+            "code",
+            "source_span",
+            "anchor",
+            "link",
+        ] {
+            assert!(!object.contains_key(field), "unexpected {field}");
+        }
+        let line = ViewLine {
+            block_id: BlockId::new("b1").unwrap(),
+            kind: LineKind::Text,
+            display_width: 0,
+            source_span: None,
+            media_id: None,
+            spans: Vec::new(),
+        };
+        let value = serde_json::to_value(&line).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(!object.contains_key("source_span"));
+        assert!(!object.contains_key("media_id"));
     }
 }

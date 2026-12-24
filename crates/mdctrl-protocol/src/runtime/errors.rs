@@ -32,3 +32,34 @@ string_constants! {
     /// Too many requests are in flight.
     OVERLOADED = "runtime.overloaded",
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_error_codes_are_valid_error_codes() {
+        let codes = [
+            HANDSHAKE_REQUIRED,
+            HANDSHAKE_TIMEOUT,
+            SESSION_CLOSED,
+            CANCELLED,
+            TIMEOUT,
+            REQUEST_ID_CONFLICT,
+            REQUEST_IN_PROGRESS,
+            REQUEST_NOT_FOUND,
+            JOB_NOT_FOUND,
+            SUBSCRIPTION_NOT_FOUND,
+            OVERLOADED,
+            INTERNAL,
+            INVALID_MESSAGE,
+            LIMIT_EXCEEDED,
+            UNSUPPORTED_CAPABILITY,
+            UNSUPPORTED_PRIMITIVE,
+            VERSION_MISMATCH,
+        ];
+        for code in codes {
+            assert_eq!(ErrorCode::new(code.as_ref()).unwrap(), code);
+        }
+    }
+}

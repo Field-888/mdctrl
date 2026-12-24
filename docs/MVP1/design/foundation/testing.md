@@ -1,6 +1,6 @@
 # MVP1 foundation 测试设计
 
-> 文档状态：评审中 · 最后复核：2026-12-23
+> 文档状态：评审中 · 最后复核：2026-12-25
 
 **维护人**：Field-888
 
@@ -23,7 +23,7 @@
 
 server 内部的 I/O、持久化、会话、索引、装配测试和 clients 的 TUI/CLI 测试由各自方向的阶段测试设计定义；本文只描述 foundation 内部测试，不规定其他方向的测试范围、用例、命令或排期。测试与模块设计分工如下：具体行为规则见 protocol/core/render/media 阶段设计，本文列出验证目标、场景、期望与证据要求；接口调用关系与线程/错误边界见 `interfaces.md`。
 
-当前处于设计阶段，测试代码尚未实现与执行。每个模块的测试与实现进入同一 PR，测试执行结果和最终证据由阶段 manager 汇总到阶段目录的 `docs/MVP1/testing.md`。
+测试代码与实现进入同一 PR；测试执行结果和最终证据由阶段 manager 汇总到阶段目录的 `docs/MVP1/testing.md`。
 
 | 范围归属 | 内容 |
 | --- | --- |
@@ -54,11 +54,13 @@ foundation 的测试按层次覆盖从类型不变量到组合行为的不同粒
 | --- | --- |
 | 平台 | Ubuntu-24.04 LTS |
 | 工具链 | Rust stable，MSRV 1.92 |
-| foundation 必跑检查 | `cargo fmt --all --check`（项目格式基线）、`cargo clippy -p mdctrl-protocol -p mdctrl-core -p mdctrl-render --all-targets -- -D warnings`、`cargo test -p mdctrl-protocol -p mdctrl-core -p mdctrl-render`、`cargo doc -p mdctrl-protocol -p mdctrl-core -p mdctrl-render --no-deps` |
+| foundation 必跑检查 | `cargo fmt --all --check`（项目格式基线）、`cargo clippy -p mdctrl-protocol -p mdctrl-core -p mdctrl-render --all-targets -- -D warnings`、`cargo test -p mdctrl-protocol -p mdctrl-core -p mdctrl-render`、`cargo test -p mdctrl-server --lib media::`（media MVP1 占位与文本降级）、`cargo doc -p mdctrl-protocol -p mdctrl-core -p mdctrl-render --no-deps` |
 | 测试工具 | 按依赖选型使用 `proptest`、`insta` 等；不引入异步运行时与外部渲染器 |
 | 网络 | 单元、属性和快照测试不访问网络 |
 | 快照策略 | CI 禁止自动写入新快照，快照变更需人工审阅并在 PR 说明原因 |
 | 时间与 ID | 测试注入固定时间、ID 与序列，不读取开发机环境或真实时钟 |
+
+`media` MVP1 占位实现位于 `mdctrl-server/src/media/mod.rs`，foundation 通过 `cargo test -p mdctrl-server --lib media::` 执行其测试；该 crate 其余 server 代码与文档由 server 方向及项目级 CI 负责。
 
 foundation 测试使用以下夹具类别。特殊字节样例由测试代码生成或在夹具中固定，避免被编辑器换行或编码转换改写；夹具只服务 foundation 自身的测试，宽度与语料类别与 interfaces/render 中的约定保持一致，其他方向的测试夹具由各自测试设计按同一规则维护。
 
@@ -168,6 +170,64 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 
 同内容不同路径的模型复用由第 4.3 节“缓存键与并发”覆盖；相对链接是否按各自目录解析属于 server 的契约测试。
 
+### 4.6 K-01～K-06 共享语料与预期
+
+以下样例供 server 与 clients 直接引用，坐标均为 1-based、左闭右开，列以 Unicode 标量计。foundation 参考测试同时固定这些输入，其他方向可在各自测试夹具中复用相同输入与预期。
+
+- **K-01 检索片段**
+  - 单行 CJK：`source_span = [3:1, 3:10)`，`text = "owner: 张三"`，`highlights = [[3:8, 3:10)]`，对应切片为 `"张三"`。
+  - 实体与反斜杠转义：`source_span = [1:1, 1:10)`，`text = r"a&amp;\*b"`，`highlights = [[1:2, 1:7), [1:7, 1:9)]`，对应切片为 `"&amp;"`、`r"\*"`；`text` 保留原始实体与反斜杠，不提前解码。
+  - 跨 LF：`source_span = [1:1, 2:4)`，`text = "第一行\n第二行"`（源为 CRLF 时 `text` 规范化为 LF），`highlights = [[2:1, 2:4)]`，对应切片为 `"第二行"`。
+  - 组合字符与 emoji：`text = "e\u{0301}👨‍👩‍👧‍👦"`，`source_span = [1:1, 1:10)`，`highlights = [[1:1, 1:3), [1:3, 1:10)]`，依次对应 `"e\u{0301}"` 与完整家庭 ZWJ 序列。
+  - 空 `highlights`：`text = "abc"`、`source_span = [1:1, 1:4)`，`highlights = []`，JSON 编解码往返后不变。
+- **K-02 元数据等价**
+  - YAML：
+
+    ```text
+    ---
+    title: 文档
+    tags: [overview, design, custom_tag]
+    lifecycle: draft
+    owner: 张三
+    reviewed_at: 2026-01-02T03:04:05.000Z
+    ---
+    ```
+
+  - TOML：
+
+    ```text
+    +++
+    title = "文档"
+    tags = ["overview", "design", "custom_tag"]
+    lifecycle = "draft"
+    owner = "张三"
+    reviewed_at = "2026-01-02T03:04:05.000Z"
+
+    [extra]
+    items = ["a", "b"]
+    note = """line1
+    line2"""
+    +++
+    ```
+
+  - 预期：两种格式得到相同 `title = "文档"`、内置标签 `overview`、自定义标签 `custom-tag`、`lifecycle = draft`、`owner = "张三"` 与 `reviewed_at`；各自 `frontmatter_span` 覆盖整个定界块，`raw_text` 可恢复含定界符的原文；TOML 额外保留 `extra` 表。
+- **K-03 链接与标签冲突**
+  - 输入：frontmatter 含 `tags: [overview, design]`，正文链接为 `[目标](<a b&amp;c#片段>)`。
+  - 预期：`link.target` 原始区间为 `a b&amp;c#片段`，物化目标为 `a b&c#片段`，锚点原文为 `片段`；`TagSet::classify` 保留内置标签 `overview`，并在 `ignored_builtin` 中列出 `design`；不重新读取文件。
+- **K-04 片段切分**
+  - 输入语料：`a&amp;b\t中文`、`x\.y&#x4e2d;z`、行内代码 `` `a\nb` ``、`x\u{001B}\u{0301}y`、`e&#x301;`、列表标记 `- item`、CRLF/BOM 文档；布局宽度为 `40`、`60`、`80`、`100`、`120`。
+  - 预期：`a&amp;b\t中文` 生成片段文本 `a`、`&`、`b`、Tab 展开空格、`中文`，源码区间分别覆盖 `a`、`&amp;`、`b`、`\t`、`中文`；`x\.y&#x4e2d;z` 的转换单元分别覆盖 `\.` 与 `&#x4e2d;`；生成片段（列表标记、缩进、表格分隔符）`source_span = None`。
+  - 判定：`source_span` 位于同一源码行且列数等于 `text` 标量数时，逐字片段与源码切片逐标量相同；单标量转换单元允许与源码不同（如 ESC → `U+FFFD`）；其他片段只能整体对应；切分不改变断行与行宽。
+- **K-05 宽度一致**
+  - 字素簇宽度：`👨‍👩‍👧‍👦 = 2`、`👍🏽 = 2`、`🇨🇳 = 2`、`e\u{0301} = 1`、`， = 2`、`· = 1`；Tab 固定 stop 为 4：`x\tA` 展开为 `x   A`，`ab\tA` 为 `ab  A`，`abc\tA` 为 `abc A`。
+  - 预期：字素簇宽度之和等于片段 `display_width`，片段宽度之和等于行 `display_width`，行宽不超过 `DocLayout.width`；ZWJ 家庭序列不得按首个标量计宽。
+- **K-06 控制字符边界**
+  - 字符集合：ESC `U+001B`、BEL `U+0007`、DEL `U+007F`、C1 `U+009B`、双向控制符 `U+202E` 与 `U+2066`、孤立 CR `U+000D`、LF `U+000A`、`U+2028`/`U+2029`、Tab `U+0009` 与 ZWJ family emoji；分别放入正文、代码块、表格、标题、链接目标和协议文本字段。
+  - 布局预期：C0（不含 CR/LF/Tab）、DEL、C1、双向嵌入/覆盖/隔离控制符与未解析孤立 CR 每个标量替换为一个 `U+FFFD`（宽度 1）并产生 `layout.control_character`；`U+2028`/`U+2029` 替换为空格；Tab 展开为固定 stop 空格；ZWJ 序列保持不变；布局输出片段不含上述控制字符。
+  - 协议预期：协议字段（标题、路径、链接目标、错误消息等）JSON 编解码往返后保留原始控制字符，不被替换或丢弃；clients 对协议字段显示时应用与 layout 一致的替换表与宽度，高亮区间不发生错位。
+
+foundation 参考断言位置：K-01 在 `crates/mdctrl-protocol/src/domain/search.rs`；K-02、K-03 在 `crates/mdctrl-render/tests/doc_model.rs`；K-04～K-06 在 `crates/mdctrl-render/tests/layout.rs`；K-06 的协议字段另见 `crates/mdctrl-protocol/src/base/path.rs`、`crates/mdctrl-protocol/src/base/error.rs`、`crates/mdctrl-protocol/src/domain/document.rs` 与 `crates/mdctrl-protocol/src/domain/view.rs`；媒体占位与 View 空媒体形状在 `crates/mdctrl-server/src/media/mod.rs` 与 `crates/mdctrl-protocol/src/domain/view.rs`。
+
 ## 5 验收对应
 
 本节只把 foundation 内部测试与 Issue #14 中 foundation 交付相关验收项对应；server/clients 内部测试由各自方向验收。
@@ -189,7 +249,7 @@ media 测试验证 MVP1 占位指标、文本降级与 View 空媒体约定；�
 | 项目 | 约定 |
 | --- | --- |
 | 测试执行人 | Field-888；阶段末由其他方向按 MVP1 验收表交叉核对 foundation 交付 |
-| 执行命令 | 使用第 3 节的 foundation 检查清单（仅针对 `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render` 三个测试与文档目标；项目级 CI 命令按仓库统一约定执行） |
+| 执行命令 | 使用第 3 节的 foundation 检查清单（针对 `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render` 以及 `mdctrl-server` 的 `media` 占位测试目标；项目级 CI 命令按仓库统一约定执行） |
 | CI 要求 | 上述 foundation 检查通过后合入 foundation 变更；快照变更人工审阅；禁止自动接受新快照；其他方向的测试通过条件由各自测试设计与项目 CI 约定定义 |
 | 结果记录 | 本地和 CI 保留命令、环境、提交号、快照 diff 与失败最小复现；阶段最终结果、夹具版本和证据由阶段 manager 汇总到阶段目录的 `docs/MVP1/testing.md` |
 | 失败处理 | 阻断性失败修复后再合入；测试失败保留最小复现与 stderr，不打印密钥、个人路径或完整文档内容 |
