@@ -171,9 +171,12 @@ impl ReadQueue {
             let waiting = self.waiting.get(*path);
             waiting.is_some_and(|read| self.fits(read, self.urgent_bytes))
         });
-        let is_allowed = has_space && self.running.len() < MAX_READS;
         let next = next.or_else(|| {
-            let mut waiting = self.waiting.iter().filter(|_| is_allowed);
+            // Checked first, because this runs after every message and the queue can be long.
+            if !has_space || self.running.len() >= MAX_READS {
+                return None;
+            }
+            let mut waiting = self.waiting.iter();
             let found = waiting.find(|(_, read)| {
                 read.priority == Priority::Background && self.fits(read, self.background_bytes)
             });
@@ -701,7 +704,7 @@ impl WorkspaceState {
 
     /// Ends the scan if nothing is left to do, and makes sure that changes become visible.
     ///
-    /// Every handler that changes something ends with this.
+    /// Every handler that hands findings to the pipeline ends with this.
     fn settle(&mut self) {
         self.attend();
         let is_done = self.active.as_ref().is_some_and(|scan| {

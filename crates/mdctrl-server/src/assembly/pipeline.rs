@@ -302,12 +302,14 @@ impl Pipeline {
 
     /// Makes an observation and hands it to history.
     fn commit(&mut self, path: &DocumentPath, candidate: Candidate) -> Option<(u64, HistoryAck)> {
-        let model = match &candidate.change {
-            Change::Content(_, parsed) => parsed.model.as_ref().ok().cloned(),
-            Change::Restored(_, model) => model.clone(),
-            Change::Gap(_) => None,
+        let (content, model) = match &candidate.change {
+            Change::Content(content, parsed) => {
+                (Some(content), parsed.model.as_ref().ok().cloned())
+            }
+            Change::Restored(content, model) => (Some(content), model.clone()),
+            Change::Gap(_) => (None, None),
         };
-        if let (Some(model), Change::Content(content, _)) = (&model, &candidate.change) {
+        if let (Some(content), Some(model)) = (content, &model) {
             self.models.insert(model_key(&content.fingerprint), model);
         }
         let (observation, document) = self.catalog.prepare(path, candidate);

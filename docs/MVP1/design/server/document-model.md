@@ -185,7 +185,7 @@ sequenceDiagram
 pub(crate) struct PathDebouncer {
     quiet: Duration,       // 150 ms
     max_delay: Duration,   // 1 s
-    pending: HashMap<DocumentPath, Window>,
+    pending: BTreeMap<DocumentPath, Window>,
 }
 
 impl PathDebouncer {
@@ -205,9 +205,10 @@ pub(crate) enum Priority { Interactive, Background }
 pub(crate) struct ParsePool { /* queues, workers */ }
 
 impl ParsePool {
-    pub(crate) fn submit(&self, job: ParseJob);
+    pub(crate) fn submit(&self, job: ParseJob, priority: Priority);
     pub(crate) fn promote(&self, path: &DocumentPath);
-    pub(crate) fn cancel_queued(&self, path: &DocumentPath, run_id: u64);
+    /// Returns whether the job was removed before a thread started it.
+    pub(crate) fn cancel_queued(&self, path: &DocumentPath, run_id: u64) -> bool;
 }
 ```
 
@@ -236,7 +237,7 @@ impl ParsePool {
 ```rust
 impl ModelCache {
     pub(crate) fn get(&self, key: &DocModelKey) -> Option<Arc<DocModel>>;
-    pub(crate) fn insert(&self, key: DocModelKey, model: Arc<DocModel>);
+    pub(crate) fn insert(&self, key: DocModelKey, model: &Arc<DocModel>);
     pub(crate) fn layout(&self, key: &DocLayoutKey, model: &DocModel)
         -> Result<Arc<DocLayout>, ErrorReport>;
 }

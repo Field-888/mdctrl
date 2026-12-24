@@ -450,6 +450,8 @@ pub(crate) enum ReadOutcome {
     Excluded,
     /// The file kept changing while it was being read.
     Unstable,
+    /// Another program holds the file. Try again later.
+    Busy,
     /// The file is larger than the space reserved for it.
     Larger,
 }
@@ -477,7 +479,7 @@ pub(crate) enum ReadOutcome {
 | Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Busy`，500 ms 后重试。从首次发现冲突起累计 2 s 仍冲突时，按 `Unreadable` 发布，原因为 `permission_denied`，并继续重试 |
 | 其他 I/O 错误 | `Unknown`，原因为 `read_failed` |
 
-后台读取合计不超过 64 MiB。已知大小的文件按枚举时的大小预留，重试等大小未知的读取按 8 MiB 预留。预留从开始读取一直保持到分派线程取走结果，因此排在队列中的内容也计算在内。转换为共享字符串时会短暂多占一份内容，每个 `mdctrl-io` 线程最多 8 MiB，不计入上限。
+后台读取合计不超过 64 MiB，用户请求的读取另有 64 MiB，并且先执行。已知大小的文件按枚举时的大小预留，重试等大小未知的读取按 8 MiB 预留。预留从开始读取一直保持到分派线程取走结果，因此排在队列中的内容也计算在内。转换为共享字符串时会短暂多占一份内容，每个 `mdctrl-io` 线程最多 8 MiB，不计入上限。
 
 读取在 `mdctrl-io` 线程执行，结果以消息送回分派线程。之后的处理见[发布时序](document-model.md#4-发布时序)。
 

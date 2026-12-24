@@ -678,7 +678,7 @@ fn requests_for_a_deleted_document_look_for_it() {
     assert_eq!(bench.events(), NONE);
     bench.assert_done();
 
-    // It is back, but its model is gone.
+    // It is back, but its model is gone. The new one is kept for the next request.
     bench.pipeline.models.clear();
     bench.demand();
     bench.read("# A");
@@ -688,6 +688,8 @@ fn requests_for_a_deleted_document_look_for_it() {
         (bench.revision(), bench.events()),
         (1, vec!["restored".to_owned()])
     );
+    let key = model_key(&source("# A").fingerprint);
+    assert!(bench.pipeline.models.get(&key).is_some());
     bench.assert_done();
 }
 
