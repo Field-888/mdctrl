@@ -405,7 +405,7 @@ Job 命令在执行前检查截止时间：已经到期就返回 `runtime.timeou
 
 **失败回复的大小与内容**。失败回复同样受单条消息上限约束，按完整的序列化结果计算。超过时依次去掉 `details.related`、去掉全部 `details` 并截短 `message`，仍放不下才改为 `protocol.limit_exceeded`；这一形式大小固定，不再检查。缩短会记入日志，错误码尽量保留。
 
-`message` 与 `details` 中的绝对路径都替换为 `<path>`，包括嵌套的相关错误，以及被误写成配置键名的路径。`details.path` 是合法的工作区相对路径时原样保留。
+`message` 与 `details` 中的绝对路径都替换为 `<path>`，包括 `file:` URL、嵌套的相关错误，以及被误写成配置键名的路径。`details.path` 是合法的工作区相对路径时原样保留。
 
 ### 5.5 异常
 

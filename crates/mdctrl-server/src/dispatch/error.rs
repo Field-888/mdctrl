@@ -281,15 +281,18 @@ fn redact_paths(message: &str) -> String {
     output
 }
 
+/// Recognizes the beginning of an absolute path, also in the form of a `file:` URL.
 fn is_absolute_path(text: &str) -> bool {
     let bytes = text.as_bytes();
+    let is_file_url =
+        bytes.len() > 5 && bytes[..5].eq_ignore_ascii_case(b"file:") && bytes[5] == b'/';
     let has_drive = bytes.len() > 2
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'/' | b'\\');
     let has_root = text.starts_with('/')
         && text[1..].starts_with(|next: char| !next.is_whitespace() && next != ')');
-    has_drive || has_root || text.starts_with("\\\\")
+    is_file_url || has_drive || has_root || text.starts_with("\\\\")
 }
 
 #[cfg(test)]
@@ -512,6 +515,11 @@ mod tests {
                 key_path: format!("index.\"{secret}\".x"),
                 reason: "not here".to_owned(),
             }),
+            ErrorReport::new(WorkspaceError::ConfigForbidden {
+                layer,
+                key_path: format!("index.\"file://{secret}\".x"),
+                reason: "not here".to_owned(),
+            }),
             ErrorReport::new(WorkspaceError::StateInvalid {
                 reason: format!("cannot open '{secret}'"),
             }),
@@ -577,6 +585,11 @@ mod tests {
             ("(/srv/a), \\\\host\\share", "(<path>), <path>"),
             ("read docs/a.md and/or b", "read docs/a.md and/or b"),
             ("see https://example.com/a", "see https://example.com/a"),
+            ("open file:///srv/a.md: denied", "open <path> denied"),
+            ("open 'File:///srv/my docs/a.md'", "open '<path>'"),
+            ("(file://host/a), file:/srv/a", "(<path>), <path>"),
+            ("file:///C:/docs/a.md", "<path>"),
+            ("read the file: a / b", "read the file: a / b"),
             ("a / b", "a / b"),
             ("see ./docs/a.md or ../b.md", "see ./docs/a.md or ../b.md"),
             ("key index./srv/a is unknown", "key index.<path> is unknown"),
