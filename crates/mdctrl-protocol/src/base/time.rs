@@ -210,12 +210,44 @@ mod tests {
             "2025-12-23T00:00:00.000+00:00",
             "2025-12-23t00:00:00.000Z",
             "2025-02-29T00:00:00.000Z",
+            "1900-02-29T00:00:00.000Z",
             "2025-13-01T00:00:00.000Z",
+            "2025-04-31T00:00:00.000Z",
             "2025-12-23T24:00:00.000Z",
             "2025-12-23T23:59:60.000Z",
             "0000-01-01T00:00:00.000Z",
         ] {
             assert!(Timestamp::new(invalid).is_err(), "{invalid}");
         }
+        assert!(Timestamp::new("2000-02-29T00:00:00.000Z").is_ok());
+    }
+
+    #[test]
+    fn byte_order_matches_time_order() {
+        let instants = [
+            MIN_MILLIS,
+            MIN_MILLIS + 1,
+            -1,
+            0,
+            1,
+            999,
+            1_000,
+            951_782_400_000,
+            951_782_400_001,
+            1_766_448_000_000,
+            1_766_448_000_001,
+            MAX_MILLIS - 1,
+            MAX_MILLIS,
+        ];
+        let timestamps: Vec<_> = instants
+            .iter()
+            .map(|millis| Timestamp::from_unix_millis(*millis).unwrap())
+            .collect();
+        for pair in timestamps.windows(2) {
+            assert!(pair[0] < pair[1]);
+            assert!(pair[0].as_str() < pair[1].as_str());
+            assert!(pair[0].unix_millis().unwrap() < pair[1].unix_millis().unwrap());
+        }
+        assert!(Timestamp::from_unix_millis(MAX_MILLIS + 1).is_err());
     }
 }

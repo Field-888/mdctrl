@@ -151,3 +151,79 @@ impl ProtocolError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Validate;
+    use crate::value::Value;
+
+    fn error(code: &str) -> ErrorInfo {
+        ErrorInfo {
+            code: ErrorCode::new(code).unwrap(),
+            message: "failed".to_owned(),
+            retryable: false,
+            details: None,
+            hint: None,
+        }
+    }
+
+    #[test]
+    fn related_errors_keep_order_and_error_info_shape() {
+        let primary = error("internal");
+        let related = vec![error("path.rejected"), error("document.not_found")];
+        let combined = primary.with_related(related.clone()).unwrap();
+        let decoded = combined.related().unwrap();
+        assert_eq!(decoded, related);
+        let value = combined.details.as_ref().unwrap();
+        let Value::Object(entries) = value else {
+            panic!("details must be an object");
+        };
+        let Some(Value::Array(items)) = entries.get(RELATED) else {
+            panic!("related errors must be an array");
+        };
+        for item in items {
+            let Value::Object(fields) = item else {
+                panic!("related entry must be an object");
+            };
+            for field in ["code", "message", "retryable"] {
+                assert!(fields.contains_key(field), "missing {field}");
+            }
+        }
+        assert!(ErrorInfo::validate(&combined).is_ok());
+    }
+
+    #[test]
+    fn related_errors_reject_non_object_details() {
+        let primary = error("internal");
+        let primary = ErrorInfo {
+            details: Some(Value::String("not an object".to_owned())),
+            ..primary
+        };
+        assert!(
+            primary
+                .clone()
+                .with_related(vec![error("path.rejected")])
+                .is_err()
+        );
+        assert!(primary.related().unwrap().is_empty());
+    }
+
+    #[test]
+    fn warnings_and_error_details_are_validated() {
+        let warning = Warning {
+            code: ErrorCode::new("history.lagged").unwrap(),
+            message: "history lags".to_owned(),
+            details: Some(Value::Integer(1 << 53)),
+        };
+        assert!(warning.validate().is_err());
+        let valid = ErrorInfo {
+            code: ErrorCode::new("internal").unwrap(),
+            message: "failed".to_owned(),
+            retryable: false,
+            details: Some(Value::Integer(42)),
+            hint: Some("retry".to_owned()),
+        };
+        assert!(valid.validate().is_ok());
+    }
+}

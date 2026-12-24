@@ -162,5 +162,16 @@ mod tests {
                 kind: LimitKind::PathBytes
             })
         );
+        assert!(DocumentPath::new("a".repeat(MAX_PATH_BYTES)).is_ok());
+        assert!(
+            serde_json::from_str::<DocumentPath>(r#""a/../b""#).is_err(),
+            "serde must use the same lexical validation"
+        );
+        assert_eq!(
+            serde_json::from_str::<DocumentPath>(r#""docs/指南.md""#)
+                .unwrap()
+                .as_str(),
+            "docs/指南.md"
+        );
     }
 }
