@@ -184,7 +184,7 @@ impl ConfigStore {
 
 每层文件上限 1 MiB，必须是 UTF-8。用 `toml` 解析后转换为 protocol 的 `Value`，TOML 日期时间转成字符串，再交给 core 的 `assemble_config`。配置指纹是原始字节的 SHA-256。层约束、默认值、未知键和凭据规则都由 core 决定，server 不重复定义。
 
-core 目前还不能映射配置分区，会拒绝任何条目，包括模板中的空 `[workspace]` 表。在 core 补齐映射之前，server 不传递没有键的表，因此默认模板可以启动；含有实际键的配置仍返回 `workspace.config_invalid`，不会被静默忽略。
+core 目前还不能映射配置分区，会拒绝任何条目，包括模板中的空 `[workspace]` 表。在 core 补齐映射之前，server 只去掉空的 `[workspace]` 表，因此默认模板可以启动。其他分区即使为空也交给 core，未知分区不会被静默忽略。FD-04 完成后删除这一处理，并重新验证新建工作区能够打开。含有实际键的配置仍返回 `workspace.config_invalid`，不会被静默忽略。
 
 ### 4.2 热加载
 

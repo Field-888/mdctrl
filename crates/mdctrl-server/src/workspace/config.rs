@@ -110,10 +110,11 @@ fn read_layer(
             .map_err(|path| fail(Some(path), "the number is outside the supported range"))?;
         values.insert(key, value);
     }
-    // A table without keys sets nothing. Core cannot map sections yet (FD-04) and rejects every
-    // entry, including the empty `[workspace]` of a new file.
-    if values.values().all(is_empty_table) {
-        values.clear();
+    // Core cannot map sections yet and rejects every entry, including the empty `[workspace]` of a
+    // new file. Every other entry still reaches core, which alone knows the valid sections.
+    // Remove this with FD-04, and check that a new workspace still opens.
+    if matches!(values.get("workspace"), Some(Value::Object(section)) if section.is_empty()) {
+        values.remove("workspace");
     }
     Ok(Some(ConfigLayer {
         kind,
@@ -132,10 +133,6 @@ fn describe(text: &str, error: &toml::de::Error) -> String {
         }
         None => error.message().to_owned(),
     }
-}
-
-fn is_empty_table(value: &Value) -> bool {
-    matches!(value, Value::Object(entries) if entries.values().all(is_empty_table))
 }
 
 /// Writes a key as TOML does, so that its end is visible. Clients never see absolute paths, which

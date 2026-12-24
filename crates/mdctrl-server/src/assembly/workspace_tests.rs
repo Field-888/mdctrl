@@ -362,12 +362,17 @@ fn invalid_requests_are_refused() {
         error.code.to_string()
     };
     assert_eq!(code(None, 1001), "protocol.limit_exceeded");
+    // The codec does not look at the prefix, so the service has to refuse it.
+    for prefix in INVALID_PREFIXES {
+        assert_eq!(code(Some(prefix), 10), "path.rejected", "{prefix:?}");
+    }
 }
 
-/// The codec refuses such a prefix already, so the service is asked directly.
+const INVALID_PREFIXES: [&str; 8] = ["../a", "/etc", "C:/a", "a//b", ".mdctrl/", "a\0", "//", "/"];
+
 #[test]
-fn invalid_prefixes_are_rejected_paths() {
-    for prefix in ["../a", "/etc", "C:/a", "a//b", ".mdctrl/", "a\0", "//", "/"] {
+fn a_prefix_may_end_inside_a_name() {
+    for prefix in INVALID_PREFIXES {
         let report = document::check_prefix(prefix).unwrap_err();
         assert_eq!(
             report.primary().code().as_ref(),

@@ -628,6 +628,24 @@ fn invalid_configuration_stops_the_start_and_names_its_layer() {
     }
 }
 
+/// Only the empty section of the template is left out until FD-04. Core decides about the rest.
+#[test]
+fn unknown_sections_reach_core_even_if_they_are_empty() {
+    for (text, is_accepted) in [
+        ("[workspace]\n", true),
+        ("# nothing\n", true),
+        ("[workspac]\n", false),
+        ("[workspace]\n[unknown]\n", false),
+        ("[workspace.unknown]\n", false),
+    ] {
+        let directory = TempDir::new();
+        init(directory.path()).unwrap();
+        directory.write("mdctrl.toml", text);
+        let started = start(directory.path(), StartupMode::Full);
+        assert_eq!(started.is_ok(), is_accepted, "{text}");
+    }
+}
+
 /// A key can hold any text, for example a path that somebody pasted at the wrong place.
 #[test]
 fn a_key_with_an_absolute_path_is_not_sent_to_clients() {
