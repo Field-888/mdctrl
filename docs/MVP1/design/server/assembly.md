@@ -30,17 +30,20 @@ src/lib.rs               再导出公共入口
 src/dispatch/
   mod.rs                 ServerCore、CoreMessage
   context.rs             DispatchContext、CancelToken、JobTicket
-  output.rs              DispatchOutput、QueryOutput、QueryTask
+  output.rs              QueryOutput、QueryTask、PathReady
+  worker.rs              WorkerMessage、WorkerInbox、内部命令
   event.rs               ServerEvent、EventSink
   error.rs               ServerError、ReportError、report_to_error_info
 src/assembly/
   mod.rs                 start_embedded、init_workspace
   options.rs             ServerOptions、StartupMode、InitOptions、InitReport、InitItem
   start.rs               启动阶段与逆序回收
-  runtime.rs             分派循环、后续任务队列、定时器
+  runtime.rs             分派循环、等待表、排空
+  route.rs               协议原语与 Bus 消息的互相转换、回复编码
+  services.rs            产品服务的构造与已实现原语清单
   pipeline.rs            读取、解析、历史、发布的串接
-  catalog.rs             原语目录、路由表、一致性检查
-  subscriptions.rs       跨服务事件订阅与投递
+  catalog.rs             原语目录、ServiceSpec、一致性检查
+  subscriptions.rs       后续任务队列、定时器、路径信号与事件出口
   threads.rs             线程登记与停止
   shutdown.rs            ServerHandle 与关闭阶段
 src/logging/
@@ -145,15 +148,17 @@ sequenceDiagram
   C->>C: 2 预检本地状态，加载配置，按需补全后写 server.json
   C->>B: 3 启动日志线程
   C->>C: 4 打开 history.db 与 index.db
-  C->>D: 5 启动分派线程并移交 StartupBundle
-  D->>D: 6 构造 Bus，注册服务，核对原语目录
-  D->>B: 7 启动 history、index、io、parse、query 线程
-  D->>B: 8 建立监听，失败则登记轮询
-  D->>B: 9 启动初扫
-  D-->>C: 10 Ready
-  C->>T: 11 创建 transport 并接上事件出口
-  T-->>C: EmbeddedClient（Handshaking）
+  C->>T: 5 创建 transport 并接上事件出口
+  C->>D: 6 启动分派线程并移交 ServiceContext
+  D->>D: 7 构造 Bus，注册服务，核对原语目录
+  D->>B: 8 启动 history、index、io、parse、query 线程
+  D->>B: 9 建立监听，失败则登记轮询
+  D->>B: 10 启动初扫
+  D-->>C: 11 Ready
+  C-->>C: 返回 EmbeddedClient（Handshaking）
 ```
+
+transport 在分派线程启动之前创建。此时分派队列为空，`attach_events` 不会因为工作线程先占满队列而失败，服务启动过程中产生的事件也不会漏掉。client 仍然在收到 `Ready` 之后才交给调用方。
 
 `start_embedded` 在第 11 步后返回，不等待初扫和索引。此时已经满足握手条件：根可服务、持久状态已恢复、处理器已注册、监听或轮询已经安排。
 
@@ -164,28 +169,33 @@ sequenceDiagram
 | 3 日志 | 不影响启动，见[第 9 节](#9-日志) |
 | 4 历史库 | 按[历史库打开规则](history.md#3-打开与损坏处理)处理。标识不符、版本过新或多个待安装库时返回 `workspace.state_invalid`。损坏时隔离并新建空库，暂时不可写时以 `Lagged` 状态继续启动 |
 | 4 索引库 | 任何失败都不影响启动，状态为 `Missing` 或 `Error`，随后自动重建 |
-| 5～7 分派、注册与工作线程 | 线程创建失败或目录不一致时返回 `internal` 并回收已启动的线程 |
-| 8 监听 | 改用轮询，不影响启动 |
-| 9～10 初扫与就绪通知 | 无法调度初扫或就绪通道断开时返回 `internal` 并回收资源。扫描中的枚举失败由 `ScanSummary` 报告 |
-| 11 transport | 返回其错误并回收全部资源 |
+| 5 transport | 返回其错误并回收全部资源 |
+| 6～8 分派、注册与工作线程 | 线程创建失败或目录不一致时返回 `internal` 并回收已启动的线程 |
+| 9 监听 | 改用轮询，不影响启动 |
+| 10～11 初扫与就绪通知 | 无法调度初扫或就绪通道断开时返回 `internal` 并回收资源。扫描中的枚举失败由 `ScanSummary` 报告 |
 
 ### 3.2 逆序回收
 
-启动过程把已取得的资源登记到 `StartupGuard`，失败时按相反顺序释放，成功后整体移交给 `ServerHandle`。
+取得锁之后立即创建 `ServerHandle`，后续资源逐项登记到它持有的 `RunningServer`。任何一步失败时直接丢弃句柄，由[关闭流程](#8-关闭)按相反顺序回收，因此启动失败与正常关闭只有一份回收代码。
 
 ```rust
-struct StartupBundle {
-    workspace: OpenedWorkspace,        // root, lock guard stays with the caller
-    history: HistoryDatabase,          // opened or degraded
-    index: IndexDatabase,              // opened, missing or damaged
-    clock: Arc<dyn Clock>,
-    ids: Arc<IdSource>,
-    inbox: Receiver<CoreMessage>,
-    ready: SyncSender<Result<ReadyInfo, ErrorReport>>,
+pub(crate) struct ServiceContext {
+    pub mode: StartupMode,
+    pub host: Host,                    // file system, clock, config assembly, log
+    pub workspace: Workspace,          // the lock and server.json stay with the caller
+    pub config: ConfigStore,
+    pub links: ServiceLinks,           // follow-ups, timers, path signals, event outlet
+    pub threads: Threads,
+    pub inbox: WorkerInbox,
+    // display name and lock information for `workspace.status`
 }
 ```
 
-锁守卫始终留在调用线程，最后才释放。Bus 不满足 `Send`，所以必须在分派线程上构造。`StartupBundle` 的字段都满足 `Send`。分派线程在发送 `Ready` 前失败时，先停止自己启动的线程，再把错误交回调用线程。
+锁守卫始终留在调用线程，最后才释放。Bus 不满足 `Send`，所以必须在分派线程上构造。分派线程在发送 `Ready` 前失败时，先把错误交回调用线程，再等待自己启动的线程结束；调用线程等全部线程退出后才释放锁并返回错误。
+
+服务随 Bus 一起释放。工作线程以输入通道关闭作为停止信号，服务不需要另外的停止接口。
+
+`start_embedded` 在接触磁盘之前先核对目录中的原语是否都有产品实现，缺少时返回 `internal` 并在日志中列出名称。服务全部接入前，它始终在这一步返回，不会启动只有部分功能的 server。
 
 ### 3.3 只读检查模式
 
@@ -263,7 +273,8 @@ pub(crate) enum CoreMessage {
     CloseSession(SessionId),
     AttachEvents(Box<dyn EventSink>),
     Worker(WorkerMessage),
-    Shutdown,
+    /// Stop serving and wait for the other threads, at most until the given time.
+    Shutdown(Instant),
 }
 
 fn run(mut runtime: Runtime) {
@@ -312,7 +323,7 @@ pub(crate) type Resume<T> =
 
 - `Ready` 用于 `document.list`、`document.metadata`、`workspace.status` 和 `index.status`。
 - `Run` 用于检索、查找与链接图。
-- `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。
+- `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。流水线用 `PathReady { path, is_model_settled }` 通知分派线程。文档已删除或解析失败、不会再有模型时，`is_model_settled` 同样为 `true`，否则等待模型的请求只能等到超时。
 
 `QueryContext` 提供截止时间、取消标记和 SQLite 中断句柄的登记位置，索引连接由 `IndexHandle` 借出。任务在开始前、布局前后和每条 SQL 之间检查两者。正在执行的 SQL 由分派线程的定时器通过 SQLite 中断句柄打断。到期返回 `runtime.timeout`，取消返回 `runtime.cancelled`。
 
@@ -388,11 +399,19 @@ transport 与 server 核心的分工如下，每项工作只在一处完成：
 
 **截止时间**。transport 收到请求时计算一次 `deadline = 收到时刻 + min(timeout_ms, 300 s)`，未指定 `timeout_ms` 时取 30 s，写入 `DispatchContext`。此后只有分派线程依据它计时，返回 `runtime.timeout`；transport 不设计时器，也不改写已收到的回复。client 的本地等待、CLI 命令总时限和 `shutdown` 上限是另外三个独立的时限，见[超时的分工](interfaces.md#42-clients)。
 
+查询只要过了截止时间就返回 `runtime.timeout`，无论时间花在哪里：处理器本身、查询线程、分派队列，还是等待文档与执行 `resume`。已经进入等待表的请求只有一个完成入口，它在回复前检查截止时间，不论结果来自查询线程、`resume` 返回的错误还是其中的 panic。唤醒每个请求之前也单独检查，因为同一轮中前一个 `resume` 可能已经耗尽后一个请求的时间。过期的请求不再继续，原本的内部错误只写入日志。查询任务通过 `QueryContext` 使用与分派线程相同的时钟。取消与结果同时到达时，以先处理的一项为准，另一项丢弃。
+
 Job 命令在执行前检查截止时间：已经到期就返回 `runtime.timeout` 且不登记任务，一旦登记就立即返回 `Accepted`。因此收到 `runtime.timeout` 可以确定任务没有启动。
+
+**失败回复的大小与内容**。失败回复同样受单条消息上限约束，按完整的序列化结果计算。超过时依次去掉 `details.related`、去掉全部 `details` 并截短 `message`，仍放不下才改为 `protocol.limit_exceeded`；这一形式大小固定，不再检查。缩短会记入日志，错误码尽量保留。
+
+`message` 与 `details` 中的绝对路径都替换为 `<path>`，包括 `file:` URL、嵌套的相关错误，以及被误写成配置键名的路径。`details.path` 是合法的工作区相对路径时原样保留。
 
 ### 5.5 异常
 
-单篇文档解析中的 panic 在解析线程捕获，按解析失败处理。历史或索引线程 panic 后该线程标记为失效：历史进入持续 `Lagged`，索引进入 `Error`，阅读继续。分派线程 panic 意味着内存状态不可信，守卫会关闭通道并触发排空，不尝试继续服务。
+单篇文档解析中的 panic 在解析线程捕获，按解析失败处理。由 `WorkerPool` 执行的扫描与读取任务通过 `report_end` 结束：全部工作（包括事后核对根目录）都在捕获范围内，panic 后的结束消息只由内存中的信息构造，每个任务恰好送回一条。任务中的 panic 不会结束线程，所以排队的任务不会丢失，占用的读取空间也会归还。
+
+历史或索引线程 panic 后该线程标记为失效：历史进入持续 `Lagged`，索引进入 `Error`，阅读继续。查询处理器与查询任务中的 panic 不会改变状态，只使该请求返回 `internal`。命令中的 panic 会使分派线程退出：内存状态已不可信，通道随之关闭，在途请求以 `internal` 结束，不尝试继续服务。
 
 ## 6 服务、原语目录与事件
 
@@ -447,11 +466,18 @@ pub(crate) struct ServerEvent {
 
 ### 6.4 原语目录与路由
 
-启动时由每个服务提供 `ServiceSpec`，其中包含描述符、路由和注册函数：
+启动时由每个服务提供 `ServiceSpec`，其中包含服务标识、路由和注册函数。描述符只来自 protocol 的域模块，不在服务中重复声明：
 
 ```rust
 pub(crate) trait Route {
-    fn call(&self, bus: &mut Bus, message: RequestMessage) -> Dispatched;
+    fn call(
+        &self,
+        bus: &mut Bus,
+        message: &mut RequestMessage,
+        encoder: Encoder,
+    ) -> Result<Dispatched, ErrorReport>;
+    /// True for queries, whose panic leaves the server state intact.
+    fn is_read_only(&self) -> bool;
 }
 
 pub(crate) struct ProtocolQuery<P: Primitive> {
@@ -475,6 +501,8 @@ impl<P: Primitive + 'static> BusQuery for ProtocolQuery<P> {
 1. protocol 域模块 `descriptors()` 中属于 MVP1 的 12 个服务原语；
 2. 路由表的键；
 3. 各服务注册到 Bus 的协议键，由注册包装记录。
+
+同一检查还要求路由种类与描述符的 `execution` 一致：`Unary` 使用查询路由，`Job` 使用命令路由。
 
 `Inspect` 模式下，三个集合都只包含 `workspace.status` 与 `index.status`，检查规则不变。
 
@@ -558,6 +586,7 @@ sequenceDiagram
 - 分派线程在排空期间继续接收工作线程的消息，直到所有线程都报告停止。否则阻塞在发送上的线程无法退出。
 - 等待中的请求返回 `runtime.session_closed`，已完成但未发出的回复由 transport 尽力投递。
 - 写数据库的线程依次完成当前事务、关闭连接、报告停止。索引任务在安全点取消，不安装候选库。
+- `WorkerPool` 中尚未开始的任务直接丢弃，不再送回结束消息，线程完成当前任务后退出。必须完成的写入不能只放在这个队列里。
 - 正在运行的解析无法中断，但大小和节点数有上限，等待即可。
 
 ### 8.2 超时与异常
@@ -569,10 +598,10 @@ sequenceDiagram
 | 结果 | 返回 | 锁 |
 | --- | --- | --- |
 | 全部线程按时退出，清理成功 | `Ok(())` | 返回前释放 |
-| 全部线程已退出，但有清理步骤失败，如删除 `server.json`、写出日志、关闭数据库时报错 | `internal`，`details.stage` 为首个失败的步骤 | 继续执行其余清理，返回前释放 |
+| 全部线程已退出，但有清理步骤失败，如删除 `server.json`、写出日志、关闭数据库时报错，或有线程因 panic 退出 | `internal`，`details.stage` 为首个失败的步骤 | 继续执行其余清理，返回前释放 |
 | 到期仍有线程未退出 | `internal`，`details.threads` 列出线程名 | 不释放，锁文件句柄转为进程生命周期持有，进程退出时由系统释放 |
 
-到期时记录未停止的线程名和当前任务类型，不关闭该线程使用的数据库，也不删除 `server.json`。取消信号不能证明线程已经停止写入，所以不能提前释放锁。遗留的 `server.json` 不影响下次启动，见[server.json](workspace.md#23-serverjson)。
+到期时记录未停止的线程名和当前任务类型，不关闭该线程使用的数据库，也不删除 `server.json`。取消信号不能证明线程已经停止写入，所以不能提前释放锁。释放时显式解锁，不能只关闭文件：同一进程的其他线程正在创建子进程时，子进程会短暂共享已打开的锁文件，仅关闭会让紧接着的启动误报 `workspace.locked`。遗留的 `server.json` 不影响下次启动，见[server.json](workspace.md#23-serverjson)。
 
 `Drop` 执行同一流程，锁的处理也相同，区别只是错误无法返回，只写入日志。调用方不能把 `shutdown` 返回错误理解为锁一定未释放，也不能在 `internal` 之后假定可以在同一进程内重新启动。
 
@@ -580,7 +609,7 @@ sequenceDiagram
 | --- | --- |
 | client 关闭或被丢弃 | transport 调用 `close_session`，该会话的请求与 Job 取消。server 不进入排空，自动任务继续，锁保留到 `shutdown` |
 | 没有先关闭 client 就调用 `shutdown` | transport 停止接入并发送 `runtime.session_closing`，会话随排空结束。之后再关闭 client 直接返回成功 |
-| 启动中途失败 | `StartupGuard` 逆序回收并释放锁，不产生 `ServerHandle` 与 `EmbeddedClient` |
+| 启动中途失败 | 每个资源一经建立就交给内部的 `ServerHandle`。丢弃它即执行同样的关闭流程，逆序回收并释放锁，调用方得不到 `ServerHandle` 与 `EmbeddedClient` |
 | CLI 提前返回或 panic | `ServerHandle::drop` 执行同样的关闭流程，锁按上表处理 |
 | 分派线程异常退出 | 调用方从通道断开得知。`shutdown` 等待其余线程停止，再按上表处理锁 |
 | 进程被终止 | 操作系统释放锁，下次启动按各库的恢复规则处理 |

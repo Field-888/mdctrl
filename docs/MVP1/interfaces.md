@@ -1,6 +1,6 @@
 # MVP1 跨模块接口与协作约定
 
-> 文档状态：已确认 · 最后复核：2026-12-23
+> 文档状态：已确认 · 最后复核：2026-12-24
 
 > 汇总 foundation、server、clients 三个方向之间的接口、协作规则与阶段决策，说明谁提供、谁使用、何时可以开始开发、如何联调。
 
@@ -955,7 +955,7 @@ TBC-01～14 已于 2026-12-23 获人工批准，复审结论为**已确认**。�
 
 | 编号 | 事项 | 目前掌握的情况 | 验证方式与完成时机 | 负责人 | 受影响的任务 |
 | --- | --- | --- | --- | --- | --- |
-| TV-01 | `libsimple` 的构建、离线加载与中文召回 | 仅有本地初测，用于选型。Ubuntu 24.04 LTS 上尚未验证 | [SV-09](design/server/search-links.md#6-中文检索验证方案)，SV-10 开始前完成 | ylgd0915，接入需人工批准 | SV-10～SV-13、SV-15、SV-16 |
+| TV-01 | `libsimple` 的构建、离线加载与中文召回 | 已在 Ubuntu 24.04 LTS 上通过，见[验证报告](https://github.com/Field-888/mdctrl/issues/29#issuecomment-8027730573)。2026-12-24 批准接入，随 SV-10 引入 | [SV-09](design/server/search-links.md#6-中文检索验证方案)，已完成 | ylgd0915 | SV-10～SV-13、SV-15、SV-16 |
 | TV-02 | 分词方案的回退 | P1 确定先评估 `trigram` 与短查询扫描，`tantivy` 只在性能或体积触发条件满足时评估 | [回退方案](design/server/search-links.md#64-回退)，TV-01 不通过时启动 | ylgd0915 | SV-10、SV-11 |
 | TV-03 | 检索性能与精确率目标 | 初始目标待校准，不是验收门槛 | SV-09 初测，SV-18 复测 | ylgd0915 | SV-11、SV-18 |
 | TV-04 | `signal-hook` 在 MSRV 1.92 上的构建，以及与 crossterm 共用同一版本 | 上游未声明 MSRV | clients 任务 1 核实 | silkage15 | clients 4 |
