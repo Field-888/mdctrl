@@ -709,6 +709,104 @@ fn replay_matches_continuous_observation() {
 }
 
 #[test]
+fn deterministic_random_sequences_replay_equivalently() {
+    let normal = policy(15, 120, 4);
+    let new_node_policy = SeriesPolicy {
+        idle_ms: DurationMs(u64::MAX),
+        span_ms: DurationMs(u64::MAX),
+        max_changes: 0,
+    };
+    let unlimited = SeriesPolicy {
+        idle_ms: DurationMs(u64::MAX),
+        span_ms: DurationMs(u64::MAX),
+        max_changes: u32::MAX,
+    };
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+    for seed in 0..20_u64 {
+        let mut rng = 0x5eed_u64.wrapping_add(seed);
+        let mut observations = Vec::new();
+        for step in 0..80_i64 {
+            let document_path = if next_random(&mut rng).is_multiple_of(2) {
+                "docs/a.md"
+            } else {
+                "docs/b.md"
+            };
+            let state = match next_random(&mut rng) % 4 {
+                0 => mdctrl_core::DocumentState::Present,
+                1 => mdctrl_core::DocumentState::Unreadable,
+                2 => mdctrl_core::DocumentState::Deleted,
+                _ => mdctrl_core::DocumentState::Unknown,
+            };
+            let content_version = if state == mdctrl_core::DocumentState::Present
+                && !next_random(&mut rng).is_multiple_of(5)
+            {
+                let names = ["a", "b", "c"];
+                Some(version(names[(next_random(&mut rng) % 3) as usize], 1))
+            } else {
+                None
+            };
+            let jitter = (next_random(&mut rng) % 11) as i64 - 5;
+            observations.push(observation(
+                document_path,
+                state,
+                content_version,
+                None,
+                step * 7 + jitter,
+                ObservationSource::Watch,
+            ));
+        }
+
+        let mut continuous = History::new();
+        let mut ids = RecordingIds::default();
+        let outcomes: Vec<_> = observations
+            .iter()
+            .map(|observation| {
+                continuous.observe(
+                    observation,
+                    &ObservationContext {
+                        series: &normal,
+                        provenance_id: None,
+                    },
+                    &mut ids,
+                )
+            })
+            .collect();
+
+        let mut replay = History::new();
+        let mut replay_ids = RecordingIds::default();
+        for (observation, expected) in observations.iter().zip(&outcomes) {
+            let series = if expected.created_node {
+                &new_node_policy
+            } else {
+                &unlimited
+            };
+            let outcome = replay.observe(
+                observation,
+                &ObservationContext {
+                    series,
+                    provenance_id: None,
+                },
+                &mut replay_ids,
+            );
+            assert_eq!(&outcome, expected, "seed {seed}");
+        }
+        for document_path in ["docs/a.md", "docs/b.md"] {
+            assert_eq!(
+                replay.tree(&path(document_path)),
+                continuous.tree(&path(document_path)),
+                "seed {seed}, {document_path}"
+            );
+        }
+        assert_eq!(ids.calls, replay_ids.calls, "seed {seed}");
+    }
+}
+
+#[test]
 fn history_errors_map_codes_and_details() {
     let path = path("docs/a.md");
     let node_id = HistoryNodeId::new("n-1").unwrap();
