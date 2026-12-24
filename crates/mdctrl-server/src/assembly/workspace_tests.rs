@@ -119,6 +119,7 @@ impl Fixture {
             workspace: opened.workspace,
             display_name: opened.display_name,
             config: opened.config,
+            anchor: opened.anchor,
             links: links.clone(),
             threads: threads.clone(),
             inbox: core.worker_inbox(),

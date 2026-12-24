@@ -24,7 +24,7 @@ use crate::dispatch::{CoreSetup, ServerCore, WorkerInbox, internal};
 use crate::transport::{self, EmbeddedClient};
 use crate::util::IdSource;
 use crate::workspace::{
-    ConfigStore, Host, OpenedWorkspace, Reconcile, ServerState, initialize, open,
+    Anchor, ConfigStore, Host, OpenedWorkspace, Reconcile, ServerState, initialize, open,
 };
 
 /// Limits announced to clients.
@@ -74,6 +74,8 @@ pub(crate) struct ServiceContext {
     pub workspace: Workspace,
     pub display_name: String,
     pub config: ConfigStore,
+    /// Recognizes the opened directory again.
+    pub anchor: Anchor,
     pub lock: LockInfo,
     pub links: ServiceLinks,
     pub threads: Threads,
@@ -98,6 +100,7 @@ pub(super) fn start_with(
         display_name,
         config,
         server_file,
+        anchor,
     } = opened;
     let (core, inbox) = ServerCore::new(CoreSetup {
         catalog: catalog.clone(),
@@ -144,6 +147,7 @@ pub(super) fn start_with(
             workspace,
             display_name,
             config,
+            anchor,
             lock: lock_info,
             links: links.clone(),
             threads: threads.clone(),

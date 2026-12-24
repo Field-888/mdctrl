@@ -11,6 +11,7 @@ use std::time::Duration;
 use mdctrl_core::EffectiveConfig;
 use mdctrl_protocol::{CoverageReason, DocumentPath};
 
+use super::anchor::Anchor;
 use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::path::{Listings, Presence, WorkspaceHandle};
 use super::read::{MAX_DOCUMENT_BYTES, ReadOutcome, SourceBytes, UnreadableReason};
@@ -31,6 +32,10 @@ fn workspace() -> TempDir {
     directory
 }
 
+fn anchor(root: &Path) -> Anchor {
+    Anchor::without_lock(&RealFs, root).unwrap()
+}
+
 fn handle_with(
     directory: &TempDir,
     fs: Arc<dyn Fs>,
@@ -39,7 +44,7 @@ fn handle_with(
     let mut config = EffectiveConfig::default();
     change(&mut config);
     let rules = ScanRules::new(directory.path(), &config).unwrap();
-    WorkspaceHandle::new(fs, directory.path().to_path_buf(), rules).unwrap()
+    WorkspaceHandle::new(fs, anchor(directory.path()), rules)
 }
 
 fn handle(directory: &TempDir) -> WorkspaceHandle {
@@ -232,7 +237,11 @@ fn rules_above_the_root_count_only_inside_the_same_repository() {
     let root = outer.path().join("inner");
     let list = || {
         let rules = ScanRules::new(&root, &EffectiveConfig::default()).unwrap();
-        listed(&WorkspaceHandle::new(Arc::new(RealFs), root.clone(), rules).unwrap())
+        listed(&WorkspaceHandle::new(
+            Arc::new(RealFs),
+            anchor(&root),
+            rules,
+        ))
     };
     assert_eq!(list(), ["a.md", "draft.md"]);
     outer.write(".git/HEAD", "ref: refs/heads/main\n");
@@ -294,7 +303,7 @@ fn a_lost_root_is_not_an_empty_workspace() {
     directory.write("root/a.md", "");
     let root = directory.path().join("root");
     let rules = ScanRules::new(&root, &EffectiveConfig::default()).unwrap();
-    let workspace = WorkspaceHandle::new(Arc::new(RealFs), root.clone(), rules).unwrap();
+    let workspace = WorkspaceHandle::new(Arc::new(RealFs), anchor(&root), rules);
     let assert_lost = || {
         let (found, coverage) = scan(&workspace);
         assert!(found.is_empty() && coverage.is_root_lost);
@@ -473,7 +482,7 @@ impl Fs for Unsteady {
     fn replace(&self, _: &Path, _: &[u8]) -> io::Result<()> {
         panic!("a read must not change anything")
     }
-    fn append(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+    fn append(&self, _: &Path, _: &FsMetadata, _: &[u8]) -> io::Result<()> {
         panic!("a read must not change anything")
     }
     fn remove_file(&self, _: &Path) -> io::Result<()> {

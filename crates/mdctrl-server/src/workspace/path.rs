@@ -10,11 +10,10 @@ use std::sync::Arc;
 use mdctrl_core::{DocumentError, ErrorReport, WorkspaceError};
 use mdctrl_protocol::{CoverageReason, DocumentPath};
 
+use super::anchor::Anchor;
 use super::fs::{Fs, FsEntry, FsKind};
-use super::root::LOCAL_DIR;
 use super::rules::{ScanRules, gap_reason, is_nested_root, leads_inside};
 use super::scan::find_listed;
-use crate::dispatch::internal;
 
 /// Access to the files of an opened workspace.
 #[derive(Clone)]
@@ -22,8 +21,7 @@ pub(crate) struct WorkspaceHandle {
     pub(super) fs: Arc<dyn Fs>,
     /// Canonical absolute path. Never leaves the crate.
     pub(super) root: PathBuf,
-    /// Identity of the root directory when the workspace was opened.
-    identity: Option<(u64, u64)>,
+    anchor: Anchor,
     pub(super) rules: Arc<ScanRules>,
 }
 
@@ -54,18 +52,13 @@ pub(crate) enum Presence {
 }
 
 impl WorkspaceHandle {
-    pub(crate) fn new(
-        fs: Arc<dyn Fs>,
-        root: PathBuf,
-        rules: ScanRules,
-    ) -> Result<Self, ErrorReport> {
-        let identity = fs.metadata(&root, false).map_err(internal)?.identity;
-        Ok(Self {
+    pub(crate) fn new(fs: Arc<dyn Fs>, anchor: Anchor, rules: ScanRules) -> Self {
+        Self {
             fs,
-            root,
-            identity,
+            root: anchor.root().to_path_buf(),
+            anchor,
             rules: Arc::new(rules),
-        })
+        }
     }
 
     /// Checks a path from a request. Only a path of the document list passes.
@@ -141,16 +134,7 @@ impl WorkspaceHandle {
     /// A deleted root and an empty mount point look like a workspace without documents. Without
     /// this check every document would be reported as deleted.
     pub(crate) fn is_root_available(&self) -> bool {
-        let is_directory = |path: &Path| {
-            let metadata = self.fs.metadata(path, false);
-            metadata.is_ok_and(|metadata| metadata.kind == FsKind::Directory)
-        };
-        let identity = self
-            .fs
-            .metadata(&self.root, false)
-            .map(|found| found.identity);
-        identity.is_ok_and(|identity| identity == self.identity)
-            && is_directory(&self.root.join(LOCAL_DIR))
+        self.anchor.check_root(self.fs.as_ref()).is_ok()
     }
 }
 

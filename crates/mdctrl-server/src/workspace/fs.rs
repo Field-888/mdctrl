@@ -23,8 +23,9 @@ pub(crate) trait Fs: Send + Sync {
     fn create_exclusive(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
     /// Replaces a file atomically.
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
-    /// Adds bytes to the end of an existing file.
-    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Adds bytes to the end of the file that `expected` describes. Fails and changes nothing when
+    /// the path leads to another file, or when the file has changed.
+    fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
 }
 
@@ -151,8 +152,11 @@ impl Fs for RealFs {
         replace_file(path, bytes)
     }
 
-    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()> {
         let mut file = File::options().append(true).open(path)?;
+        if FsMetadata::from(file.metadata()?) != *expected {
+            return Err(io::Error::other("the file was replaced or changed"));
+        }
         file.write_all(bytes)?;
         file.sync_all()
     }
@@ -174,15 +178,43 @@ pub(crate) fn probe(fs: &dyn Fs, path: &Path, follow: bool) -> io::Result<Option
 }
 
 /// Reads a small regular file. Fails with [`io::ErrorKind::FileTooLarge`] above `limit` bytes.
+///
+/// Links are followed. Use [`read_direct`] for files that belong to one workspace only.
 pub(crate) fn read_limited(fs: &dyn Fs, path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_checked(fs, path, true, limit).map(|(bytes, _)| bytes)
+}
+
+/// Reads a small regular file that is not reached through a symbolic link, and returns the facts
+/// of the open file. The caller decides whether it may have further names.
+pub(crate) fn read_direct(
+    fs: &dyn Fs,
+    path: &Path,
+    limit: u64,
+) -> io::Result<(Vec<u8>, FsMetadata)> {
+    read_checked(fs, path, false, limit)
+}
+
+fn read_checked(
+    fs: &dyn Fs,
+    path: &Path,
+    follow: bool,
+    limit: u64,
+) -> io::Result<(Vec<u8>, FsMetadata)> {
     // Opening a pipe would block, so the kind is checked first.
-    if fs.metadata(path, true)?.kind != FsKind::File {
+    let found = fs.metadata(path, follow)?;
+    if found.kind != FsKind::File {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut file = fs.open(path)?;
+    // The path may lead to another file by now.
+    let opened = file.metadata()?;
+    if opened.kind != FsKind::File || opened.identity != found.identity {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut bytes = Vec::new();
-    fs.open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).is_ok_and(|length| length <= limit) {
-        Ok(bytes)
+        Ok((bytes, opened))
     } else {
         Err(io::ErrorKind::FileTooLarge.into())
     }

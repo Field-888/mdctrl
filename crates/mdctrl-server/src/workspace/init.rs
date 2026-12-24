@@ -9,16 +9,21 @@ use std::path::Path;
 use ignore::gitignore::GitignoreBuilder;
 use mdctrl_core::{ErrorReport, WorkspaceError};
 
-use super::fs::{Fs, FsKind, probe, read_limited};
+use super::fs::{Fs, FsKind, FsMetadata, probe, read_direct};
 use super::meta::{META_FILE, WorkspaceMeta};
 use super::root::{LOCAL_DIR, SHARED_CONFIG};
 use crate::assembly::InitItem;
-use crate::logging::Log;
 
 /// Path of the local configuration relative to the workspace root.
 pub(crate) const LOCAL_CONFIG: &str = ".mdctrl/config/local.toml";
-const GIT_IGNORE: &str = ".gitignore";
+pub(super) const GIT_IGNORE: &str = ".gitignore";
+/// Content of a new `.gitignore`.
+pub(super) const IGNORE_LINE: &str = ".mdctrl/\n";
+/// Largest `.gitignore` that gains a line.
 const GIT_IGNORE_LIMIT: u64 = 1024 * 1024;
+/// Largest rule file that is read: the limit and the longest line that can be added to it, so that
+/// an initialized workspace can be initialized again.
+pub(super) const MAX_RULE_BYTES: u64 = GIT_IGNORE_LIMIT + "\r\n.mdctrl/\r\n".len() as u64;
 
 /// Parents come before their children.
 const LOCAL_DIRS: [&str; 6] = [
@@ -30,12 +35,12 @@ const LOCAL_DIRS: [&str; 6] = [
     ".mdctrl/logs",
 ];
 
-const LOCAL_TEMPLATE: &str = "\
+pub(super) const LOCAL_TEMPLATE: &str = "\
 # Local mdctrl settings for this machine. This file is not shared.
 # Values here override mdctrl.toml where a key may be set locally.
 ";
 
-const SHARED_TEMPLATE: &str = "\
+pub(super) const SHARED_TEMPLATE: &str = "\
 # Shared mdctrl settings. Commit this file.
 #
 # Example:
@@ -107,6 +112,16 @@ pub(crate) fn create_meta(
     root: &Path,
     meta: &WorkspaceMeta,
 ) -> Result<(), ErrorReport> {
+    let path = root.join(META_FILE);
+    let is_reserved = |found: FsMetadata| {
+        found.kind == FsKind::File && found.size == 0 && found.links.is_none_or(|links| links == 1)
+    };
+    // Where hard links do not exist, an interruption leaves an empty file, see `create_file`.
+    if fs.metadata(&path, false).is_ok_and(is_reserved) {
+        return fs
+            .replace(&path, meta.to_toml().as_bytes())
+            .map_err(|_| not_writable(META_FILE));
+    }
     if ensure_file(fs, root, META_FILE, &meta.to_toml())? {
         return Ok(());
     }
@@ -114,47 +129,6 @@ pub(crate) fn create_meta(
     Err(super::meta::state_invalid(
         "`.mdctrl/meta.toml` appeared during the initialization",
     ))
-}
-
-/// Removes temporary files that an interrupted write left behind. Call this only while the lock
-/// is held.
-pub(crate) fn remove_leftovers(fs: &dyn Fs, root: &Path, log: &Log) {
-    remove_temporary_files(fs, root, &[SHARED_CONFIG, GIT_IGNORE], log);
-    for name in [META_FILE, LOCAL_CONFIG] {
-        let path = root.join(name);
-        if let (Some(directory), Some(name)) = (path.parent(), path.file_name()) {
-            remove_temporary_files(fs, directory, &[&name.to_string_lossy()], log);
-        }
-    }
-}
-
-/// Removes `<name>.tmp-<digits>-<digits>` for the given names.
-pub(crate) fn remove_temporary_files(fs: &dyn Fs, directory: &Path, names: &[&str], log: &Log) {
-    let is_temporary = |entry: &str| {
-        names.iter().any(|name| {
-            entry
-                .strip_prefix(name)
-                .and_then(|rest| rest.strip_prefix(".tmp-"))
-                .and_then(|rest| rest.split_once('-'))
-                .is_some_and(|(pid, number)| {
-                    let is_number = |text: &str| {
-                        !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-                    };
-                    is_number(pid) && is_number(number)
-                })
-        })
-    };
-    // A leftover does no harm, so failures are only reported.
-    let Ok(entries) = fs.read_dir(directory) else {
-        return;
-    };
-    for entry in entries {
-        let is_leftover =
-            entry.kind == FsKind::File && entry.name.to_str().is_some_and(is_temporary);
-        if is_leftover && fs.remove_file(&directory.join(&entry.name)).is_err() {
-            log.warn("cannot remove a temporary file of an interrupted write");
-        }
-    }
 }
 
 fn ensure_dir(fs: &dyn Fs, root: &Path, name: &str) -> Result<bool, ErrorReport> {
@@ -185,6 +159,14 @@ fn ensure_file(fs: &dyn Fs, root: &Path, name: &str, content: &str) -> Result<bo
     };
     let mut existing = is_file().map_err(|_| super::root::unchecked(name))?;
     if existing.is_none() {
+        // The directory was checked before, but it may have been exchanged for a link.
+        if let Some(parent) = path.parent()
+            && !fs
+                .metadata(parent, false)
+                .is_ok_and(|found| found.kind == FsKind::Directory)
+        {
+            return Err(super::root::unchecked(name));
+        }
         match fs.create_exclusive(&path, content.as_bytes()) {
             Ok(()) => return Ok(true),
             // Created by someone else in the meantime. Their content stays.
@@ -204,27 +186,23 @@ fn ensure_file(fs: &dyn Fs, root: &Path, name: &str, content: &str) -> Result<bo
 /// Makes `.gitignore` cover the local state. Returns whether the file changed.
 fn ensure_ignored(fs: &dyn Fs, root: &Path) -> io::Result<bool> {
     let path = root.join(GIT_IGNORE);
-    let Some(metadata) = probe(fs, &path, false)? else {
-        match fs.create_exclusive(&path, format!("{LOCAL_DIR}/\n").as_bytes()) {
-            Ok(()) => return Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return ensure_ignored_in(fs, &path);
-            }
-            Err(error) => return Err(error),
+    if probe(fs, &path, false)?.is_none() {
+        match fs.create_exclusive(&path, IGNORE_LINE.as_bytes()) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            created => return created.map(|()| true),
         }
-    };
-    match metadata.kind {
-        FsKind::File => ensure_ignored_in(fs, &path),
-        // Appending would change a file somewhere else.
-        _ if covers_local_state(&read_limited(fs, &path, GIT_IGNORE_LIMIT)?) => Ok(false),
-        _ => Err(io::ErrorKind::InvalidInput.into()),
     }
-}
-
-fn ensure_ignored_in(fs: &dyn Fs, path: &Path) -> io::Result<bool> {
-    let content = read_limited(fs, path, GIT_IGNORE_LIMIT)?;
+    // Git does not follow a symbolic link here, so its target proves nothing.
+    let (content, opened) = read_direct(fs, &path, MAX_RULE_BYTES)?;
     if covers_local_state(&content) {
         return Ok(false);
+    }
+    if opened.size > GIT_IGNORE_LIMIT {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    // The other name may be a file outside the workspace.
+    if opened.links.is_some_and(|links| links != 1) {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     let newline = if content.windows(2).any(|pair| pair == b"\r\n") {
         "\r\n"
@@ -233,7 +211,8 @@ fn ensure_ignored_in(fs: &dyn Fs, path: &Path) -> io::Result<bool> {
     };
     let is_open_line = content.last().is_some_and(|last| *last != b'\n');
     let separator = if is_open_line { newline } else { "" };
-    fs.append(path, format!("{separator}{LOCAL_DIR}/{newline}").as_bytes())?;
+    let line = format!("{separator}{LOCAL_DIR}/{newline}");
+    fs.append(&path, &opened, line.as_bytes())?;
     Ok(true)
 }
 

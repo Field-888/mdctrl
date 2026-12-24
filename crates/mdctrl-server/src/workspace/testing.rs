@@ -67,9 +67,9 @@ impl<F: Fn(Access, &Path) -> io::Result<()> + Send + Sync> Fs for HookedFs<F> {
         self.0(Access::Change, path)?;
         RealFs.replace(path, bytes)
     }
-    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()> {
         self.0(Access::Change, path)?;
-        RealFs.append(path, bytes)
+        RealFs.append(path, expected, bytes)
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.0(Access::Change, path)?;

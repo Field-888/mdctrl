@@ -3,6 +3,7 @@
 //! The file proves nothing: a crash leaves it behind, and only the lock tells whether a server is
 //! alive. A process that finds the workspace locked reads it to describe the holder.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,13 +13,14 @@ use mdctrl_protocol::domain::workspace::{LockInfo, LockMode};
 use mdctrl_protocol::{ProtocolVersion, Timestamp, WireSchemaVersion, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
-use super::fs::{Fs, read_limited};
-use super::init::remove_temporary_files;
-use super::root::LOCAL_DIR;
+use super::anchor::Anchor;
+use super::fs::{Fs, read_direct};
+use super::leftovers;
 use crate::logging::Log;
 use crate::util::Clock;
 
-const FILE: &str = "server.json";
+/// Path of the file relative to the workspace root.
+pub(super) const SERVER_FILE: &str = ".mdctrl/server.json";
 const FORMAT: u32 = 1;
 const MAX_BYTES: u64 = 64 * 1024;
 /// On Windows a reader that has the file open for a moment blocks its replacement.
@@ -65,6 +67,7 @@ struct Holder {
 /// File of the server that holds the lock.
 pub(crate) struct ServerFile {
     fs: Arc<dyn Fs>,
+    anchor: Anchor,
     path: PathBuf,
     content: Content,
 }
@@ -74,14 +77,15 @@ impl ServerFile {
     pub(crate) fn new(
         fs: Arc<dyn Fs>,
         clock: &dyn Clock,
-        root: &Path,
+        anchor: Anchor,
         workspace_id: WorkspaceId,
     ) -> Self {
         let (pid, started_at) = (std::process::id(), clock.now());
         let millis = started_at.unix_millis().unwrap_or_default();
         Self {
             fs,
-            path: root.join(LOCAL_DIR).join(FILE),
+            path: anchor.root().join(SERVER_FILE),
+            anchor,
             content: Content {
                 format: FORMAT,
                 instance_id: format!("{pid}-{millis}"),
@@ -111,6 +115,8 @@ impl ServerFile {
     }
 
     /// Writes the file with a new state. A failure is logged and does not stop the server.
+    ///
+    /// Nothing is written when another directory has taken the place of the workspace.
     pub(crate) fn write(&mut self, state: ServerState, log: &Log) {
         self.content.state = state;
         let Ok(bytes) = serde_json::to_vec_pretty(&self.content) else {
@@ -118,7 +124,11 @@ impl ServerFile {
             return;
         };
         for attempt in 1..=WRITE_ATTEMPTS {
-            match self.fs.replace(&self.path, &bytes) {
+            let written = self
+                .anchor
+                .check_state(self.fs.as_ref())
+                .and_then(|()| self.fs.replace(&self.path, &bytes));
+            match written {
                 Ok(()) => return,
                 Err(error) if attempt == WRITE_ATTEMPTS => {
                     log.warn(&format!("cannot write server.json: {}", error.kind()));
@@ -129,19 +139,28 @@ impl ServerFile {
     }
 
     /// Deletes the file. Call this only while the lock is held.
-    pub(crate) fn remove(&self) -> std::io::Result<()> {
-        match self.fs.remove_file(&self.path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+    ///
+    /// Fails when another directory has taken the place of the workspace, and deletes nothing. The
+    /// file then stays in the original directory until the next start there.
+    pub(crate) fn remove(&self) -> io::Result<()> {
+        let removed = self
+            .anchor
+            .check_state(self.fs.as_ref())
+            .and_then(|()| self.fs.remove_file(&self.path));
+        match removed {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         }
     }
 }
 
 /// Removes what a crashed server left behind. Call this only while the lock is held.
-pub(crate) fn remove_stale(fs: &dyn Fs, root: &Path, log: &Log) {
-    let directory = root.join(LOCAL_DIR);
-    match fs.remove_file(&directory.join(FILE)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+pub(super) fn remove_stale(fs: &dyn Fs, anchor: &Anchor, log: &Log) {
+    let removed = anchor
+        .check_state(fs)
+        .and_then(|()| fs.remove_file(&anchor.root().join(SERVER_FILE)));
+    match removed {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
             log.warn(&format!(
                 "cannot remove the old server.json: {}",
                 error.kind()
@@ -149,7 +168,16 @@ pub(crate) fn remove_stale(fs: &dyn Fs, root: &Path, log: &Log) {
         }
         _ => {}
     }
-    remove_temporary_files(fs, &directory, &[FILE], log);
+    leftovers::remove_of_server_file(fs, anchor, log);
+}
+
+/// Returns whether an interrupted write can have left these bytes.
+pub(super) fn is_beginning(bytes: &[u8]) -> bool {
+    let start = format!("{{\n  \"format\": {FORMAT},\n  \"instance_id\": \"");
+    bytes
+        .iter()
+        .zip(start.bytes())
+        .all(|(found, expected)| *found == expected)
 }
 
 /// Describes the holder of a lock. `None` when the file is missing, damaged or of another
@@ -159,7 +187,11 @@ pub(crate) fn read_holder(
     root: &Path,
     workspace_id: &WorkspaceId,
 ) -> Option<LockHolder> {
-    let bytes = read_limited(fs, &root.join(LOCAL_DIR).join(FILE), MAX_BYTES).ok()?;
+    let (bytes, opened) = read_direct(fs, &root.join(SERVER_FILE), MAX_BYTES).ok()?;
+    // The file is always replaced as a whole, so a second name comes from someone else.
+    if opened.links.is_some_and(|links| links != 1) {
+        return None;
+    }
     let holder: Holder = serde_json::from_slice(&bytes).ok()?;
     if holder.workspace_id != *workspace_id {
         return None;

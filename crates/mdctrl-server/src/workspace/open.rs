@@ -14,9 +14,11 @@ use mdctrl_protocol::domain::workspace::{self as wire, errors};
 use mdctrl_protocol::runtime::WorkspaceInfo;
 use mdctrl_protocol::{ErrorCode, Value};
 
+use super::anchor::Anchor;
 use super::config::{AssembleConfig, ConfigStore};
 use super::fs::{Fs, FsKind, RealFs, probe};
 use super::init::{self, Completed};
+use super::leftovers;
 use super::lock::{LockError, WorkspaceLock};
 use super::meta::{SCHEMA, WorkspaceMeta, state_invalid};
 use super::root::{
@@ -56,6 +58,8 @@ pub(crate) struct OpenedWorkspace {
     pub display_name: String,
     pub config: ConfigStore,
     pub server_file: ServerFile,
+    /// Recognizes the directory again. Everything that uses its files by path needs this.
+    pub anchor: Anchor,
 }
 
 impl OpenedWorkspace {
@@ -96,13 +100,14 @@ pub(crate) fn initialize(host: &Host, options: &InitOptions) -> Result<InitRepor
     let start = options.root_hint.as_ref().unwrap_or(&options.cwd);
     let root = resolve_init_root(fs, start)?;
     let is_new = init::ensure_local_dir(fs, &root)?;
-    let _lock = acquire(fs, &root)?;
+    let (_lock, anchor) = acquire(fs, &root)?;
     let evidence = inspect_state(fs, &root)?;
 
-    server_file::remove_stale(fs, &root, &host.log);
-    init::remove_leftovers(fs, &root, &host.log);
-    let mut report = Completed::default();
+    // Checks the directories, so it comes before anything is deleted or written in them.
     init::ensure_local_layout(fs, &root)?;
+    server_file::remove_stale(fs, &anchor, &host.log);
+    leftovers::remove(fs, &anchor, &host.log);
+    let mut report = Completed::default();
     if is_new {
         report.created.push(InitItem::LocalStateDir);
     } else {
@@ -110,6 +115,7 @@ pub(crate) fn initialize(host: &Host, options: &InitOptions) -> Result<InitRepor
     }
     init::ensure_local_config(fs, &root, &mut report)?;
     init::ensure_shared_files(fs, &root, &mut report)?;
+    anchor.require_state(fs)?;
     let meta = match evidence.meta {
         Some(meta) => {
             report.skipped.push(InitItem::MetaFile);
@@ -153,7 +159,7 @@ pub(crate) fn open(
             }
         }
     }
-    let lock = acquire(fs, &root)?;
+    let (lock, anchor) = acquire(fs, &root)?;
     let Evidence { mut markers, meta } = inspect_state(fs, &root)?;
     let may_complete = mode == StartupMode::Full && markers.has_shared_config;
     if meta.is_none() && !may_complete {
@@ -161,16 +167,20 @@ pub(crate) fn open(
     }
     let config = ConfigStore::load(fs, &root, host.assemble_config)?;
 
-    server_file::remove_stale(fs, &root, &host.log);
     if mode == StartupMode::Full {
-        init::remove_leftovers(fs, &root, &host.log);
+        // Checks the directories, so it comes before anything is deleted or written in them.
         init::ensure_local_layout(fs, &root)?;
+    }
+    server_file::remove_stale(fs, &anchor, &host.log);
+    if mode == StartupMode::Full {
+        leftovers::remove(fs, &anchor, &host.log);
     }
     let meta = match meta {
         Some(meta) => meta,
         None => {
             let meta = WorkspaceMeta::generate(host.clock.as_ref())?;
             init::ensure_local_config(fs, &root, &mut Completed::default())?;
+            anchor.require_state(fs)?;
             init::create_meta(fs, &root, &meta)?;
             markers.has_local_state = true;
             meta
@@ -189,7 +199,7 @@ pub(crate) fn open(
     let mut server_file = ServerFile::new(
         Arc::clone(&host.fs),
         host.clock.as_ref(),
-        &root,
+        anchor.clone(),
         workspace.id().clone(),
     );
     server_file.write(ServerState::Starting, &host.log);
@@ -198,19 +208,20 @@ pub(crate) fn open(
         workspace,
         config,
         server_file,
+        anchor,
     };
     Ok((lock, opened))
 }
 
 /// Takes the lock, or describes who holds it.
-fn acquire(fs: &dyn Fs, root: &Path) -> Result<WorkspaceLock, ErrorReport> {
+fn acquire(fs: &dyn Fs, root: &Path) -> Result<(WorkspaceLock, Anchor), ErrorReport> {
     let local_dir: PathBuf = root.join(LOCAL_DIR);
     match fs.metadata(&local_dir, false).map(|found| found.kind) {
         Ok(FsKind::Directory) => {}
         Ok(_) => return Err(state_invalid("`.mdctrl` is not a directory")),
         Err(_) => return Err(unchecked(LOCAL_DIR)),
     }
-    WorkspaceLock::acquire(&local_dir).map_err(|error| match error {
+    let lock = WorkspaceLock::acquire(&local_dir).map_err(|error| match error {
         LockError::Held => {
             let meta = WorkspaceMeta::read(fs, root).ok().flatten();
             let holder =
@@ -225,7 +236,9 @@ fn acquire(fs: &dyn Fs, root: &Path) -> Result<WorkspaceLock, ErrorReport> {
                 area: "lock".to_owned(),
             })
         }
-    })
+    })?;
+    let anchor = Anchor::new(fs, root, &lock)?;
+    Ok((lock, anchor))
 }
 
 /// Reads the persistent state without changing it.

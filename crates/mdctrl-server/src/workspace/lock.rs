@@ -7,8 +7,10 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::path::Path;
 
+use super::fs::FsMetadata;
+
 /// Name of the lock file inside the local state directory.
-const LOCK_FILE: &str = "lock";
+pub(super) const LOCK_FILE: &str = "lock";
 
 /// Held lock. Dropping it releases the workspace.
 #[derive(Debug)]
@@ -54,6 +56,11 @@ impl WorkspaceLock {
                 .map_err(LockError::Unavailable)
         };
         let file = open()?;
+        // With a second name the lock may belong to another workspace as well.
+        let opened: FsMetadata = file.metadata().map_err(LockError::Unavailable)?.into();
+        if opened.links.is_some_and(|links| links != 1) {
+            return Err(LockError::Unavailable(io::ErrorKind::InvalidInput.into()));
+        }
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(LockError::Held),
@@ -63,6 +70,11 @@ impl WorkspaceLock {
             Err(TryLockError::WouldBlock) => Ok(Self { file }),
             _ => Err(LockError::Unreliable),
         }
+    }
+
+    /// Facts about the open file, whatever its path leads to by now.
+    pub(super) fn metadata(&self) -> io::Result<FsMetadata> {
+        self.file.metadata().map(Into::into)
     }
 
     /// Keeps the workspace locked until the process ends.

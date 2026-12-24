@@ -14,6 +14,7 @@ use mdctrl_core::{ConfigAssembly, ConfigLayer, ConfigOverrides, EffectiveConfig,
 use mdctrl_protocol::domain::workspace::WorkspaceState;
 use mdctrl_protocol::{ErrorInfo, Value};
 
+use super::boundary_tests::LEFTOVERS;
 use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::lock::{LockError, WorkspaceLock};
 use super::open::{Host, OpenedWorkspace, initialize, open};
@@ -33,9 +34,9 @@ const ALL_ITEMS: [InitItem; 5] = [
     InitItem::SharedConfig,
     InitItem::MetaFile,
 ];
-const META: &str = ".mdctrl/meta.toml";
+pub(super) const META: &str = ".mdctrl/meta.toml";
 
-fn init_with(host: &Host, root: &Path) -> Result<InitReport, ErrorInfo> {
+pub(super) fn init_with(host: &Host, root: &Path) -> Result<InitReport, ErrorInfo> {
     let options = InitOptions {
         root_hint: None,
         cwd: root.to_path_buf(),
@@ -43,19 +44,22 @@ fn init_with(host: &Host, root: &Path) -> Result<InitReport, ErrorInfo> {
     initialize(host, &options).map_err(report_to_error_info)
 }
 
-fn init(root: &Path) -> Result<InitReport, ErrorInfo> {
+pub(super) fn init(root: &Path) -> Result<InitReport, ErrorInfo> {
     init_with(&Host::default(), root)
 }
 
-fn start(root: &Path, mode: StartupMode) -> Result<(WorkspaceLock, OpenedWorkspace), ErrorInfo> {
+pub(super) fn start(
+    root: &Path,
+    mode: StartupMode,
+) -> Result<(WorkspaceLock, OpenedWorkspace), ErrorInfo> {
     open(&Host::default(), root, mode).map_err(report_to_error_info)
 }
 
-fn code<T>(result: Result<T, ErrorInfo>) -> String {
+pub(super) fn code<T>(result: Result<T, ErrorInfo>) -> String {
     result.err().expect("expected a failure").code.to_string()
 }
 
-fn detail(info: &ErrorInfo, key: &str) -> Option<Value> {
+pub(super) fn detail(info: &ErrorInfo, key: &str) -> Option<Value> {
     match &info.details {
         Some(Value::Object(entries)) => entries.get(key).cloned(),
         _ => None,
@@ -63,7 +67,7 @@ fn detail(info: &ErrorInfo, key: &str) -> Option<Value> {
 }
 
 /// Relative path and content of every file. The lock file is left out.
-fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, directory: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
@@ -80,7 +84,7 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     found
 }
 
-const VALID_META: &str = "workspace_id = \"ws-test\"\nschema_version = 1\n";
+pub(super) const VALID_META: &str = "workspace_id = \"ws-test\"\nschema_version = 1\n";
 
 // Initialization.
 
@@ -299,8 +303,8 @@ impl Fs for AbortingFs {
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.count(RealFs.replace(path, bytes))
     }
-    fn append(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.count(RealFs.append(path, bytes))
+    fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()> {
+        self.count(RealFs.append(path, expected, bytes))
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         RealFs.remove_file(path)
@@ -340,22 +344,21 @@ fn an_interrupted_initialization_can_be_completed() {
 #[test]
 fn leftovers_of_interrupted_writes_are_removed() {
     let directory = TempDir::new();
-    let ours = [
-        "mdctrl.toml.tmp-12-0",
-        ".gitignore.tmp-12-3",
-        ".mdctrl/meta.toml.tmp-9-1",
-        ".mdctrl/server.json.tmp-9-1",
-        ".mdctrl/config/local.toml.tmp-9-1",
+    let content = LEFTOVERS[0].1;
+    let others = [
+        ("mdctrl.toml.tmp-x-0", content),
+        ("mdctrl.toml.tmp-1", content),
+        ("a.tmp-1-1", content),
+        ("mdctrl.toml.tmp-1-1", "x"),
     ];
-    let others = ["mdctrl.toml.tmp-x-0", "mdctrl.toml.tmp-1", "a.tmp-1-1"];
-    for name in ours.iter().chain(&others) {
-        directory.write(name, "x");
+    for (name, content) in LEFTOVERS.iter().chain(&others) {
+        directory.write(name, content);
     }
     init(directory.path()).unwrap();
-    for name in ours {
+    for (name, _) in LEFTOVERS {
         assert!(!directory.path().join(name).exists(), "{name}");
     }
-    for name in others {
+    for (name, _) in others {
         assert!(directory.path().join(name).exists(), "{name}");
     }
 }

@@ -171,7 +171,7 @@ impl WorkspaceState {
         let host = &context.host;
         let root = context.workspace.root().path();
         let rules = ScanRules::new(root, &context.config.active().effective)?;
-        let workspace = WorkspaceHandle::new(Arc::clone(&host.fs), root.to_path_buf(), rules)?;
+        let workspace = WorkspaceHandle::new(Arc::clone(&host.fs), context.anchor.clone(), rules);
         let log = host.log.clone();
         let scanner = WorkerPool::start(
             &context.threads,
