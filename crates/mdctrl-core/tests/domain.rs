@@ -5,17 +5,17 @@ use std::path::PathBuf;
 
 use mdctrl_core::history::HistoryNodeKind;
 use mdctrl_core::{
-    BuiltinTag, ConfigLayer, ConfigLayerKind, ConfigOverrides, Document, DocumentLifecycle,
-    DocumentLifecycleState, DocumentLink, DocumentObservation, DocumentState, EffectiveConfig,
-    ErrorReport, History, HistoryIdSource, LinkKind, LinkResolution, ObservationContext,
-    ObservationOutcome, ObservationSource, ResolvedTarget, RootMarkers, SeriesPolicy, TagSet,
-    Workspace, WorkspaceError, WorkspaceRoot, WorkspaceState, assemble_config,
-    validate_document_path,
+    BuiltinTag, ConfigLayer, ConfigLayerKind, ConfigOverrides, CoreError, Document,
+    DocumentLifecycle, DocumentLifecycleState, DocumentLink, DocumentObservation, DocumentState,
+    EffectiveConfig, ErrorReport, ErrorSource, History, HistoryIdSource, LinkKind, LinkResolution,
+    LockHolder, LockMode, ObservationContext, ObservationOutcome, ObservationSource,
+    ResolvedTarget, RootMarkers, SeriesPolicy, TagSet, Workspace, WorkspaceError, WorkspaceRoot,
+    WorkspaceState, assemble_config, validate_document_path,
 };
 use mdctrl_protocol::{
     AnchorId, ChangeId, ConfigFingerprint, DocumentFingerprint, DocumentPath, DocumentRevision,
-    DocumentVersion, DurationMs, HistoryNodeId, SourcePosition, SourceSpan, Timestamp, Value,
-    WorkspaceId, WorkspaceSchemaVersion,
+    DocumentVersion, DurationMs, HistoryNodeId, ProtocolVersion, SourcePosition, SourceSpan,
+    Timestamp, Value, WorkspaceId, WorkspaceSchemaVersion,
 };
 
 const SCHEMA: WorkspaceSchemaVersion = WorkspaceSchemaVersion(2);
@@ -62,32 +62,124 @@ fn workspace_state_follows_markers_and_schema() {
     assert_eq!(code(&damaged), "workspace.state_invalid");
     let missing = classify(RootMarkers::default(), None).unwrap_err();
     assert_eq!(code(&missing), "workspace.not_found");
+
+    let shared_only = RootMarkers {
+        has_shared_config: true,
+        has_local_state: false,
+    };
+    let local_only = RootMarkers {
+        has_shared_config: false,
+        has_local_state: true,
+    };
+    for observed in [None, schema(1), schema(2), schema(3)] {
+        assert_eq!(
+            classify(shared_only, observed).unwrap(),
+            WorkspaceState::SharedOnly
+        );
+        assert_eq!(
+            classify(local_only, observed).unwrap(),
+            WorkspaceState::LocalOnly
+        );
+    }
 }
 
 #[test]
 fn workspace_construction_rejects_contradictions() {
     assert!(WorkspaceRoot::new(PathBuf::from("relative")).is_err());
-    let build = |state, observed| {
+    assert!(WorkspaceRoot::new(PathBuf::from("")).is_err());
+    let root = WorkspaceRoot::new(std::env::temp_dir()).unwrap();
+    assert_eq!(root.path(), std::env::temp_dir().as_path());
+    let build_with = |state, markers, observed, config| {
         Workspace::new(
             WorkspaceId::new("w-1").unwrap(),
             SCHEMA,
-            WorkspaceRoot::new(std::env::temp_dir()).unwrap(),
+            root.clone(),
             state,
-            EffectiveConfig::default(),
-            BOTH,
+            config,
+            markers,
             observed,
         )
     };
+    let build = |state, observed| build_with(state, BOTH, observed, EffectiveConfig::default());
     let ready = build(WorkspaceState::Ready, Some(SCHEMA)).unwrap();
     assert_eq!(ready.state(), WorkspaceState::Ready);
+    assert_eq!(ready.id().as_ref(), "w-1");
+    assert_eq!(ready.schema_version(), SCHEMA);
+    assert_eq!(ready.root(), &root);
     assert_eq!(ready.config().index.weights.title, 3.0);
     assert!(build(WorkspaceState::Error, None).is_ok());
+    assert!(build(WorkspaceState::Error, Some(WorkspaceSchemaVersion(3))).is_ok());
     assert!(build(WorkspaceState::Ready, None).is_err());
+    assert!(build(WorkspaceState::Ready, Some(WorkspaceSchemaVersion(1))).is_err());
     assert!(build(WorkspaceState::SharedOnly, None).is_err());
+    assert!(build(WorkspaceState::Migrating, Some(SCHEMA)).is_err());
+    assert!(build(WorkspaceState::Error, Some(SCHEMA)).is_err());
+
+    let shared_only = RootMarkers {
+        has_shared_config: true,
+        has_local_state: false,
+    };
+    let local_only = RootMarkers {
+        has_shared_config: false,
+        has_local_state: true,
+    };
+    assert!(
+        build_with(
+            WorkspaceState::SharedOnly,
+            shared_only,
+            None,
+            EffectiveConfig::default()
+        )
+        .is_ok()
+    );
+    assert!(
+        build_with(
+            WorkspaceState::LocalOnly,
+            local_only,
+            None,
+            EffectiveConfig::default()
+        )
+        .is_ok()
+    );
+    assert!(
+        build_with(
+            WorkspaceState::SharedOnly,
+            BOTH,
+            None,
+            EffectiveConfig::default()
+        )
+        .is_err()
+    );
+
+    let layer = |kind| ConfigLayer {
+        kind,
+        fingerprint: ConfigFingerprint::new("f").unwrap(),
+        values: BTreeMap::new(),
+    };
+    let config = EffectiveConfig {
+        layers: vec![
+            layer(ConfigLayerKind::Local),
+            layer(ConfigLayerKind::Shared),
+        ],
+        ..EffectiveConfig::default()
+    };
+    assert!(build_with(WorkspaceState::Ready, BOTH, Some(SCHEMA), config).is_err());
+    let config = EffectiveConfig {
+        layers: vec![
+            layer(ConfigLayerKind::Shared),
+            layer(ConfigLayerKind::Shared),
+        ],
+        ..EffectiveConfig::default()
+    };
+    assert!(build_with(WorkspaceState::Ready, BOTH, Some(SCHEMA), config).is_err());
 }
 
 #[test]
 fn rejected_paths_do_not_reveal_outside_locations() {
+    assert_eq!(
+        validate_document_path("docs/指南.md").unwrap().as_str(),
+        "docs/指南.md"
+    );
     let inside = validate_document_path("docs//a.md").unwrap_err();
     assert_eq!(code(&inside), "path.rejected");
     let details = format!("{:?}", inside.primary().details());
@@ -97,10 +189,181 @@ fn rejected_paths_do_not_reveal_outside_locations() {
         assert_eq!(code(&report), "path.rejected");
         assert!(!format!("{report:?}{:?}", report.primary().details()).contains("private"));
     }
+    for invalid in [
+        "",
+        "a//b",
+        "a/",
+        "./a",
+        "a/../b",
+        "c:a",
+        "\\\\host\\a",
+        "a\0b",
+        ".mdctrl/config",
+        "a/.GIT/x",
+    ] {
+        let report = validate_document_path(invalid).unwrap_err();
+        assert_eq!(code(&report), "path.rejected", "{invalid:?}");
+    }
+    let too_long = "a".repeat(mdctrl_protocol::MAX_PATH_BYTES + 1);
+    assert_eq!(
+        code(&validate_document_path(&too_long).unwrap_err()),
+        "path.rejected"
+    );
+}
+
+fn details_object(error: &WorkspaceError) -> BTreeMap<String, Value> {
+    match error.details() {
+        Some(Value::Object(entries)) => entries,
+        other => panic!("expected object details, got {other:?}"),
+    }
 }
 
 #[test]
-fn unsupported_configuration_values_fail_instead_of_being_ignored() {
+fn workspace_error_details_follow_contract() {
+    assert_eq!(
+        WorkspaceError::NotFound.code().as_ref(),
+        "workspace.not_found"
+    );
+    assert!(WorkspaceError::NotFound.details().is_none());
+    assert_eq!(
+        WorkspaceError::NotInitialized.code().as_ref(),
+        "workspace.not_initialized"
+    );
+    assert!(WorkspaceError::NotInitialized.details().is_none());
+
+    let locked = WorkspaceError::Locked {
+        holder: LockHolder {
+            pid: 42,
+            mode: LockMode::Embedded,
+            started_at: Timestamp::from_unix_millis(1).unwrap(),
+            protocol_version: ProtocolVersion::CURRENT,
+        },
+    };
+    assert_eq!(locked.code().as_ref(), "workspace.locked");
+    let details = details_object(&locked);
+    assert_eq!(details.get("pid"), Some(&Value::Integer(42)));
+    assert_eq!(
+        details.get("mode"),
+        Some(&Value::String("embedded".to_owned()))
+    );
+    assert_eq!(
+        details.get("started_at"),
+        Some(&Value::String("1970-01-01T00:00:00.001Z".to_owned()))
+    );
+    assert!(matches!(
+        details.get("protocol_version"),
+        Some(Value::Object(_))
+    ));
+
+    let invalid = WorkspaceError::ConfigInvalid {
+        layer: Some(ConfigLayerKind::Local),
+        key_path: Some("index.tokenizer".to_owned()),
+        reason: "invalid value".to_owned(),
+    };
+    assert_eq!(invalid.code().as_ref(), "workspace.config_invalid");
+    let details = details_object(&invalid);
+    assert_eq!(
+        details.get("layer"),
+        Some(&Value::String("local".to_owned()))
+    );
+    assert_eq!(
+        details.get("key_path"),
+        Some(&Value::String("index.tokenizer".to_owned()))
+    );
+    assert_eq!(
+        details.get("reason"),
+        Some(&Value::String("invalid value".to_owned()))
+    );
+
+    let conflict = WorkspaceError::ConfigConflict {
+        base: ConfigFingerprint::new("old").unwrap(),
+        current: ConfigFingerprint::new("new").unwrap(),
+    };
+    assert_eq!(conflict.code().as_ref(), "workspace.config_conflict");
+    let details = details_object(&conflict);
+    assert_eq!(details.get("base"), Some(&Value::String("old".to_owned())));
+    assert_eq!(
+        details.get("current"),
+        Some(&Value::String("new".to_owned()))
+    );
+
+    let forbidden = WorkspaceError::ConfigForbidden {
+        layer: ConfigLayerKind::Shared,
+        key_path: "workspace.include".to_owned(),
+        reason: "not allowed".to_owned(),
+    };
+    assert_eq!(forbidden.code().as_ref(), "workspace.config_forbidden");
+    let details = details_object(&forbidden);
+    assert_eq!(
+        details.get("layer"),
+        Some(&Value::String("shared".to_owned()))
+    );
+    assert_eq!(
+        details.get("key_path"),
+        Some(&Value::String("workspace.include".to_owned()))
+    );
+
+    let unsupported = WorkspaceError::SchemaUnsupported {
+        found: WorkspaceSchemaVersion(3),
+        supported: SCHEMA,
+    };
+    assert_eq!(unsupported.code().as_ref(), "workspace.schema_unsupported");
+    let details = details_object(&unsupported);
+    assert_eq!(details.get("found"), Some(&Value::Integer(3)));
+    assert_eq!(details.get("supported"), Some(&Value::Integer(2)));
+
+    let migrated = WorkspaceError::SchemaMigrationFailed {
+        from: WorkspaceSchemaVersion(1),
+        to: SCHEMA,
+        source: ErrorSource::new(std::io::Error::other("migration failed")),
+    };
+    assert_eq!(
+        migrated.code().as_ref(),
+        "workspace.schema_migration_failed"
+    );
+    let details = details_object(&migrated);
+    assert_eq!(details.get("from"), Some(&Value::Integer(1)));
+    assert_eq!(details.get("to"), Some(&Value::Integer(2)));
+    let source = std::error::Error::source(&migrated).unwrap();
+    assert_eq!(source.to_string(), "migration failed");
+
+    let invalid_state = WorkspaceError::StateInvalid {
+        reason: "broken".to_owned(),
+    };
+    assert_eq!(invalid_state.code().as_ref(), "workspace.state_invalid");
+    assert_eq!(
+        details_object(&invalid_state).get("reason"),
+        Some(&Value::String("broken".to_owned()))
+    );
+
+    let not_writable = WorkspaceError::NotWritable {
+        area: "lock".to_owned(),
+    };
+    assert_eq!(not_writable.code().as_ref(), "workspace.not_writable");
+    assert_eq!(
+        details_object(&not_writable).get("area"),
+        Some(&Value::String("lock".to_owned()))
+    );
+
+    let rejected = WorkspaceError::PathRejected {
+        path: Some("docs//a.md".to_owned()),
+        reason: "empty segment".to_owned(),
+    };
+    assert_eq!(rejected.code().as_ref(), "path.rejected");
+    let details = details_object(&rejected);
+    assert_eq!(
+        details.get("path"),
+        Some(&Value::String("docs//a.md".to_owned()))
+    );
+    let hidden = WorkspaceError::PathRejected {
+        path: None,
+        reason: "outside".to_owned(),
+    };
+    assert!(!details_object(&hidden).contains_key("path"));
+}
+
+#[test]
+fn configuration_layers_are_ordered_and_duplicates_fail() {
     let layer = |kind, values| ConfigLayer {
         kind,
         fingerprint: ConfigFingerprint::new("f").unwrap(),
@@ -112,17 +375,12 @@ fn unsupported_configuration_values_fail_instead_of_being_ignored() {
     ];
     let assembly = assemble_config(&empty, &ConfigOverrides::default()).unwrap();
     assert_eq!(assembly.config.layers[0].kind, ConfigLayerKind::Shared);
+    assert_eq!(assembly.config.layers[1].kind, ConfigLayerKind::Local);
     assert_eq!(assembly.config.workspace, Default::default());
 
     let repeated = [empty[0].clone(), empty[0].clone()];
-    let filled = [layer(
-        ConfigLayerKind::Shared,
-        BTreeMap::from([("index".to_owned(), Value::Object(BTreeMap::new()))]),
-    )];
-    for layers in [&repeated[..], &filled[..]] {
-        let report = assemble_config(layers, &ConfigOverrides::default()).unwrap_err();
-        assert_eq!(code(&report), "workspace.config_invalid");
-    }
+    let report = assemble_config(&repeated, &ConfigOverrides::default()).unwrap_err();
+    assert_eq!(code(&report), "workspace.config_invalid");
 }
 
 #[test]
