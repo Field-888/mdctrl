@@ -3,8 +3,8 @@
 use mdctrl_core::{Bus, BusCommand, BusQuery, CommandId, ErrorReport, QueryId};
 use mdctrl_protocol::validate::check_message_size;
 use mdctrl_protocol::{
-    ByteSize, DocumentPath, Primitive, PrimitiveId, ProtocolError, Reply, RequestId, Response,
-    Validate, ValidationError, Value, codec,
+    ByteSize, DocumentPath, ErrorInfo, LimitKind, Primitive, PrimitiveId, ProtocolError, Reply,
+    RequestId, Response, Validate, ValidationError, Value, codec,
 };
 
 use crate::dispatch::{
@@ -186,7 +186,53 @@ impl Encoder {
             self.log
                 .error(&format!("{} failed: {cause}", self.primitive));
         }
-        Reply::failure(report_to_error_info(report))
+        self.fit(report_to_error_info(report))
+    }
+
+    /// Shortens a failure until it fits into a message.
+    ///
+    /// The code tells most, so it is kept as long as possible. The last form has a fixed size and is
+    /// used without another check.
+    fn fit(&self, info: ErrorInfo) -> Reply<Value> {
+        let is_small = |info: &ErrorInfo| {
+            let reply = Reply::failure(info.clone());
+            self.check_size(reply).is_ok()
+        };
+        if is_small(&info) {
+            return Reply::failure(info);
+        }
+        self.log.warn(&format!(
+            "the error {} of {} was too large and was shortened",
+            info.code, self.primitive
+        ));
+        let mut shorter = info;
+        if let Some(Value::Object(details)) = &mut shorter.details {
+            details.remove("related");
+        }
+        if is_small(&shorter) {
+            return Reply::failure(shorter);
+        }
+        shorter.details = None;
+        shorter.message = shorten(&shorter.message);
+        if is_small(&shorter) {
+            return Reply::failure(shorter);
+        }
+        let kind = LimitKind::MessageBytes;
+        ServerError::LimitExceeded { kind }.into()
+    }
+
+    /// Checks the size of the whole response, because warnings and the envelope count as well.
+    fn check_size(&self, reply: Reply<Value>) -> Result<Reply<Value>, ErrorReport> {
+        let response = Response {
+            id: self.request_id.clone(),
+            primitive: self.primitive.clone(),
+            meta: None,
+            reply,
+        };
+        let size = codec::encode_json(&response).map_err(internal)?.len();
+        check_message_size(size, self.max_message_bytes)
+            .map_err(|error| rejected(ProtocolError::Validation(error)))?;
+        Ok(response.reply)
     }
 
     fn encode_answer<P: Primitive>(
@@ -195,17 +241,18 @@ impl Encoder {
     ) -> Result<Reply<Value>, ErrorReport> {
         answer.value.validate().map_err(internal)?;
         let value = codec::encode_value(&answer.value).map_err(internal)?;
-        let response = Response {
-            id: self.request_id.clone(),
-            primitive: self.primitive.clone(),
-            meta: None,
-            reply: Reply::success(value).with_warnings(answer.warnings),
-        };
-        let size = codec::encode_json(&response).map_err(internal)?.len();
-        check_message_size(size, self.max_message_bytes)
-            .map_err(|error| rejected(ProtocolError::Validation(error)))?;
-        Ok(response.reply)
+        self.check_size(Reply::success(value).with_warnings(answer.warnings))
     }
+}
+
+/// Keeps the beginning of a message, which names the problem.
+fn shorten(message: &str) -> String {
+    const LENGTH: usize = 200;
+    let mut text: String = message.chars().take(LENGTH).collect();
+    if text.len() < message.len() {
+        text.push_str("...");
+    }
+    text
 }
 
 /// Converts a protocol failure, which has the same code on every path.

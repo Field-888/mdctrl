@@ -17,7 +17,9 @@ pub(crate) use self::context::{CancelToken, JobTicket, RequestMessage};
 pub(crate) use self::context::{DispatchContext, JobOutcome, JobSink, ReplySink};
 pub(crate) use self::core::{CoreMessage, CoreSetup, DispatchError, ServerCore};
 pub use self::error::report_to_error_info;
-pub(crate) use self::error::{ReportError, ServerError, describe_for_log, internal, is_retryable};
+pub(crate) use self::error::{
+    ReportError, ServerError, describe_for_log, internal, is_retryable, redact_key_path,
+};
 pub(crate) use self::event::{EventSink, ServerEvent};
 pub(crate) use self::output::{
     Answer, PathReady, QueryContext, QueryOutput, QueryTask, RequestScope,

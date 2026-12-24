@@ -8,7 +8,7 @@ use mdctrl_protocol::base::error as base;
 use mdctrl_protocol::domain::index::{self, IndexState, IndexTaskKind};
 use mdctrl_protocol::domain::{document, history, workspace};
 use mdctrl_protocol::runtime::errors as runtime;
-use mdctrl_protocol::{ErrorCode, ErrorInfo, JobId, LimitKind, Value, codec};
+use mdctrl_protocol::{DocumentPath, ErrorCode, ErrorInfo, JobId, LimitKind, Value, codec};
 
 type BoxedSource = Box<dyn Error + Send + Sync>;
 
@@ -156,7 +156,7 @@ fn project_entry(error: &(dyn CoreError + 'static)) -> ErrorInfo {
     ErrorInfo {
         message: redact_paths(&error.to_string()),
         retryable: is_retryable(&code),
-        details: error.details(),
+        details: error.details().map(|details| redact_details("", details)),
         hint: hint(&code).map(str::to_owned),
         code,
     }
@@ -188,35 +188,94 @@ fn hint(code: &ErrorCode) -> Option<&'static str> {
     .then_some("run `mdctrl init` to create a workspace")
 }
 
+/// Replaces absolute paths in the details of an error, on every level.
+fn redact_details(key: &str, value: Value) -> Value {
+    match value {
+        // A legal document path is relative, whatever its names look like.
+        Value::String(text) if key == "path" && DocumentPath::new(&text).is_ok() => {
+            Value::String(text)
+        }
+        Value::String(text) if key == "key_path" => Value::String(redact_key_path(&text)),
+        Value::String(text) => Value::String(redact_paths(&text)),
+        Value::Array(items) => {
+            let items = items.into_iter().map(|item| redact_details(key, item));
+            Value::Array(items.collect())
+        }
+        Value::Object(entries) => {
+            let entries = entries.into_iter().map(|(key, value)| {
+                let value = redact_details(&key, value);
+                (key, value)
+            });
+            Value::Object(entries.collect())
+        }
+        other => other,
+    }
+}
+
+/// Replaces absolute paths that a configuration file uses as keys.
+///
+/// Keys can contain every character. Without quotes nothing shows where such a key ends, so the
+/// rest is left out.
+pub(crate) fn redact_key_path(path: &str) -> String {
+    let starts = path.char_indices().filter(|(index, _)| {
+        let before = &path[..*index];
+        before.is_empty() || before.ends_with(['.', '"', '\''])
+    });
+    for (start, _) in starts {
+        let (before, rest) = path.split_at(start);
+        if is_absolute_path(rest) {
+            let quote = before.chars().last().filter(|last| *last != '.');
+            let after = quote.and_then(|quote| rest.find(quote).map(|end| &rest[end..]));
+            let after = after.map(redact_key_path).unwrap_or_default();
+            return format!("{before}<path>{after}");
+        }
+    }
+    path.to_owned()
+}
+
 /// Replaces absolute paths in a message.
 ///
-/// A path ends at whitespace or closing punctuation, or at the closing quote when it is quoted.
+/// Inside quotes or backticks a path ends with them, otherwise at whitespace or closing
+/// punctuation.
 fn redact_paths(message: &str) -> String {
     let mut output = String::with_capacity(message.len());
-    let mut previous = None;
+    // The last two characters.
+    let mut previous: [Option<char>; 2] = [None, None];
+    // An apostrophe is no reliable quote, so it counts only directly before the path.
+    let mut open_quote = None;
     let mut rest = message;
     while let Some(character) = rest.chars().next() {
-        let is_word = previous.is_some_and(|previous: char| {
-            previous.is_alphanumeric() || matches!(previous, '/' | '\\' | '.' | '_' | '-' | '~')
-        });
-        let is_url = previous == Some(':') && rest.starts_with("//");
+        let is_name =
+            |character: char| character.is_alphanumeric() || matches!(character, '_' | '-');
+        let is_word = match previous {
+            // The dot of a key path such as `index./srv/a`, not the one of `./a` or `../a`.
+            [Some(before), Some('.')] if is_name(before) || before == '"' => false,
+            [_, Some(last)] => is_name(last) || matches!(last, '/' | '\\' | '.' | '~'),
+            _ => false,
+        };
+        let is_url = previous[1] == Some(':') && rest.starts_with("//");
         if !is_word && !is_url && is_absolute_path(rest) {
-            let quote = previous.filter(|previous| matches!(previous, '"' | '\'' | '`'));
-            let length = rest
-                .find(|end: char| match quote {
-                    Some(quote) => end == quote,
-                    None => {
-                        end.is_whitespace() || matches!(end, '"' | '\'' | '`' | ')' | ',' | ';')
-                    }
+            let quote = previous[1].filter(|last| matches!(last, '"' | '\'' | '`'));
+            let end_of = |quote: Option<char>| quote.and_then(|quote| rest.find(quote));
+            let length = end_of(quote).or_else(|| end_of(open_quote)).or_else(|| {
+                rest.find(|end: char| {
+                    end.is_whitespace() || matches!(end, '"' | '\'' | '`' | ')' | ',' | ';')
                 })
-                .unwrap_or(rest.len());
+            });
             output.push_str("<path>");
-            rest = &rest[length..];
-            previous = Some('>');
+            rest = &rest[length.unwrap_or(rest.len())..];
+            previous = [None, Some('>')];
             continue;
         }
+        if matches!(character, '"' | '`') {
+            open_quote = match open_quote {
+                None => Some(character),
+                Some(open) if open == character => None,
+                open => open,
+            };
+        }
         output.push(character);
-        previous = Some(character);
+        previous = [previous[1], Some(character)];
         rest = &rest[character.len_utf8()..];
     }
     output
@@ -436,6 +495,79 @@ mod tests {
         assert!(!format!("{info:?}").contains("private"));
     }
 
+    /// Errors of the domains whose text comes from files or from the system (A-13).
+    #[test]
+    fn absolute_paths_are_removed_from_details() {
+        let layer = mdctrl_core::ConfigLayerKind::Shared;
+        let secret = "/srv/private docs/a.md";
+        let document = mdctrl_protocol::DocumentPath::new("docs/a.md").unwrap();
+        let reports = [
+            ErrorReport::new(WorkspaceError::ConfigInvalid {
+                layer: Some(layer),
+                key_path: Some(format!("index.{secret}")),
+                reason: format!("`{secret}` is no number"),
+            }),
+            ErrorReport::new(WorkspaceError::ConfigForbidden {
+                layer,
+                key_path: format!("index.\"{secret}\".x"),
+                reason: "not here".to_owned(),
+            }),
+            ErrorReport::new(WorkspaceError::StateInvalid {
+                reason: format!("cannot open '{secret}'"),
+            }),
+            ErrorReport::new(WorkspaceError::NotWritable {
+                area: secret.to_owned(),
+            }),
+            ErrorReport::new(WorkspaceError::PathRejected {
+                path: Some(secret.to_owned()),
+                reason: "outside".to_owned(),
+            }),
+            ErrorReport::new(mdctrl_core::DocumentError::Unreadable {
+                path: document.clone(),
+                reason: format!("'{secret}' is locked"),
+            }),
+            ErrorReport::new(ServerError::IndexFailed {
+                reason: format!("cannot open \"{secret}\""),
+            }),
+        ];
+        for report in reports {
+            let code = report.primary().code();
+            let mut outer = ErrorReport::new(WorkspaceError::NotFound);
+            outer.push(BusError::handler(ReportError(report)));
+            let info = report_to_error_info(outer);
+            let text = String::from_utf8(codec::encode_json(&info).unwrap()).unwrap();
+            assert_eq!(info.related().unwrap()[0].code, code);
+            assert!(!text.contains("private") && !text.contains("srv"), "{text}");
+            assert!(text.contains("<path>"), "{text}");
+        }
+    }
+
+    #[test]
+    fn details_keep_relative_paths_and_other_values() {
+        // Valid names that look like the beginning of an absolute path.
+        for name in ["docs/a.md", "notes /srv/a.md", "a.b./c.md"] {
+            let path = mdctrl_protocol::DocumentPath::new(name).unwrap();
+            let info =
+                report_to_error_info(ErrorReport::new(mdctrl_core::DocumentError::NotFound {
+                    path,
+                }));
+            let Some(Value::Object(details)) = info.details else {
+                panic!("the error has details");
+            };
+            assert_eq!(details["path"], Value::String(name.to_owned()));
+        }
+        let info = report_to_error_info(ErrorReport::new(WorkspaceError::ConfigInvalid {
+            layer: None,
+            key_path: Some("index.weights.title".to_owned()),
+            reason: "the number is outside the supported range".to_owned(),
+        }));
+        let Some(Value::Object(details)) = info.details else {
+            panic!("the error has details");
+        };
+        let key_path = Value::String("index.weights.title".to_owned());
+        assert_eq!(details["key_path"], key_path);
+    }
+
     #[test]
     fn absolute_paths_are_removed_from_messages() {
         for (input, expected) in [
@@ -446,6 +578,14 @@ mod tests {
             ("read docs/a.md and/or b", "read docs/a.md and/or b"),
             ("see https://example.com/a", "see https://example.com/a"),
             ("a / b", "a / b"),
+            ("see ./docs/a.md or ../b.md", "see ./docs/a.md or ../b.md"),
+            ("key index./srv/a is unknown", "key index.<path> is unknown"),
+            (r"key index.C:\a is unknown", "key index.<path> is unknown"),
+            ("key `index./srv/my docs/a` is", "key `index.<path>` is"),
+            (
+                "key `index.\"/srv/my docs\".a` is",
+                "key `index.\"<path>\".a` is",
+            ),
         ] {
             assert_eq!(redact_paths(input), expected);
         }

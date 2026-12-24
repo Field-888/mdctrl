@@ -628,6 +628,31 @@ fn invalid_configuration_stops_the_start_and_names_its_layer() {
     }
 }
 
+/// A key can hold any text, for example a path that somebody pasted at the wrong place.
+#[test]
+fn a_key_with_an_absolute_path_is_not_sent_to_clients() {
+    for key in [
+        "/srv/private docs",
+        "C:\\\\private",
+        "a/b \\\"c\\\" /private",
+    ] {
+        let directory = TempDir::new();
+        init(directory.path()).unwrap();
+        let text = format!("[index]\n\"{key}\" = 9223372036854775807\n");
+        directory.write("mdctrl.toml", text);
+        let info = start(directory.path(), StartupMode::Full).err().unwrap();
+        assert_eq!(info.code.as_ref(), "workspace.config_invalid");
+        let Some(Value::String(path)) = detail(&info, "key_path") else {
+            panic!("the key path is missing");
+        };
+        assert!(path.starts_with("index.\""), "{path}");
+        if !key.starts_with('a') {
+            assert_eq!(path, "index.\"<path>\"");
+            assert!(!format!("{info:?}").contains("private"));
+        }
+    }
+}
+
 /// Stands in for the section mapping of FD-04 and understands one key.
 fn assemble_exclude(
     layers: &[ConfigLayer],

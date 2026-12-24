@@ -570,6 +570,67 @@ fn oversized_replies_become_a_limit_error() {
     assert_eq!(code(&reply), "protocol.limit_exceeded");
 }
 
+/// Failures obey the limit as well, and keep their code as long as possible.
+#[test]
+fn oversized_failures_are_shortened() {
+    let long = "x".repeat(20_000);
+    let errors: [fn(&str) -> ErrorReport; 3] = [
+        // Long details, and the message repeats them.
+        |long| {
+            ErrorReport::new(WorkspaceError::StateInvalid {
+                reason: long.to_owned(),
+            })
+        },
+        // Only a related error is long.
+        |long| {
+            let mut report = ErrorReport::new(WorkspaceError::NotInitialized);
+            report.push(WorkspaceError::StateInvalid {
+                reason: long.to_owned(),
+            });
+            report
+        },
+        // Only the details are long.
+        |long| {
+            ErrorReport::new(WorkspaceError::PathRejected {
+                path: Some(long.to_owned()),
+                reason: "the file has several names".to_owned(),
+            })
+        },
+    ];
+    let expected = [
+        "workspace.state_invalid",
+        "workspace.not_initialized",
+        "path.rejected",
+    ];
+    for (error, expected) in errors.into_iter().zip(expected) {
+        for is_task in [false, true] {
+            let long = long.clone();
+            let mut harness = outline_harness(move |_| {
+                let long = long.clone();
+                if is_task {
+                    Ok(QueryOutput::Run(Box::new(move |_| Err(error(&long)))))
+                } else {
+                    Err(error(&long))
+                }
+            });
+            harness.runtime.max_message_bytes = ByteSize(1024);
+            let replies = harness.send(outline_request("r-1", "a.md"), "r-1");
+            let reply = harness.wait_for(&replies);
+            assert_eq!(code(&reply), expected);
+            let response = mdctrl_protocol::Response {
+                id: "r-1".parse().unwrap(),
+                primitive: DocumentOutlinePrimitive::descriptor().id.clone(),
+                meta: None,
+                reply,
+            };
+            let size = mdctrl_protocol::codec::encode_json(&response)
+                .unwrap()
+                .len();
+            assert!(size <= 1024, "{expected}: {size}");
+        }
+    }
+}
+
 #[test]
 fn panics_fail_one_request_only() {
     let mut harness = Harness::full();

@@ -13,7 +13,7 @@ use super::open::wire_state;
 use super::scan::{ScanBatch, ScanConfirmed, ScanFinished};
 use super::state::{ReadDone, RefreshListing, RetryReads, WorkspaceState};
 use crate::assembly::{ServiceContext, ServiceSpec};
-use crate::dispatch::QueryOutput;
+use crate::dispatch::{QueryOutput, redact_key_path};
 
 /// Workspace state shared by the services on the dispatcher thread.
 pub(crate) type SharedState = Rc<RefCell<WorkspaceState>>;
@@ -89,7 +89,8 @@ fn config_summary(config: &ActiveConfig) -> wire::ConfigSummary {
             ConfigLayerKind::Shared => wire::ConfigLayerKind::Shared,
             ConfigLayerKind::Local => wire::ConfigLayerKind::Local,
         },
-        key_path: warning.key_path.clone(),
+        // A key can be an absolute path by mistake, and the status is sent to every client.
+        key_path: redact_key_path(&warning.key_path),
         kind: match warning.kind {
             ConfigWarningKind::UnknownKey => wire::ConfigWarningKind::UnknownKey,
             ConfigWarningKind::SuspectedCredential => wire::ConfigWarningKind::SuspectedCredential,
@@ -97,7 +98,10 @@ fn config_summary(config: &ActiveConfig) -> wire::ConfigSummary {
         message: None,
     });
     wire::ConfigSummary {
-        sections: sections.into_iter().cloned().collect(),
+        sections: sections
+            .into_iter()
+            .map(|section| redact_key_path(section))
+            .collect(),
         warnings: warnings.collect(),
     }
 }

@@ -106,7 +106,7 @@ fn read_layer(
         .map_err(|error: toml::de::Error| fail(None, &describe(text, &error)))?;
     let mut values = BTreeMap::new();
     for (key, value) in table {
-        let value = convert(value, &key)
+        let value = convert(value, &key_segment(&key))
             .map_err(|path| fail(Some(path), "the number is outside the supported range"))?;
         values.insert(key, value);
     }
@@ -138,6 +138,17 @@ fn is_empty_table(value: &Value) -> bool {
     matches!(value, Value::Object(entries) if entries.values().all(is_empty_table))
 }
 
+/// Writes a key as TOML does, so that its end is visible. Clients never see absolute paths, which
+/// can only be recognized as a whole.
+fn key_segment(key: &str) -> String {
+    let is_bare = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+    if !key.is_empty() && key.bytes().all(is_bare) {
+        key.to_owned()
+    } else {
+        format!("\"{}\"", key.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
 /// Converts a value. The error is the key path of a number that the protocol cannot represent.
 fn convert(value: toml::Value, path: &str) -> Result<Value, String> {
     let invalid = |_| path.to_owned();
@@ -157,7 +168,7 @@ fn convert(value: toml::Value, path: &str) -> Result<Value, String> {
             entries
                 .into_iter()
                 .map(|(key, value)| {
-                    let value = convert(value, &format!("{path}.{key}"))?;
+                    let value = convert(value, &format!("{path}.{}", key_segment(&key)))?;
                     Ok((key, value))
                 })
                 .collect::<Result<_, String>>()?,
