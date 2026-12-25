@@ -3,12 +3,13 @@
 //! Runs on the dispatcher thread and connects reading, parsing, history and publication. The rules
 //! for one document are in [`PathSlot`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mdctrl_core::{BusEvent, DocumentState, ErrorReport, EventTopic};
-use mdctrl_protocol::DocumentPath;
+use mdctrl_protocol::domain::common::HistoryState;
 use mdctrl_protocol::domain::document::{DocumentChangedReason, topics};
+use mdctrl_protocol::{DocumentPath, Timestamp};
 use mdctrl_render::DocModel;
 
 use super::start::ServiceContext;
@@ -16,7 +17,10 @@ use super::subscriptions::PathSignals;
 use super::threads::{Priority, parse_threads};
 use crate::assembly::StartupMode;
 use crate::dispatch::{Found, PathReady};
-use crate::history::{HistoryAck, NoHistory, Recorder};
+use crate::history::{
+    HistoryAck, HistoryDatabase, HistoryHandle, HistoryInput, HistoryResult, InputSeq, KnownPath,
+    Recorder,
+};
 use crate::model::{
     Candidate, Change, Committing, ModelCache, ParseDone, ParseJob, ParsePool, PathSlot, Seen,
     Step, model_key,
@@ -56,11 +60,16 @@ pub(crate) struct Pipeline {
     slots: BTreeMap<DocumentPath, PathSlot>,
     parsers: ParsePool,
     models: Arc<ModelCache>,
-    history: Box<dyn Recorder>,
+    /// `None` in inspection, which observes nothing.
+    history: Option<Box<dyn Recorder>>,
+    last_input: InputSeq,
+    /// Documents that history knows from an earlier run and that this run has not found yet. They
+    /// are not in the catalog, so only a scan can tell whether they were deleted.
+    unresolved: BTreeSet<DocumentPath>,
     signals: PathSignals,
     /// Topic of [`DocumentChanged`].
     topic: EventTopic,
-    /// Last number of a read, a parser run or an observation.
+    /// Last number of a read or a parser run.
     last_id: u64,
     unparsed: usize,
     unparsed_bytes: u64,
@@ -68,7 +77,7 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
-    pub(crate) fn start(context: &ServiceContext) -> Result<Self, ErrorReport> {
+    pub(crate) fn start(context: &mut ServiceContext) -> Result<Self, ErrorReport> {
         let host = &context.host;
         // Inspection never reads a document.
         let count = match context.mode {
@@ -82,21 +91,33 @@ impl Pipeline {
             &host.log,
             &host.parse,
         )?;
-        Self::new(
-            Catalog::new(host.clock.as_ref()),
-            parsers,
-            Box::new(NoHistory),
-            context.links.signals.clone(),
-        )
+        let catalog = Catalog::new(host.clock.as_ref());
+        let mut known = Vec::new();
+        let history: Option<Box<dyn Recorder>> = match context.history.take() {
+            Some((place, mut database)) => {
+                if let HistoryDatabase::Ready { known: found, .. } = &mut database {
+                    known = std::mem::take(found);
+                }
+                Some(Box::new(HistoryHandle::start(context, place, database)?))
+            }
+            None => None,
+        };
+        let signals = context.links.signals.clone();
+        Self::new(catalog, parsers, history, known, signals)
     }
 
     fn new(
         catalog: Catalog,
         parsers: ParsePool,
-        history: Box<dyn Recorder>,
+        history: Option<Box<dyn Recorder>>,
+        known: Vec<KnownPath>,
         signals: PathSignals,
     ) -> Result<Self, ErrorReport> {
+        let known = known.into_iter();
+        let undeleted = known.filter(|known| known.state != DocumentState::Deleted);
         Ok(Self {
+            last_input: InputSeq::default(),
+            unresolved: undeleted.map(|known| known.path).collect(),
             catalog,
             slots: BTreeMap::new(),
             parsers,
@@ -142,6 +163,13 @@ impl Pipeline {
         self.catalog.existing().chain(coming).cloned().collect()
     }
 
+    /// Documents of an earlier run about which nothing is known in this one.
+    pub(crate) fn unresolved(&self) -> Vec<DocumentPath> {
+        let unresolved = self.unresolved.iter();
+        let unresolved = unresolved.filter(|path| !self.is_coming(path));
+        unresolved.cloned().collect()
+    }
+
     // Reads.
 
     /// Registers a read and returns its number. Results with an earlier number do not count.
@@ -173,8 +201,9 @@ impl Pipeline {
 
     /// Accepts what was found out about a document.
     pub(crate) fn accept(&mut self, path: &DocumentPath, seen: Seen) {
+        let is_recorded = self.unresolved.contains(path);
         let step = self.update(path, |slot, published, models| {
-            slot.accept(seen, published, |fingerprint| {
+            slot.accept(seen, published, is_recorded, |fingerprint| {
                 models.get(&model_key(fingerprint))
             })
         });
@@ -194,14 +223,21 @@ impl Pipeline {
     }
 
     /// Accepts the late answer of history.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by history, SV-07"))]
-    pub(crate) fn history_finished(&mut self, path: &DocumentPath, id: u64, ack: HistoryAck) {
-        let step = self.publish(path, id, ack);
-        self.follow(path, step);
+    pub(crate) fn history_finished(&mut self, ack: &HistoryAck) {
+        let step = self.publish(&ack.path, ack.seq, &ack.result);
+        self.follow(&ack.path, step);
+    }
+
+    /// Notes that somebody has looked at a document.
+    pub(crate) fn observe_view(&mut self, path: &DocumentPath, at: &Timestamp) {
+        if let Some(history) = &mut self.history {
+            history.touch(path, at);
+        }
     }
 
     /// Removes a document that exists but does not belong to the workspace.
     pub(crate) fn forget(&mut self, path: &DocumentPath, found: Found) {
+        self.unresolved.remove(path);
         self.update(path, |slot, _, _| slot.abandon(true));
         self.catalog.remove(path);
         self.settle_without_document(path, found);
@@ -260,11 +296,11 @@ impl Pipeline {
             step = match step {
                 Step::None => return,
                 Step::Touch(seen) => {
-                    self.catalog.touch(path, &seen);
+                    self.touch(path, &seen);
                     return self.settle(path, None);
                 }
                 Step::Loaded(seen, parsed) => {
-                    self.catalog.touch(path, &seen);
+                    self.touch(path, &seen);
                     self.catalog.set_parse(
                         path,
                         parsed.model.as_ref().map(|_| ()).map_err(|error| *error),
@@ -297,15 +333,27 @@ impl Pipeline {
                     self.update(path, |slot, _, _| slot.parse_cancelled())
                 }
                 Step::Commit(candidate) => match self.commit(path, candidate) {
-                    Some((id, ack)) => self.publish(path, id, ack),
+                    Some((seq, result)) => self.publish(path, seq, &result),
                     None => return,
                 },
             }
         }
     }
 
+    /// The published state was seen again.
+    fn touch(&mut self, path: &DocumentPath, seen: &Seen) {
+        self.catalog.touch(path, seen);
+        if let Some(history) = &mut self.history {
+            history.touch(path, &seen.at);
+        }
+    }
+
     /// Makes an observation and hands it to history.
-    fn commit(&mut self, path: &DocumentPath, candidate: Candidate) -> Option<(u64, HistoryAck)> {
+    fn commit(
+        &mut self,
+        path: &DocumentPath,
+        candidate: Candidate,
+    ) -> Option<(InputSeq, HistoryResult)> {
         let (content, model) = match &candidate.change {
             Change::Content(content, parsed) => {
                 (Some(content), parsed.model.as_ref().ok().cloned())
@@ -317,28 +365,43 @@ impl Pipeline {
             self.models.insert(model_key(&content.fingerprint), model);
         }
         let (observation, document) = self.catalog.prepare(path, candidate);
-        let id = self.next_id();
-        let ack = self.history.observe(id, &observation);
+        self.unresolved.remove(path);
+        self.last_input.0 += 1;
+        let seq = self.last_input;
+        let result = match &mut self.history {
+            Some(history) => history.observe(HistoryInput::new(seq, &observation)),
+            None => Some(HistoryResult::Lagged),
+        };
         let committing = Committing {
-            id,
+            seq,
             document,
             model,
         };
         self.update(path, |slot, _, _| slot.commit(committing));
-        ack.map(|ack| (id, ack))
+        result.map(|result| (seq, result))
     }
 
     /// Shows an observation to clients. All of them see version, metadata and model at once.
-    fn publish(&mut self, path: &DocumentPath, id: u64, ack: HistoryAck) -> Step {
-        let committed = self.update(path, |slot, _, _| slot.take_committed(id));
+    fn publish(&mut self, path: &DocumentPath, seq: InputSeq, result: &HistoryResult) -> Step {
+        let committed = self.update(path, |slot, _, _| slot.take_committed(seq));
         let Some((committing, is_member)) = committed else {
             return Step::None;
         };
         if is_member {
             let mut document = committing.document;
-            document.history = ack.state;
+            let mut recorded = None;
+            if let HistoryResult::Committed(change) = result {
+                document.history = HistoryState::Synced;
+                recorded = change.as_ref().map(|change| change.kind);
+            }
+            if document.observed_at != document.changed_at
+                && let Some(history) = &mut self.history
+            {
+                // Seen again while history was working on it.
+                history.touch(path, &document.observed_at);
+            }
             let base = self.catalog.get(path).map(Arc::as_ref);
-            let reason = document.reason(base, ack.change);
+            let reason = document.reason(base, recorded);
             let published = self.catalog.publish(document);
             if let Some(reason) = reason {
                 self.news.changed.push(DocumentChanged {

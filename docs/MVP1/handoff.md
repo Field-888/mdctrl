@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-06 已实现。历史端目前是不保存记录的替身，监听提示的防抖尚无调用方。下一项是 SV-07，实现历史写入 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-07 已实现。历史写入失败时，观察目前只标记为 `lagged`，不会补记，监听提示的防抖尚无调用方。下一项是 SV-08，实现滞后与恢复 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -44,7 +44,7 @@
 | SC-10 | `server/src/dispatch/error.rs` | 实现 | 同文件 |
 | SC-11 | `server/src/workspace/service.rs` | 实现，历史与索引的警告随对应任务加入 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
 | SC-12 | `server/src/document/` | 实现 | 同上 |
-| SC-13 | `server/src/document/`、`model/`、`view/`、`assembly/pipeline.rs` | 实现。没有索引时跨文档锚点不核验，见 SV-13 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`server/src/view/tests.rs` |
+| SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。没有索引时跨文档锚点不核验，见 SV-13 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
 | SC-14～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
@@ -58,7 +58,7 @@
 
 ## 3 临时实现
 
-除 `start_embedded` 与 `NoHistory` 外，代码中用 `Placeholder` 标出：
+除 `start_embedded` 外，代码中用 `Placeholder` 标出：
 
 | 位置 | 当前行为 | 替换任务 |
 | --- | --- | --- |
@@ -67,7 +67,6 @@
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
 | `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
 | `server/src/assembly/start.rs` | 目录中的原语全部有实现之前，`start_embedded` 返回 `internal`，不访问文件，不启动线程 | `Full` 到 SV-16，`Inspect` 到 SV-10 |
-| `server/src/history/mod.rs` | `NoHistory` 不保存记录，把首次发布的文档都视为新文档 | SV-07 |
 | `tui/src/app.rs` | 除中断外返回 `TuiError::Terminal` | clients 5 |
 | `cli/src/lib.rs` | 五个命令按未知参数处理，退出码为 1 | clients 4、8 |
 
@@ -95,6 +94,7 @@ embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联
 | `serde_json` 1 | JSON codec | MIT OR Apache-2.0 |
 | `thiserror` 2 | 库错误类型 | MIT OR Apache-2.0 |
 | `ignore` 0.4 | 扫描目录与匹配忽略规则 | Unlicense OR MIT |
+| `rusqlite` 0.44，`bundled` | 历史库，随程序静态编译 SQLite，构建需要 C 编译器 | MIT |
 | `sha2` 0.11 | 内容指纹与 WorkspaceId | MIT OR Apache-2.0 |
 | `toml` 1.2 | 读取配置与 `meta.toml` | MIT OR Apache-2.0 |
 

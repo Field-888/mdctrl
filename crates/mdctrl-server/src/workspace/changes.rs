@@ -16,7 +16,7 @@ use crate::util::Fallback;
 
 /// Why a file was not changed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ChangeError {
+pub(crate) enum ChangeError {
     /// The path does not lead into the locked workspace.
     #[error("the workspace directory was moved or replaced")]
     Lost,
@@ -26,14 +26,14 @@ pub(super) enum ChangeError {
 
 impl ChangeError {
     /// Error of the workspace. `area` names the file that could not be written.
-    pub(super) fn into_report(self, area: &str) -> ErrorReport {
+    pub(crate) fn into_report(self, area: &str) -> ErrorReport {
         match self {
             Self::Lost => state_invalid(&self.to_string()),
             Self::Failed(_) => not_writable(area),
         }
     }
 
-    pub(super) fn kind(&self) -> io::ErrorKind {
+    pub(crate) fn kind(&self) -> io::ErrorKind {
         match self {
             Self::Lost => io::ErrorKind::Other,
             Self::Failed(error) => error.kind(),
@@ -43,32 +43,32 @@ impl ChangeError {
 
 /// Changes to one locked workspace. All names are relative to its root and use `/`.
 #[derive(Clone, Copy)]
-pub(super) struct Changes<'a> {
+pub(crate) struct Changes<'a> {
     fs: &'a dyn Fs,
     anchor: &'a Anchor,
 }
 
 impl<'a> Changes<'a> {
-    pub(super) fn new(fs: &'a dyn Fs, anchor: &'a Anchor) -> Self {
+    pub(crate) fn new(fs: &'a dyn Fs, anchor: &'a Anchor) -> Self {
         Self { fs, anchor }
     }
 
     /// File system for looking at the workspace.
-    pub(super) fn fs(&self) -> &'a dyn Fs {
+    pub(crate) fn fs(&self) -> &'a dyn Fs {
         self.fs
     }
 
-    pub(super) fn root(&self) -> &'a Path {
+    pub(crate) fn root(&self) -> &'a Path {
         self.anchor.root()
     }
 
-    pub(super) fn create_dir(&self, name: &str) -> Result<(), ChangeError> {
+    pub(crate) fn create_dir(&self, name: &str) -> Result<(), ChangeError> {
         let path = self.place(name)?;
         Ok(self.fs.create_dir(&path)?)
     }
 
     /// See [`Fs::create_exclusive`].
-    pub(super) fn create_exclusive(
+    pub(crate) fn create_exclusive(
         &self,
         name: &str,
         bytes: &[u8],
@@ -79,13 +79,13 @@ impl<'a> Changes<'a> {
     }
 
     /// See [`Fs::replace`].
-    pub(super) fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), ChangeError> {
+    pub(crate) fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), ChangeError> {
         let path = self.place(name)?;
         Ok(self.fs.replace(&path, bytes)?)
     }
 
     /// See [`Fs::append`].
-    pub(super) fn append(
+    pub(crate) fn append(
         &self,
         name: &str,
         expected: &FsMetadata,
@@ -95,14 +95,20 @@ impl<'a> Changes<'a> {
         Ok(self.fs.append(&path, expected, bytes)?)
     }
 
-    pub(super) fn remove_file(&self, name: &str) -> Result<(), ChangeError> {
+    pub(crate) fn remove_file(&self, name: &str) -> Result<(), ChangeError> {
         let path = self.place(name)?;
         Ok(self.fs.remove_file(&path)?)
     }
 
+    /// See [`Fs::rename`].
+    pub(crate) fn rename(&self, from: &str, to: &str) -> Result<(), ChangeError> {
+        let (from, to) = (self.place(from)?, self.place(to)?);
+        Ok(self.fs.rename(&from, &to)?)
+    }
+
     /// Removes `second` if it is another name of `file`, which `first` leads to. So the content
     /// always stays.
-    pub(super) fn remove_second_name(
+    pub(crate) fn remove_second_name(
         &self,
         file: &FsMetadata,
         first: &str,
@@ -124,14 +130,14 @@ impl<'a> Changes<'a> {
     }
 
     /// Returns the path of a file or directory that may be changed now.
-    fn place(&self, name: &str) -> Result<PathBuf, ChangeError> {
+    pub(crate) fn place(&self, name: &str) -> Result<PathBuf, ChangeError> {
         self.anchor
             .check_place(self.fs, name)
             .map_err(|_| ChangeError::Lost)
     }
 }
 
-pub(super) fn not_writable(area: &str) -> ErrorReport {
+pub(crate) fn not_writable(area: &str) -> ErrorReport {
     ErrorReport::new(WorkspaceError::NotWritable {
         area: area.to_owned(),
     })

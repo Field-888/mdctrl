@@ -13,6 +13,7 @@ use mdctrl_render::DocModel;
 
 use super::pool::ParsedDocument;
 use crate::assembly::Priority;
+use crate::history::InputSeq;
 use crate::workspace::{PublishedDocument, SourceBytes, UnreadableReason};
 
 /// A document without a content that can be shown.
@@ -69,7 +70,7 @@ pub(crate) struct Candidate {
 
 /// Observation that history works on. It is never withdrawn.
 pub(crate) struct Committing {
-    pub id: u64,
+    pub seq: InputSeq,
     /// Document as it will be published.
     pub document: PublishedDocument,
     pub model: Option<Arc<DocModel>>,
@@ -195,10 +196,14 @@ impl PathSlot {
     }
 
     /// Accepts a finding. `load` looks for a model that exists already.
+    ///
+    /// `is_recorded` tells that history knows the document from an earlier run, so that its absence
+    /// is a deletion.
     pub(crate) fn accept(
         &mut self,
         seen: Seen,
         published: Option<&PublishedDocument>,
+        is_recorded: bool,
         load: impl FnOnce(&DocumentFingerprint) -> Option<Arc<DocModel>>,
     ) -> Step {
         self.is_forgotten = false;
@@ -212,7 +217,7 @@ impl PathSlot {
         let base = base.or(published);
         let state = base.map(|base| base.document.state());
         let content = match observed {
-            Observed::Gap(Gap::Deleted) if base.is_none() => return Step::Absent,
+            Observed::Gap(Gap::Deleted) if base.is_none() && !is_recorded => return Step::Absent,
             Observed::Gap(gap) if state == Some(gap.state()) => {
                 return self.touch(Seen {
                     observed,
@@ -340,8 +345,8 @@ impl PathSlot {
     /// Takes the observation that history has answered. `None` when it is not the current one.
     ///
     /// The second value tells whether the document is still a part of the workspace.
-    pub(crate) fn take_committed(&mut self, id: u64) -> Option<(Committing, bool)> {
-        let committing = self.committing.take_if(|found| found.id == id)?;
+    pub(crate) fn take_committed(&mut self, seq: InputSeq) -> Option<(Committing, bool)> {
+        let committing = self.committing.take_if(|found| found.seq == seq)?;
         Some((committing, !std::mem::take(&mut self.is_forgotten)))
     }
 

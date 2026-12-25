@@ -29,7 +29,9 @@ src/history/
   service.rs    history 服务：三个内部命令与 history.changed
   schema.rs     建表语句与枚举文本
   open.rs       打开、检查、隔离与新建
-  writer.rs     写入线程、批次与事务
+  queue.rs      分派线程到历史线程的队列
+  worker.rs     历史线程：批次、观察时间与重试
+  writer.rs     事务与提交核验
   replay.rs     从 change 重放出 History 聚合
   lag.rs        补记队列
   ids.rs        节点与 change 标识
@@ -129,16 +131,16 @@ CREATE TABLE applied_inputs (
 
 ```rust
 pub(crate) enum HistoryDatabase {
-    Ready { connection: Connection, launch: LaunchBinding, known: Vec<KnownPath> },
-    /// No usable database. Observations stay in memory.
-    Unavailable { reason: String },
+    Ready { connection: Connection, binding: LaunchBinding, known: Vec<KnownPath> },
+    /// No usable database for now. The reason is in the log.
+    Unavailable,
 }
 
 /// Obtained once per process run and database, kept across reconnects.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct LaunchBinding {
     pub id_era: String,
-    pub launch_seq: u64,
+    pub launch_seq: i64,
 }
 
 pub(crate) struct KnownPath {
@@ -199,17 +201,6 @@ pub(crate) struct HistoryInput {
     pub source: ObservationSource,
 }
 
-pub(crate) enum HistoryCommand {
-    Observe(HistoryInput),
-    /// Merged by path. Never creates a change.
-    Touch { path: DocumentPath, observed_at: Timestamp },
-    SetPolicy(SeriesPolicy),
-    ReplayLagged,
-    /// Every observation of this reconciliation round has been queued.
-    ReconcileDone { round: u64 },
-    Stop,
-}
-
 pub(crate) struct HistoryAck {
     pub seq: InputSeq,
     pub path: DocumentPath,
@@ -217,12 +208,33 @@ pub(crate) struct HistoryAck {
 }
 
 pub(crate) enum HistoryResult {
-    Committed { change: Option<HistoryNodeKind> },
+    /// Recorded. `None` when it repeats what was known.
+    Committed(Option<Recorded>),
     Lagged,
+    /// Never recorded, because of a defect that concerns this document only.
+    Refused,
+}
+
+/// What `history.changed` and the first publication of a document need.
+pub(crate) struct Recorded {
+    pub kind: HistoryNodeKind,
+    pub node_id: HistoryNodeId,
+    pub is_new_node: bool,
+    pub observed_at: Timestamp,
 }
 ```
 
-`Observe` 来自已通过复核的 `DocumentObservation`，去掉元数据后入队。`Touch` 来自重复读取和成功查看。
+`HistoryInput` 来自已通过复核的 `DocumentObservation`，去掉元数据后入队。`Refused` 用于无法重放的路径和违反约束的输入，文档保持 `lagged`。
+
+分派线程与历史线程共用一个由互斥锁保护的队列 `HistoryQueue`，不使用有界通道，因此分派线程从不等待空位，关闭时也不会因队列已满而阻塞。队列保存以下内容：
+
+| 内容 | 来源 | 规则 |
+| --- | --- | --- |
+| 观察 | 发布流水线 | 按到达顺序取出，每次最多 64 条 |
+| 最近观察时间 | 重复读取和成功查看 | 按路径合并，不产生 change。观察全部取出后才交给线程，避免旧观察覆盖较新的时间 |
+| 停止标记 | 丢弃 `HistoryHandle` | 写完已接受的内容后结束线程 |
+
+`series` 策略在启动线程时取自配置，运行期间更新策略由 SV-14 随配置重载加入。
 
 `InputSeq` 由分派线程在提交观察时从 1 递增分配，与数据库是否可用无关。写入时计算持久键 `input_key = "{launch_seq}-{n}"`，其中 `launch_seq` 来自当前绑定，`n` 是 `InputSeq`。同一次运行、同一个库中两者都不变，所以同一条观察无论重试多少次、重连多少次，得到的键都相同，不需要另外保存映射表。
 
@@ -262,6 +274,8 @@ flowchart TB
 | 已确认 | `COMMIT` 成功，或核验时查到了 `input_key` | 返回 `Committed`，从补记队列移除 |
 
 核验在新的读事务中进行，查询整批的键。一批在同一个事务里提交，所以要么全部存在，要么全部不存在：全部存在时按已提交处理，从库中读取结果并发布 `history.changed`；全部不存在时使用原来的键重写整批；只存在一部分说明库内数据不合规则，按损坏处理。连接本身已不可用时先重新打开，再核验。
+
+`applied_inputs.kind` 保存该观察产生的 change 类型，没有产生 change 时为 `None`。核验据此从库中取回原来的结果。
 
 本次运行写入的键不在运行期间清理，只在下一次进程启动时随 `launch_seq` 递增一并删除。每条观察只占一行短文本，长时间运行也不会明显增大数据库。
 

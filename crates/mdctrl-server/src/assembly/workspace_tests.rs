@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use mdctrl_core::{Bus, ErrorReport};
 use mdctrl_protocol::domain::document::{
@@ -15,6 +15,7 @@ use mdctrl_protocol::domain::document::{
     DocumentMetadataRequest, DocumentOutline, DocumentOutlinePrimitive, DocumentOutlineRequest,
     DocumentState, DocumentSummary, DocumentViewPrimitive,
 };
+use mdctrl_protocol::domain::history::{self as history_domain, HistoryChangedEvent};
 use mdctrl_protocol::domain::index::IndexStatusPrimitive;
 use mdctrl_protocol::domain::workspace::{
     self as workspace_domain, ScanState, WorkspaceScanUpdatedEvent, WorkspaceStatus,
@@ -36,13 +37,14 @@ use crate::dispatch::testing::{Recorder, TestCore, context, wire_request};
 use crate::dispatch::{
     CoreMessage, DispatchContext, ServerCore, ServerEvent, WorkerMessage, internal,
 };
+use crate::history::HistoryPlace;
 use crate::logging::Log;
 use crate::model::parse_document;
 use crate::util::testing::TempDir;
 use crate::util::{Clock, ManualClock, to_timestamp};
 use crate::workspace::testing::{Access, Fs, HookedFs, RealFs, isolated};
 use crate::workspace::{Host, Reconcile, SharedState, WorkspaceLock, initialize, open};
-use crate::{document, workspace};
+use crate::{document, history, workspace};
 
 const WINDOW: Duration = Duration::from_millis(250);
 
@@ -104,14 +106,15 @@ fn outline_request(name: &str) -> DocumentOutlineRequest {
 
 pub(super) struct Fixture {
     pub(super) directory: TempDir,
-    clock: Arc<ManualClock>,
+    pub(super) clock: Arc<ManualClock>,
     runtime: Runtime,
     core: ServerCore,
     pub(super) inbox: Receiver<CoreMessage>,
     pub(super) state: SharedState,
     links: ServiceLinks,
     events: Recorder<ServerEvent>,
-    _lock: WorkspaceLock,
+    threads: Threads,
+    lock: WorkspaceLock,
 }
 
 impl Fixture {
@@ -150,8 +153,11 @@ impl Fixture {
         };
         let events = Recorder::default();
         links.events.attach(Box::new(events.clone()));
-        let context = ServiceContext {
+        let place = HistoryPlace::new(&host, &opened.anchor, opened.workspace.id());
+        let database = place.open().unwrap();
+        let mut context = ServiceContext {
             mode: StartupMode::Full,
+            history: Some((place, database)),
             lock: opened.server_file.lock_info(),
             host,
             workspace: opened.workspace,
@@ -162,10 +168,11 @@ impl Fixture {
             threads: threads.clone(),
             inbox: core.worker_inbox(),
         };
-        let state = workspace::start(&context).unwrap();
+        let state = workspace::start(&mut context).unwrap();
         let services = vec![
             workspace::service(&context, &state),
             document::service(&context, &state, &LIMITS),
+            history::service(&context, &state),
         ];
         let mut bus = Bus::default();
         let routes = register_services(&mut bus, services, &catalog).unwrap();
@@ -190,12 +197,42 @@ impl Fixture {
             state,
             links,
             events,
-            _lock: lock,
+            threads,
+            lock,
         }
     }
 
+    /// Ends the server like a shutdown does and returns the workspace.
+    pub(super) fn stop(self) -> TempDir {
+        // The last clones of the services go first.
+        drop((self.state, self.runtime, self.inbox));
+        let outcome = self.threads.wait(Instant::now() + Duration::from_secs(20));
+        assert!(outcome.stuck.is_empty() && outcome.panicked.is_empty());
+        drop(self.lock);
+        self.directory
+    }
+
+    /// Returns whether nothing was sent since the last call.
+    pub(super) fn events_are_empty(&self) -> bool {
+        self.events.take().is_empty()
+    }
+
+    /// Events of `history.changed` since the last call, as path and reason. Drops the others.
+    pub(super) fn history_changes(&self) -> Vec<String> {
+        let events = self.events.take().into_iter();
+        let changes = events.filter(|event| event.topic == history_domain::topics::CHANGED);
+        changes
+            .map(|event| {
+                assert_eq!(event.scope, EventScope::Workspace);
+                let change: HistoryChangedEvent = codec::decode_value(&event.payload).unwrap();
+                assert!(change.node_id.is_some());
+                format!("{} {:?}", change.path.unwrap(), change.reason)
+            })
+            .collect()
+    }
+
     /// Workspace with these empty documents.
-    fn with(names: &[&str]) -> Self {
+    pub(super) fn with(names: &[&str]) -> Self {
         let directory = TempDir::new();
         init(&directory);
         for name in names {
@@ -326,7 +363,10 @@ impl Fixture {
 
     fn scan_events(&self) -> Vec<WorkspaceScanUpdatedEvent> {
         let events = self.events.take().into_iter();
-        let events = events.filter(|event| event.topic != document_domain::topics::CHANGED);
+        let events = events.filter(|event| {
+            event.topic != document_domain::topics::CHANGED
+                && event.topic != history_domain::topics::CHANGED
+        });
         let events = events.map(|event| {
             assert_eq!(event.topic, workspace_domain::topics::SCAN_UPDATED);
             assert_eq!(event.scope, EventScope::Workspace);

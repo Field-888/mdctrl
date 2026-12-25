@@ -8,43 +8,63 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use mdctrl_core::{DocumentObservation, ObservationSource};
-use mdctrl_protocol::Timestamp;
-use mdctrl_protocol::domain::common::HistoryState;
+use mdctrl_core::{HistoryNodeKind, ObservationSource};
+use mdctrl_protocol::{DocumentFingerprint, HistoryNodeId};
 
 use super::*;
 use crate::assembly::Threads;
 use crate::dispatch::testing::TestCore;
+use crate::history::Recorded;
 use crate::logging::Log;
 use crate::model::{Gap, Observed, Parse, ParseFailure, ParsedDocument, parse_document};
 use crate::util::{Clock, ManualClock};
 use crate::workspace::UnreadableReason;
 use crate::workspace::testing::source;
 
-/// Observations that history received, with the numbers under which it answers.
-type Received = Rc<RefCell<Vec<(u64, DocumentObservation)>>>;
+/// Observations that history received.
+type Received = Rc<RefCell<Vec<HistoryInput>>>;
 
 struct TestHistory {
     received: Received,
+    touched: Rc<RefCell<Vec<(DocumentPath, Timestamp)>>>,
     /// Answers at once, or leaves the answer to the test.
     is_quick: Rc<RefCell<bool>>,
     state: Rc<RefCell<HistoryState>>,
 }
 
 impl Recorder for TestHistory {
-    fn observe(&mut self, id: u64, observation: &DocumentObservation) -> Option<HistoryAck> {
-        self.received.borrow_mut().push((id, observation.clone()));
-        self.is_quick
-            .borrow()
-            .then(|| ack(observation, *self.state.borrow()))
+    fn observe(&mut self, input: HistoryInput) -> Option<HistoryResult> {
+        let ack = ack(&input, *self.state.borrow());
+        self.received.borrow_mut().push(input);
+        self.is_quick.borrow().then_some(ack.result)
+    }
+
+    fn touch(&mut self, path: &DocumentPath, at: &Timestamp) {
+        self.touched.borrow_mut().push((path.clone(), at.clone()));
     }
 }
 
-fn ack(observation: &DocumentObservation, state: HistoryState) -> HistoryAck {
-    let recorded = NoHistory.observe(0, observation).unwrap();
+/// Answers like a history that was empty at the start.
+fn ack(input: &HistoryInput, state: HistoryState) -> HistoryAck {
+    let kind = match input.state {
+        DocumentState::Present => Some(HistoryNodeKind::Created),
+        DocumentState::Unreadable => Some(HistoryNodeKind::Unreadable),
+        DocumentState::Deleted => Some(HistoryNodeKind::Deleted),
+        DocumentState::Unknown => None,
+    };
+    let recorded = kind.map(|kind| Recorded {
+        kind,
+        node_id: HistoryNodeId::new("hn-1").unwrap(),
+        is_new_node: true,
+        observed_at: input.observed_at.clone(),
+    });
     HistoryAck {
-        state,
-        change: recorded.change.filter(|_| state == HistoryState::Synced),
+        seq: input.seq,
+        path: input.path.clone(),
+        result: match state {
+            HistoryState::Synced => HistoryResult::Committed(recorded),
+            HistoryState::Lagged => HistoryResult::Lagged,
+        },
     }
 }
 
@@ -54,6 +74,9 @@ struct Bench {
     received: Received,
     is_quick: Rc<RefCell<bool>>,
     state: Rc<RefCell<HistoryState>>,
+    touched: Rc<RefCell<Vec<(DocumentPath, Timestamp)>>>,
+    /// Contents that were read, by their fingerprints.
+    texts: BTreeMap<String, String>,
     signals: PathSignals,
     path: DocumentPath,
 }
@@ -62,6 +85,10 @@ const NONE: [&str; 0] = [];
 
 impl Bench {
     fn new() -> Self {
+        Self::with_known(Vec::new())
+    }
+
+    fn with_known(known: Vec<KnownPath>) -> Self {
         let TestCore { core, .. } = TestCore::new(StartupMode::Full, 1);
         let parse: Parse = Arc::new(|_| panic!("the tests parse themselves"));
         let (threads, log) = (Threads::default(), Log::default());
@@ -71,15 +98,18 @@ impl Bench {
         let is_quick = Rc::new(RefCell::new(true));
         let state = Rc::new(RefCell::new(HistoryState::Synced));
         let signals = PathSignals::default();
+        let touched = Rc::default();
         let history = TestHistory {
             received: Rc::clone(&received),
+            touched: Rc::clone(&touched),
             is_quick: Rc::clone(&is_quick),
             state: Rc::clone(&state),
         };
         let pipeline = Pipeline::new(
             Catalog::new(&clock),
             parsers.unwrap(),
-            Box::new(history),
+            Some(Box::new(history)),
+            known,
             signals.clone(),
         );
         Self {
@@ -88,6 +118,8 @@ impl Bench {
             received,
             is_quick,
             state,
+            touched,
+            texts: BTreeMap::new(),
             signals,
             path: DocumentPath::new("a.md").unwrap(),
         }
@@ -120,6 +152,10 @@ impl Bench {
             return;
         }
         self.pipeline.end_read(&path);
+        if let Observed::Content(content) = &observed {
+            let fingerprint = content.fingerprint.as_str().to_owned();
+            self.texts.insert(fingerprint, content.text.to_string());
+        }
         let at = self.now();
         let source = ObservationSource::Reconcile;
         self.pipeline.accept(
@@ -167,7 +203,7 @@ impl Bench {
         &mut self,
         path: DocumentPath,
         run_id: u64,
-        fingerprint: mdctrl_protocol::DocumentFingerprint,
+        fingerprint: DocumentFingerprint,
         model: Result<Arc<DocModel>, ParseFailure>,
     ) {
         let parsed = ParsedDocument::new(fingerprint, model);
@@ -198,22 +234,20 @@ impl Bench {
     /// Titles of the readable observations and states of the others since the last call.
     fn history(&self) -> Vec<String> {
         let received = self.received.borrow_mut().split_off(0);
-        let observations = received.into_iter().map(|(_, observation)| observation);
-        observations
-            .map(|observation| match observation.metadata {
-                Some(metadata) => metadata.title.unwrap_or_default(),
-                None => format!("{:?}", observation.state),
+        let inputs = received.iter();
+        inputs
+            .map(|input| match &input.version {
+                Some(version) => self.texts[version.fingerprint.as_str()].replace("# ", ""),
+                None => format!("{:?}", input.state),
             })
             .collect()
     }
 
     /// Lets history answer the oldest observation.
     fn answer(&mut self) {
-        let (id, observation) = self.received.borrow()[0].clone();
-        self.received.borrow_mut().remove(0);
-        let path = self.path.clone();
-        let ack = ack(&observation, *self.state.borrow());
-        self.pipeline.history_finished(&path, id, ack);
+        let input = self.received.borrow_mut().remove(0);
+        let ack = ack(&input, *self.state.borrow());
+        self.pipeline.history_finished(&ack);
     }
 
     fn published(&self) -> Arc<PublishedDocument> {
@@ -328,13 +362,15 @@ fn an_answer_with_another_number_changes_nothing() {
     *bench.is_quick.borrow_mut() = false;
     bench.read("# B");
     bench.parse("# B");
-    let (id, observation) = bench.received.borrow()[0].clone();
-    let path = bench.path.clone();
-    let answer = ack(&observation, HistoryState::Synced);
-    bench.pipeline.history_finished(&path, id + 1, answer);
+    let answer = ack(&bench.received.borrow()[0], HistoryState::Synced);
+    let other = HistoryAck {
+        seq: InputSeq(answer.seq.0 + 1),
+        ..answer.clone()
+    };
+    bench.pipeline.history_finished(&other);
     assert_eq!(bench.title(), "A");
-    bench.pipeline.history_finished(&path, id, answer);
-    bench.pipeline.history_finished(&path, id, answer);
+    bench.pipeline.history_finished(&answer);
+    bench.pipeline.history_finished(&answer);
     assert_eq!(bench.title(), "B");
     assert_eq!(bench.events(), ["modified"]);
 }
@@ -793,4 +829,66 @@ fn unparsed_contents_are_counted() {
         assert!(bench.pipeline.has_space());
     }
     bench.assert_done();
+}
+
+// Documents of an earlier run.
+
+fn known(state: DocumentState) -> Vec<KnownPath> {
+    vec![KnownPath {
+        path: DocumentPath::new("a.md").unwrap(),
+        state,
+        fingerprint: Some(source("# A").fingerprint),
+    }]
+}
+
+/// A deletion is an observation only if there was something to delete.
+#[test]
+fn an_absent_document_is_deleted_if_history_knows_it() {
+    let mut bench = Bench::with_known(known(DocumentState::Present));
+    assert_eq!(bench.pipeline.unresolved(), [bench.path.clone()]);
+    bench.gap(Gap::Deleted);
+    assert_eq!(bench.history(), ["Deleted"]);
+    assert_eq!(bench.events(), ["deleted"]);
+    assert!(bench.pipeline.unresolved().is_empty());
+    bench.gap(Gap::Deleted);
+    assert_eq!(bench.history(), NONE);
+    bench.assert_done();
+
+    for known in [Vec::new(), known(DocumentState::Deleted)] {
+        let mut bench = Bench::with_known(known);
+        assert!(bench.pipeline.unresolved().is_empty());
+        bench.gap(Gap::Deleted);
+        assert_eq!(bench.history(), NONE);
+        assert_eq!(bench.events(), NONE);
+        assert!(bench.pipeline.catalog.get(&bench.path).is_none());
+    }
+}
+
+/// It exists, but the rules leave it out. History keeps its state.
+#[test]
+fn an_excluded_document_is_not_looked_for_again() {
+    let mut bench = Bench::with_known(known(DocumentState::Present));
+    let path = bench.path.clone();
+    bench.pipeline.forget(&path, Found::Missing);
+    assert!(bench.pipeline.unresolved().is_empty());
+    assert_eq!(bench.history(), NONE);
+}
+
+/// History learns when a document was seen the last time, also if that was during a transaction.
+#[test]
+fn repeated_observations_only_touch_the_history() {
+    let mut bench = Bench::with("# A");
+    bench.read("# A");
+    let seen = bench.published().observed_at.clone();
+    assert_eq!(bench.touched.take(), [(bench.path.clone(), seen)]);
+    *bench.is_quick.borrow_mut() = false;
+    bench.read("# B");
+    bench.parse("# B");
+    bench.read("# B");
+    assert!(bench.touched.borrow().is_empty());
+    bench.answer();
+    let published = bench.published();
+    assert!(published.observed_at > published.changed_at);
+    let seen = published.observed_at.clone();
+    assert_eq!(bench.touched.take(), [(bench.path.clone(), seen)]);
 }

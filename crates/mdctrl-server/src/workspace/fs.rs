@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::util::{Fallback, create_file, replace_file};
+use crate::util::{Fallback, create_file, rename_file, replace_file};
 
 /// How often a file is looked up that another program is just replacing.
 const REPLACED_ATTEMPTS: usize = 3;
@@ -33,6 +33,8 @@ pub(crate) trait Fs: Send + Sync {
     /// the path leads to another file, or when the file has changed.
     fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
+    /// Renames a file within its directory. Never overwrites an existing entry.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 }
 
 /// Open file.
@@ -170,6 +172,10 @@ impl Fs for RealFs {
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         fs::remove_file(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        rename_file(from, to)
     }
 }
 

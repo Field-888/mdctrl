@@ -37,16 +37,19 @@ use crate::dispatch::CommandBody;
 
 pub(crate) use anchor::Anchor;
 pub(crate) use catalog::{Catalog, Listing, PublishedDocument, WorkspaceSnapshot};
+pub(crate) use changes::{ChangeError, Changes};
 pub(crate) use config::ConfigStore;
+pub(crate) use fs::{Fs, FsKind, probe};
 pub(crate) use link_target::{
     LinkSource, TargetEvidence, TargetPath, classify_link, materialize_link, resolve_target,
 };
 pub(crate) use lock::WorkspaceLock;
+pub(crate) use meta::{random_hex, state_invalid};
 pub(crate) use open::{Host, OpenedWorkspace, initialize, open};
 pub(crate) use path::WorkspaceHandle;
 pub(crate) use read::{SourceBytes, UnreadableReason};
 pub(crate) use server_file::{ServerFile, ServerState};
-pub(crate) use service::{SharedState, service, start};
+pub(crate) use service::{SharedState, handle, service, start};
 pub(crate) use state::Demand;
 
 /// Compares the whole workspace with the published state again.

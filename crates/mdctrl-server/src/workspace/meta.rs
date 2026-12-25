@@ -44,13 +44,9 @@ impl WorkspaceMeta {
     ///
     /// The identifier tells workspaces apart. It is not a secret.
     pub(crate) fn generate(clock: &dyn Clock) -> Result<Self, ErrorReport> {
-        // Every `RandomState` has its own random keys.
-        let seeds = [(); 2].map(|()| RandomState::new().build_hasher().finish());
-        let seed = format!("{seeds:?} {} {}", clock.now(), std::process::id());
-        let digest = sha256_hex(seed.as_bytes());
+        let digits = random_hex(clock, ID_DIGITS);
         Ok(Self {
-            workspace_id: WorkspaceId::new(format!("ws-{}", &digest[..ID_DIGITS]))
-                .map_err(internal)?,
+            workspace_id: WorkspaceId::new(format!("ws-{digits}")).map_err(internal)?,
             schema_version: SCHEMA,
         })
     }
@@ -103,6 +99,16 @@ impl WorkspaceMeta {
             self.workspace_id, self.schema_version.0
         )
     }
+}
+
+/// Returns up to 64 hexadecimal digits that tell things apart. They are not a secret.
+pub(crate) fn random_hex(clock: &dyn Clock, digits: usize) -> String {
+    // Every `RandomState` has its own random keys.
+    let seeds = [(); 2].map(|()| RandomState::new().build_hasher().finish());
+    let seed = format!("{seeds:?} {} {}", clock.now(), std::process::id());
+    let mut digest = sha256_hex(seed.as_bytes());
+    digest.truncate(digits);
+    digest
 }
 
 pub(crate) fn state_invalid(reason: &str) -> ErrorReport {

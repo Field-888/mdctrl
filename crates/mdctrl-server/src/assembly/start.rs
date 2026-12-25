@@ -21,6 +21,7 @@ use super::threads::{
     CORE_CAPACITY, DISPATCH_THREAD, QUERY_CAPACITY, QUERY_THREADS, Threads, WorkerPool,
 };
 use crate::dispatch::{CoreSetup, ServerCore, WorkerInbox, internal};
+use crate::history::{HistoryDatabase, HistoryPlace};
 use crate::transport::{self, EmbeddedClient};
 use crate::util::IdSource;
 use crate::workspace::{
@@ -77,6 +78,8 @@ pub(crate) struct ServiceContext {
     /// Recognizes the opened directory again.
     pub anchor: Anchor,
     pub lock: LockInfo,
+    /// Taken by the first service that needs it. `None` in inspection.
+    pub history: Option<(HistoryPlace, HistoryDatabase)>,
     pub links: ServiceLinks,
     pub threads: Threads,
     pub inbox: WorkerInbox,
@@ -121,6 +124,14 @@ pub(super) fn start_with(
         limit: SHUTDOWN_LIMIT,
     };
     let mut handle = ServerHandle::new(core.workspace_info().workspace_id, running);
+    let history = match options.mode {
+        StartupMode::Full => {
+            let place = HistoryPlace::new(host, &anchor, workspace.id());
+            let database = place.open()?;
+            Some((place, database))
+        }
+        StartupMode::Inspect => None,
+    };
     // Connected before anything else can fill the queue. The client is returned only when the
     // services are ready.
     let (transport, client) = transport::start(core.clone())?;
@@ -153,6 +164,7 @@ pub(super) fn start_with(
             config,
             anchor,
             lock: lock_info,
+            history,
             links: links.clone(),
             threads: threads.clone(),
             inbox: worker_inbox.clone(),

@@ -66,7 +66,7 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
 }
 
 /// Registers a command that changes the state, and publishes the changes that it leads to.
-fn handle<T: CommandBody>(
+pub(crate) fn handle<T: CommandBody>(
     scope: &mut RegistrationScope<'_, '_>,
     state: &SharedState,
     action: impl Fn(&mut WorkspaceState, T) + 'static,
@@ -112,6 +112,6 @@ fn config_summary(config: &ActiveConfig) -> wire::ConfigSummary {
 }
 
 /// Starts the state that [`service`] and the document service share.
-pub(crate) fn start(context: &ServiceContext) -> Result<SharedState, ErrorReport> {
+pub(crate) fn start(context: &mut ServiceContext) -> Result<SharedState, ErrorReport> {
     Ok(Rc::new(RefCell::new(WorkspaceState::start(context)?)))
 }

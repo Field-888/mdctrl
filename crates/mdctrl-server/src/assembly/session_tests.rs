@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use mdctrl_core::{ErrorReport, WorkspaceError};
 use mdctrl_protocol::domain::document::*;
+use mdctrl_protocol::domain::history as history_domain;
 use mdctrl_protocol::domain::index::*;
 use mdctrl_protocol::domain::search::*;
 use mdctrl_protocol::domain::workspace::{
@@ -701,6 +702,9 @@ fn a_client_does_not_wait_for_the_first_scan() {
     gate.set(None);
     let updated: WorkspaceScanUpdatedEvent = loop {
         let event = next_event(&mut client);
+        if event.topic == history_domain::topics::CHANGED {
+            continue;
+        }
         assert_eq!(event.topic, workspace_domain::topics::SCAN_UPDATED);
         let updated: WorkspaceScanUpdatedEvent = codec::decode_value(&event.payload).unwrap();
         if updated.complete {

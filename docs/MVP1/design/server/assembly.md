@@ -239,7 +239,7 @@ pub(crate) struct ServiceContext {
 | `mdctrl-parse-N` | 1–4 | 解析、构建 DocModel、抽取元数据 | 交互与后台两级，后台在途上限 64 个 |
 | `mdctrl-query` | 2 | 布局、切片、SQLite 只读查询 | 容量 64 |
 | `mdctrl-watch` | 1 | 接收系统事件，按路径合并 | 路径集合上限 8192，超出记为溢出 |
-| `mdctrl-history` | 1 | 独占 `history.db` 写连接 | 容量 1024 |
+| `mdctrl-history` | 1 | 独占 `history.db` 写连接 | 共享队列，见[观察事务](history.md#41-输入与结果) |
 | `mdctrl-index` | 1 | 独占 `index.db` 写连接 | 容量 256，脏路径按集合合并 |
 | `mdctrl-log` | 1 | 写日志文件 | 容量 4096 |
 
@@ -336,6 +336,7 @@ pub(crate) type Resume<T> =
 | `workspace.reconcile` | 监听溢出、轮询到期、忽略规则或配置变化 | 合并为一次待执行的对账 |
 | `workspace.demand` | 请求等待尚未发布的文档或已淘汰的模型 | 提升该路径的读取与解析，必要时安排读取 |
 | `history.observe_view` | `document.view` 成功 | 更新最近观察，按路径合并 |
+| `history.report` | 历史线程处理完一批观察 | 发布等待中的文档，发布 `history.changed` |
 | `history.replay_lagged` | 历史库不可用、补记队列非空或需要对账时，按[重试规则](history.md#5-滞后与补记)定时触发 | 请求历史线程补记 |
 | `index.enqueue` | 文档发布、扫描结束、配置变化 | 把路径并入脏集合 |
 
@@ -425,7 +426,7 @@ Job 命令在执行前检查截止时间：已经到期就返回 `runtime.timeou
 | --- | --- | --- | --- | --- |
 | `workspace` | workspace | `workspace.status` | `workspace.reconcile`、`workspace.demand` | `workspace.config_changed`、`workspace.scan_updated` |
 | `document` | document | `document.list`、`document.metadata`、`document.outline`、`document.view`、`document.links`、`document.backlinks` | — | `document.changed` |
-| `history` | history | — | `history.observe_view`、`history.replay_lagged` | `history.changed` |
+| `history` | history | — | `history.observe_view`、`history.report`、`history.replay_lagged` | `history.changed` |
 | `index` | index | `index.status` | `index.update`、`index.rebuild`、`index.enqueue` | `index.updated`、`index.failed` |
 | `search` | index | `search.query`、`search.find` | — | — |
 

@@ -96,4 +96,9 @@ impl<F: Fn(Access, &Path) -> io::Result<()> + Send + Sync> Fs for HookedFs<F> {
         self.0(Access::Change, path)?;
         RealFs.remove_file(path)
     }
+    /// The hook sees the new name.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0(Access::Change, to)?;
+        RealFs.rename(from, to)
+    }
 }

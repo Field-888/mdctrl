@@ -809,6 +809,9 @@ impl Fs for Unsteady {
     fn remove_file(&self, _: &Path) -> io::Result<()> {
         panic!("a read must not change anything")
     }
+    fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
+        panic!("a read must not change anything")
+    }
 }
 
 #[test]
@@ -1007,6 +1010,9 @@ mod unix {
             panic!("a lookup must not change anything")
         }
         fn remove_file(&self, _: &Path) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+        fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
             panic!("a lookup must not change anything")
         }
     }

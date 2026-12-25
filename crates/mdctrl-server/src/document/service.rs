@@ -18,7 +18,10 @@ use mdctrl_render::DocModel;
 
 use super::{list, project};
 use crate::assembly::{DocumentChanged, ServiceContext, ServiceSpec};
-use crate::dispatch::{Found, PathReady, QueryOutput, QueryTask, internal};
+use crate::dispatch::{
+    Found, PathReady, QueryOutput, QueryTask, WorkerInbox, WorkerMessage, internal,
+};
+use crate::history::ObserveView;
 use crate::model::ParseFailure;
 use crate::view::{LinkContext, Locate, ViewAssembler, ViewInputs, check_viewport};
 use crate::workspace::{Demand, PublishedDocument, SharedState};
@@ -37,6 +40,7 @@ pub(crate) fn service(
     } = *limits;
     let models = Arc::clone(state.borrow().models());
     let views = ViewAssembler::new(models, context.host.log.clone());
+    let inbox = context.inbox.clone();
     ServiceSpec::new("document", move |scope| {
         let shared = Rc::clone(&state);
         scope.query::<DocumentListPrimitive>(move |query| {
@@ -83,11 +87,11 @@ pub(crate) fn service(
             check_viewport(request.viewport, max_view_lines)?;
             let path = request.path.clone();
             demand(&path);
-            let (state, views) = (Rc::clone(&state), views.clone());
+            let (state, views, inbox) = (Rc::clone(&state), views.clone(), inbox.clone());
             Ok(QueryOutput::WaitForPath {
                 path,
                 need_model: true,
-                resume: Box::new(move |ready| resume_view(ready, request, &state, views)),
+                resume: Box::new(move |ready| resume_view(ready, request, &state, views, inbox)),
             })
         })?;
         scope.event(topics::CHANGED.as_ref(), move |event: &DocumentChanged| {
@@ -124,6 +128,7 @@ fn resume_view(
     request: DocumentViewRequest,
     state: &SharedState,
     views: ViewAssembler,
+    inbox: WorkerInbox,
 ) -> Result<QueryTask<View>, ErrorReport> {
     let (document, model) = existing(ready)?;
     if let Some(expected) = request.version {
@@ -144,7 +149,11 @@ fn resume_view(
         },
     };
     Ok(Box::new(move |context| {
-        Ok(views.assemble(inputs, context)?.into())
+        let path = inputs.document.document.path().clone();
+        let view = views.assemble(inputs, context)?;
+        let at = context.clock.now();
+        inbox.send(WorkerMessage::Command(Box::new(ObserveView { path, at })));
+        Ok(view.into())
     }))
 }
 

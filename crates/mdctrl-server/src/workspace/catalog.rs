@@ -29,6 +29,9 @@ use crate::util::Clock;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PublishedDocument {
     pub document: Document,
+    /// Time of the observation that led to this state.
+    pub changed_at: Timestamp,
+    /// When the state was seen the last time.
     pub observed_at: Timestamp,
     /// File facts of the last successful read.
     pub stamp: Option<FileStamp>,
@@ -107,6 +110,7 @@ impl PublishedDocument {
         };
         let document = Self {
             document,
+            changed_at: candidate.at.clone(),
             observed_at: candidate.at,
             stamp,
             unreadable,

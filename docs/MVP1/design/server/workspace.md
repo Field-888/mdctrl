@@ -310,6 +310,8 @@ pub(crate) struct Coverage {
 | `Listed` | 遍历经过之后又出现 | 读取一次 |
 | `Unknown` | 途中有目录无法检查 | 形成 `Unknown` 观察 |
 
+历史中有记录、本次启动还没有见到的路径同样参加缺失确认。结果为 `Unknown` 时不建立清单条目，留待以后的扫描。
+
 读取与扫描并行，两者结果的先后无法确定。扫描期间读过或正在读取的路径，不直接采用上表的 `Deleted` 或 `Unknown`，而是再读取一次，以最后一次读取为准。移出清单的路径丢弃仍在进行的读取。
 
 ### 5.4 覆盖与完成
@@ -325,7 +327,7 @@ pub(crate) struct ScanProgress {
 
 等待首个观察的路径由进行中的扫描记录，不属于对外状态。首次扫描结束后，后续扫描期间保持上一次的状态，不回到 `Scanning`。
 
-文档在自己的首个观察发布后才出现在清单中。一次扫描在枚举结束，且本次新发现的路径都有了首个观察时才算完成。有失败区域时为 `Incomplete`，根目录无法枚举时为 `Error`，其余为 `Ready`。`complete` 只在 `Ready` 时为 `true`，因此它为 `true` 就表示文件树已经完整。
+文档在自己的首个观察发布后才出现在清单中。一次扫描在枚举结束、本次新发现的路径都有了首个观察，且本次得出的 `Unknown` 与 `Deleted` 都已发布时才算完成。发布要等待[历史结果](document-model.md#42-历史结果)，不等待会使清单先出现新的扫描状态，后出现文档状态。有失败区域时为 `Incomplete`，根目录无法枚举时为 `Error`，其余为 `Ready`。`complete` 只在 `Ready` 时为 `true`，因此它为 `true` 就表示文件树已经完整。
 
 失败区域在后续成功枚举同一目录后清除，相关路径重新读取，从 `Unknown` 恢复。历史中有记录、本次启动又一直没能枚举到的路径，也在这时[确认是否已被删除](document-model.md#44-离线期间的删除)。
 
@@ -506,6 +508,9 @@ pub(crate) struct Listing {
 pub(crate) struct PublishedDocument {
     /// Aggregated core document: state, version, size, metadata.
     pub document: Document,
+    /// Time of the observation that led to this state.
+    pub changed_at: Timestamp,
+    /// When the state was seen the last time.
     pub observed_at: Timestamp,
     pub stamp: Option<FileStamp>,
     pub unreadable: Option<UnreadableReason>,

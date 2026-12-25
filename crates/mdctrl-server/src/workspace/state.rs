@@ -26,6 +26,7 @@ use crate::assembly::{
     StartupMode, WorkerPool, report_end,
 };
 use crate::dispatch::{CancelToken, CommandBody, Found};
+use crate::history::HistoryAck;
 use crate::logging::Log;
 use crate::model::{Gap, MAX_DOCUMENT_BYTES, ModelCache, Observed, ParseDone, Seen};
 use crate::util::{Clock, to_timestamp};
@@ -221,8 +222,8 @@ struct ActiveScan {
     is_root_lost: bool,
     /// A part of the scan ended because of a defect.
     is_aborted: bool,
-    /// New documents without an observation.
-    first_reads: BTreeSet<DocumentPath>,
+    /// New documents without an observation, and documents whose absence is not published yet.
+    awaited: BTreeSet<DocumentPath>,
     /// Documents that were read while the scan was running.
     read_meanwhile: BTreeSet<DocumentPath>,
     /// Documents counted without reading them.
@@ -260,7 +261,8 @@ impl Drop for WorkspaceState {
 
 impl WorkspaceState {
     /// Starts the threads and the first scan.
-    pub(crate) fn start(context: &ServiceContext) -> Result<Self, ErrorReport> {
+    pub(crate) fn start(context: &mut ServiceContext) -> Result<Self, ErrorReport> {
+        let pipeline = Pipeline::start(context)?;
         let host = &context.host;
         let root = context.workspace.root().path();
         let rules = ScanRules::new(root, &context.config.active().effective)?;
@@ -321,7 +323,7 @@ impl WorkspaceState {
             reads: ReadQueue::default(),
             unstable: BTreeSet::new(),
             busy: BTreeMap::new(),
-            pipeline: Pipeline::start(context)?,
+            pipeline,
             changed: Vec::new(),
             active: None,
             is_requested: false,
@@ -384,7 +386,7 @@ impl WorkspaceState {
             is_confirmed: false,
             is_root_lost: false,
             is_aborted: false,
-            first_reads: BTreeSet::new(),
+            awaited: BTreeSet::new(),
             read_meanwhile: BTreeSet::new(),
             counted: 0,
         };
@@ -420,7 +422,7 @@ impl WorkspaceState {
                 }
             };
             if !self.pipeline.catalog.has(&path) {
-                scan.first_reads.insert(path.clone());
+                scan.awaited.insert(path.clone());
             }
             if must_read {
                 schedule(&mut self.reads, &mut self.pipeline, &path, stamp.size);
@@ -454,6 +456,13 @@ impl WorkspaceState {
             } else if coverage.is_aborted || is_uncovered(&path, &coverage) {
                 unproven.push(path);
             } else {
+                unseen.push(path);
+            }
+        }
+        // Documents of an earlier run. Without a proof nothing is said about them.
+        for path in self.pipeline.unresolved() {
+            if !scan.seen.contains(&path) && !coverage.is_aborted && !is_uncovered(&path, &coverage)
+            {
                 unseen.push(path);
             }
         }
@@ -496,8 +505,19 @@ impl WorkspaceState {
         for (path, absence) in confirmed.results {
             match absence {
                 Absence::Deleted => self.conclude(&path, Gap::Deleted, &now, source),
-                Absence::Unknown => self.conclude(&path, Gap::Unknown, &now, source),
-                Absence::Listed => self.read(&path),
+                Absence::Unknown if self.pipeline.is_known(&path) => {
+                    self.conclude(&path, Gap::Unknown, &now, source);
+                }
+                // Only history knows it. A later scan tries again.
+                Absence::Unknown => {}
+                Absence::Listed => {
+                    if !self.pipeline.catalog.has(&path)
+                        && let Some(scan) = &mut self.active
+                    {
+                        scan.awaited.insert(path.clone());
+                    }
+                    self.read(&path);
+                }
                 // The rules leave it out now. That is not a deletion.
                 Absence::Unlisted => self.forget(&path, Found::Missing),
             }
@@ -519,14 +539,31 @@ impl WorkspaceState {
                 scan.is_root_lost = true;
                 // Nothing is left to find out, whether the search was started or not.
                 scan.is_confirmed = true;
-                scan.first_reads.clear();
+                scan.awaited.clear();
                 scan.source
             }
             None => ObservationSource::Reconcile,
         };
         let now = self.clock.now();
         for path in self.pipeline.existing() {
-            self.accept(&path, Observed::Gap(Gap::Unknown), now.clone(), source);
+            self.accept_gap(&path, Gap::Unknown, &now, source);
+        }
+    }
+
+    /// Accepts a finding of the scan itself. The scan ends after it is published, so the list and
+    /// the state of the scan change together.
+    fn accept_gap(
+        &mut self,
+        path: &DocumentPath,
+        gap: Gap,
+        now: &Timestamp,
+        source: ObservationSource,
+    ) {
+        self.accept(path, Observed::Gap(gap), now.clone(), source);
+        if self.pipeline.is_coming(path)
+            && let Some(scan) = &mut self.active
+        {
+            scan.awaited.insert(path.clone());
         }
     }
 
@@ -573,7 +610,7 @@ impl WorkspaceState {
         if was_read || self.reads.is_pending(path) {
             self.read(path);
         } else {
-            self.accept(path, Observed::Gap(gap), now.clone(), source);
+            self.accept_gap(path, gap, now, source);
         }
     }
 
@@ -596,6 +633,17 @@ impl WorkspaceState {
     pub(super) fn on_parsed(&mut self, done: ParseDone) {
         self.pipeline.parse_finished(done);
         self.settle();
+    }
+
+    pub(crate) fn on_history(&mut self, acks: &[HistoryAck]) {
+        for ack in acks {
+            self.pipeline.history_finished(ack);
+        }
+        self.settle();
+    }
+
+    pub(crate) fn observe_view(&mut self, path: &DocumentPath, at: &Timestamp) {
+        self.pipeline.observe_view(path, at);
     }
 
     pub(super) fn on_read(&mut self, done: ReadDone) {
@@ -706,7 +754,7 @@ impl WorkspaceState {
         self.changed.extend(news.changed);
         if let Some(scan) = &mut self.active {
             for path in &news.settled {
-                scan.first_reads.remove(path);
+                scan.awaited.remove(path);
             }
         }
         for path in &news.needed {
@@ -721,7 +769,7 @@ impl WorkspaceState {
     fn settle(&mut self) {
         self.attend();
         let is_done = self.active.as_ref().is_some_and(|scan| {
-            scan.coverage.is_some() && scan.is_confirmed && scan.first_reads.is_empty()
+            scan.coverage.is_some() && scan.is_confirmed && scan.awaited.is_empty()
         });
         if is_done && let Some(scan) = self.active.take() {
             let coverage = scan.coverage.unwrap_or_default();

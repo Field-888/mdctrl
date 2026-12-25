@@ -308,7 +308,7 @@ fn requests_with_invalid_viewports_are_refused_before_anything_is_read() {
     assert!(error.starts_with("protocol.invalid_message"), "{error}");
 }
 
-/// V-13, and D-06 without the history, which comes with SV-07.
+/// V-13. The part of D-06 that concerns history is in `history_tests`.
 #[test]
 fn equal_requests_have_equal_replies_and_no_events() {
     let mut fixture = started(&[("a.md", &format!("{WIDE_TEXT}\n[b](b.md) ![c](c.png)\n"))]);
