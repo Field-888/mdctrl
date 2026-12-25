@@ -186,7 +186,7 @@ Backlink {
 }
 ```
 
-`kind` 使用 `Document`、`Resource`、`External`、`Unresolved` 四类；解析顺序与分类条件见 core 的 [document.md](../../mdctrl-core/document.md#6-链接值)，标题锚点生成规则见 render 的 [doc-model.md](../../mdctrl-render/doc-model.md#72-大纲与锚点)。protocol 只规定字段：`resolved_path` 用于 `Document` 与 `Resource`，`anchor` 只用于 `Document`，`Unresolved` 保留原始 `target`。`IndexVersion` 标注链接图版本。
+`kind` 使用 `Document`、`Resource`、`External`、`Unresolved` 四类；解析顺序与分类条件见 core 的 [document.md](../../mdctrl-core/document.md#6-链接值)，标题锚点生成规则见 render 的 [doc-model.md](../../mdctrl-render/doc-model.md#72-大纲与锚点)。protocol 只规定字段：`resolved_path` 用于 `Document` 与 `Resource`，`anchor` 只用于 `Document`，`Unresolved` 保留原始 `target`。`target` 过长时由 server 截短并以 `…` 结尾，规则见 [search-links.md](../../../MVP1/design/server/search-links.md#53-查询)。`IndexVersion` 标注链接图版本。
 
 ## 7 事件与错误
 

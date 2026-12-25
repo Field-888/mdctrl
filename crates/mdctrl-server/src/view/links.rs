@@ -14,9 +14,10 @@ use crate::dispatch::{QueryContext, describe_for_log};
 use crate::index::IndexHandle;
 use crate::logging::Log;
 use crate::model::{ModelCache, model_key};
+use crate::util::Positions;
 use crate::workspace::{
     LinkSource, Resources, TargetEvidence, TargetPath, WorkspaceHandle, WorkspaceSnapshot,
-    classify_link, materialize_link, resolve_target,
+    classify_link, materialize_link, resolve_target, shown_target,
 };
 
 /// What the links of a view are compared with.
@@ -102,8 +103,9 @@ pub(super) fn visible(
     let spans = view.lines.iter().flat_map(|line| &line.spans);
     let ids: BTreeSet<_> = spans.filter_map(|span| span.link).collect();
     let mut sources = Vec::with_capacity(ids.len());
+    let mut positions = Positions::new(&model.source_map);
     for id in ids {
-        match read_link(model, id) {
+        match read_link(model, &mut positions, id) {
             Ok(source) => sources.push((id, source)),
             Err(cause) => log.error(&format!("link {} of a view is left out: {cause}", id.0)),
         }
@@ -128,11 +130,15 @@ pub(super) fn visible(
     Ok(found)
 }
 
-fn read_link(model: &DocModel, id: LinkId) -> Result<LinkSource, String> {
+fn read_link(
+    model: &DocModel,
+    positions: &mut Positions<'_>,
+    id: LinkId,
+) -> Result<LinkSource, String> {
     let index = usize::try_from(id.0).ok();
     let link = index.and_then(|index| model.links.get(index));
     let link = link.ok_or("it does not exist")?;
-    materialize_link(&model.source_map, link).map_err(|report| describe_for_log(&report))
+    materialize_link(positions, link).map_err(|report| describe_for_log(&report))
 }
 
 /// Looks for the targets that are not in the list while the scan is running. All of them share one
@@ -157,7 +163,7 @@ fn find_unmet(
 
 fn project(link: DocumentLink) -> ViewLink {
     ViewLink {
-        target: link.target,
+        target: shown_target(link.target, link.kind == LinkKind::External),
         kind: match link.kind {
             LinkKind::Document => WireLinkKind::Document,
             LinkKind::Resource => WireLinkKind::Resource,

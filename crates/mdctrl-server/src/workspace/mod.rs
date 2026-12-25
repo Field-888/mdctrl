@@ -43,7 +43,7 @@ pub(crate) use config::ConfigStore;
 pub(crate) use fs::{Fs, FsKind, probe};
 pub(crate) use link_target::{
     LinkSource, TargetEvidence, TargetPath, classify_link, materialize_link, resolve_link,
-    resolve_target,
+    resolve_target, shown_target,
 };
 pub(crate) use lock::WorkspaceLock;
 pub(crate) use meta::{random_hex, state_invalid};

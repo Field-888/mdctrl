@@ -342,6 +342,7 @@ LIMIT :limit OFFSET :offset;
 - 同一文档多次引用目标时逐条返回，文档对自身的引用也保留。
 - 文档已删除，或扫描完整而清单中没有该路径时，返回 `document.not_found`，不访问文件。扫描尚未完整时改查索引，索引中也没有才返回 `document.not_found`。已在清单中但尚未索引时返回空列表，client 通过 `index.status` 的 `state` 与 `coverage` 判断结果是否完整。
 - 两者都返回 `total`，在同一快照中用 `count(*)` 取得。
+- 回复中的 `target` 超过 1024 字节时，在字符边界截短并以 `…` 结尾，`ViewLink` 相同。内嵌图片的 `data:` 目标可达数 MB，原样返回会超出消息上限。`External` 的地址要供用户复制，上限为 8 KiB。库中仍保存原文，分类、`anchor` 与 `resolved_path` 不受影响，跳转以后两者为准。
 
 跳转到反链时，client 用 `Backlink.source` 和 `source_span` 请求 View，定位到引用所在行。来源文档可能已经改动，核对方法见[定位的可靠程度](view.md#43-各类跳转)。
 

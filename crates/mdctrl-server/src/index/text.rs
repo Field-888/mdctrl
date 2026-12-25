@@ -8,6 +8,8 @@ use std::ops::Range;
 use mdctrl_protocol::{SourcePosition, SourceSpan};
 use mdctrl_render::{ByteSpan, MaterializedText, SourceError, SourceMap};
 
+use crate::util::Positions;
+
 /// Separates texts that belong to different blocks. The tokenizer makes a word of it, so no phrase
 /// matches across it.
 pub(super) const SEPARATOR: char = '\u{241e}';
@@ -60,7 +62,7 @@ pub(super) struct FieldBuilder<'a> {
     is_separated: bool,
     /// Source start and end of the linear segment that can still grow.
     open: Option<(u32, u32)>,
-    cursor: Option<Cursor>,
+    positions: Positions<'a>,
     /// From the outermost to the innermost.
     containers: Vec<Container>,
     line: Option<Line>,
@@ -75,14 +77,6 @@ struct Line {
     end: u32,
 }
 
-/// Position that was computed last. Texts mostly go forward, so the next one is near.
-#[derive(Clone, Copy)]
-struct Cursor {
-    offset: u32,
-    position: SourcePosition,
-    line_end: u32,
-}
-
 impl<'a> FieldBuilder<'a> {
     pub(super) fn new(source: &'a SourceMap) -> Self {
         Self {
@@ -90,7 +84,7 @@ impl<'a> FieldBuilder<'a> {
             field: FieldText::default(),
             is_separated: false,
             open: None,
-            cursor: None,
+            positions: Positions::new(source),
             containers: Vec::new(),
             line: None,
         }
@@ -207,7 +201,7 @@ impl<'a> FieldBuilder<'a> {
         }
         self.close()?;
         let start = self.push(text)?;
-        let source = self.position(span.start())?;
+        let source = self.positions.position(span.start())?;
         let source = self.span_to(source, span.end())?;
         self.field.segments.push(TextSegment {
             text: start..offset(self.field.text.len())?,
@@ -244,7 +238,7 @@ impl<'a> FieldBuilder<'a> {
             _ => {
                 self.close()?;
                 let text = self.push("")?;
-                let position = self.position(span.start())?;
+                let position = self.positions.position(span.start())?;
                 // Completed when the segment is closed.
                 let source = self.span_to(position, span.start())?;
                 self.field.segments.push(TextSegment {
@@ -285,35 +279,8 @@ impl<'a> FieldBuilder<'a> {
     }
 
     fn span_to(&mut self, start: SourcePosition, end: u32) -> Result<SourceSpan, SourceError> {
-        let position = self.position(end)?;
+        let position = self.positions.position(end)?;
         SourceSpan::new(start, position).map_err(|_| SourceError::OutOfBounds { offset: end })
-    }
-
-    /// Same as [`SourceMap::position`], without counting a long line from its start every time.
-    fn position(&mut self, offset: u32) -> Result<SourcePosition, SourceError> {
-        let near = self.cursor;
-        let near = near.filter(|last| last.offset <= offset && offset <= last.line_end);
-        let next = if let Some(last) = near {
-            let skipped = self.source.slice(ByteSpan::new(last.offset, offset)?)?;
-            let skipped = u32::try_from(skipped.chars().count()).unwrap_or(u32::MAX);
-            let column = last.position.column().saturating_add(skipped);
-            let position = SourcePosition::new(last.position.line(), column);
-            Cursor {
-                offset,
-                position: position.map_err(|_| SourceError::OutOfBounds { offset })?,
-                line_end: last.line_end,
-            }
-        } else {
-            let position = self.source.position(offset)?;
-            let line = self.source.line_range(position.line());
-            Cursor {
-                offset,
-                position,
-                line_end: line.map_or(0, ByteSpan::end),
-            }
-        };
-        self.cursor = Some(next);
-        Ok(next.position)
     }
 }
 

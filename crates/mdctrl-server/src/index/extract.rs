@@ -10,6 +10,7 @@ use mdctrl_render::{
 use super::frontmatter;
 use super::text::{Container, FieldBuilder, FieldText};
 use crate::dispatch::describe_for_log;
+use crate::util::Positions;
 use crate::workspace::{LinkSource, materialize_link};
 
 /// Has to grow with every change of what [`extract`] returns, because it decides whether an index
@@ -99,9 +100,10 @@ fn links(model: &DocModel) -> (Vec<LinkSource>, Vec<String>) {
     // The model has those of footnotes at the end.
     let mut sorted: Vec<_> = model.links.iter().collect();
     sorted.sort_by_key(|link| link.source_span.start());
+    let mut positions = Positions::new(&model.source_map);
     let (mut links, mut defects) = (Vec::with_capacity(sorted.len()), Vec::new());
     for link in sorted {
-        match materialize_link(&model.source_map, link) {
+        match materialize_link(&mut positions, link) {
             Ok(link) => links.push(link),
             Err(report) => defects.push(describe_for_log(&report)),
         }

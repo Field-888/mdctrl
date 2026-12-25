@@ -20,7 +20,7 @@ use super::rows;
 use crate::dispatch::CancelToken;
 use crate::workspace::{
     LinkSource, Resources, TargetEvidence, TargetPath, WorkspaceHandle, resolve_link,
-    resolve_target,
+    resolve_target, shown_target,
 };
 
 fn kind_name(kind: LinkKind) -> &'static str {
@@ -338,7 +338,7 @@ fn outgoing(row: &Row<'_>) -> rusqlite::Result<DocumentLink> {
     let kind = kind.ok_or_else(|| rows::invalid(5, Type::Text, "unknown kind of a link"))?;
     let has_path = matches!(kind, WireLinkKind::Document | WireLinkKind::Resource);
     Ok(DocumentLink {
-        target: row.get(4)?,
+        target: shown_target(row.get(4)?, kind == WireLinkKind::External),
         kind,
         anchor: match kind {
             WireLinkKind::Document => anchor(row, 7)?,

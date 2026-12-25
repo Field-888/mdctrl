@@ -181,7 +181,7 @@ pub struct DocumentLinks {
 /// Outgoing link.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DocumentLink {
-    /// Target as written in the source.
+    /// Target as written in the source. The server cuts a very long one, which then ends with `…`.
     pub target: String,
     /// Resolved kind.
     pub kind: LinkKind,

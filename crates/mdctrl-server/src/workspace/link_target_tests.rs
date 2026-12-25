@@ -8,8 +8,10 @@ use mdctrl_render::{ByteSpan, DocModel, LinkSyntax};
 
 use super::{
     LinkSource, TargetEvidence, TargetPath, classify_link, materialize_link, resolve_target,
+    shown_target,
 };
 use crate::model::parse_document;
+use crate::util::Positions;
 
 fn path(text: &str) -> DocumentPath {
     DocumentPath::new(text).unwrap()
@@ -195,7 +197,7 @@ fn the_texts_of_a_link_do_not_need_the_model() {
         let model = model(text);
         let links = model.links.iter();
         links
-            .map(|link| materialize_link(&model.source_map, link).unwrap())
+            .map(|link| materialize_link(&mut Positions::new(&model.source_map), link).unwrap())
             .collect()
     };
     let lines: Vec<_> = text.lines().collect();
@@ -259,7 +261,7 @@ fn addresses_keep_their_backslashes() {
     let text = "<https://example.org/a\\_b?x&amp;y\\> https://example.org/c\\_d [e](f\\_g.md)\n";
     let model = model(text);
     let targets = model.links.iter().map(|link| {
-        let link = materialize_link(&model.source_map, link).unwrap();
+        let link = materialize_link(&mut Positions::new(&model.source_map), link).unwrap();
         link.raw_target
     });
     let expected = [
@@ -275,5 +277,18 @@ fn addresses_keep_their_backslashes() {
 fn a_link_outside_of_its_source_is_an_error() {
     let mut model = model("[a](b.md)");
     model.links[0].target = ByteSpan::new(4, 400).unwrap();
-    assert!(materialize_link(&model.source_map, &model.links[0]).is_err());
+    assert!(materialize_link(&mut Positions::new(&model.source_map), &model.links[0]).is_err());
+}
+
+#[test]
+fn only_very_long_targets_are_cut() {
+    for (is_external, limit) in [(false, 1024), (true, 8 * 1024)] {
+        let exact = "a".repeat(limit);
+        assert_eq!(shown_target(exact.clone(), is_external), exact);
+        let longer = shown_target(format!("{exact}b"), is_external);
+        assert_eq!(longer, format!("{exact}…"));
+        // Never inside of a character.
+        let wide = shown_target("文".repeat(limit), is_external);
+        assert_eq!(wide, format!("{}…", "文".repeat(limit / 3)));
+    }
 }

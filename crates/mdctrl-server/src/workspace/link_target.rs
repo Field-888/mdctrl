@@ -9,9 +9,16 @@ use mdctrl_render::{ByteSpan, DocLink, LinkSyntax, SourceError, SourceMap};
 
 use super::root::is_internal_name;
 use crate::dispatch::internal;
+use crate::util::Positions;
 
 /// Schemes that lead out of the workspace. All others are refused.
 const EXTERNAL_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+
+/// Longest target in a reply, in bytes. An image can be a part of its target, and then the whole
+/// reply would be too large to be sent.
+const MAX_TARGET: usize = 1024;
+/// Same for addresses, which clients show completely. Web servers do not accept longer ones.
+const MAX_ADDRESS: usize = 8 * 1024;
 
 /// Where a link leads as far as its text tells.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,20 +52,21 @@ pub(crate) trait TargetEvidence {
     fn has_anchor(&self, path: &DocumentPath, anchor: &AnchorId) -> Option<bool>;
 }
 
-/// Takes the texts of a link out of its model. `source_map` must belong to the same model.
+/// Takes the texts of a link out of its model. `positions` must belong to the same model.
 ///
 /// Fails only when the model is defective.
 pub(crate) fn materialize_link(
-    source_map: &SourceMap,
+    positions: &mut Positions<'_>,
     link: &DocLink,
 ) -> Result<LinkSource, ErrorReport> {
+    let source_map = positions.source();
     let text = |span| match link.syntax {
         LinkSyntax::Autolink => address_text(source_map, span),
         _ => link_target_text(source_map, span).map(|found| found.text),
     };
     let anchor = link.anchor.map(text).transpose().map_err(internal)?;
-    let start = source_map.position(link.source_span.start());
-    let end = source_map.position(link.source_span.end());
+    let start = positions.position(link.source_span.start());
+    let end = positions.position(link.source_span.end());
     Ok(LinkSource {
         raw_target: text(link.target).map_err(internal)?,
         anchor: anchor.filter(|anchor| !anchor.is_empty()),
@@ -223,6 +231,16 @@ pub(crate) fn resolve_link(
         anchor,
         anchor_exists,
     }
+}
+
+/// Target of a link as clients get it. A very long one is cut and ends with `…`.
+pub(crate) fn shown_target(mut target: String, is_external: bool) -> String {
+    let limit = if is_external { MAX_ADDRESS } else { MAX_TARGET };
+    if target.len() > limit {
+        target.truncate(target.floor_char_boundary(limit));
+        target.push('…');
+    }
+    target
 }
 
 fn scheme(target: &str) -> Option<&str> {

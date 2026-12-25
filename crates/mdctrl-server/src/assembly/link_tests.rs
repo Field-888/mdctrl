@@ -358,6 +358,36 @@ fn files_with_several_names_are_not_indexed_as_targets() {
     fixture.stop();
 }
 
+/// Images inside of their targets can be larger than any reply.
+#[test]
+fn very_long_targets_are_cut_and_keep_their_meaning() {
+    let image = format!("data:image/png;base64,{}", "A".repeat(3 << 20));
+    let address = format!("https://example.org/{}", "a".repeat(5000));
+    let long = format!("a.md#{}", "甲".repeat(1000));
+    let text = format!(
+        "# {}\n\n[1](b.md) [2]({image}) [3]({image}) [4]({address}) [5]({long})\n",
+        "甲".repeat(1000)
+    );
+    let mut fixture = indexed(workspace(&[("a.md", &text), ("b.md", "")]));
+    let found = links(&mut fixture, "a.md").links;
+    let kinds: Vec<_> = found.iter().map(|link| link.kind).collect();
+    use LinkKind::{Document, External, Unresolved};
+    assert_eq!(
+        kinds,
+        [Document, Unresolved, Unresolved, External, Document]
+    );
+    assert_eq!(found[1].target, format!("{}…", &image[..1024]));
+    assert_eq!(found[3].target, address);
+    assert!(found[4].target.len() < long.len() && found[4].target.ends_with('…'));
+    // What clients follow is complete.
+    assert_eq!(found[4].resolved_path, Some(path("a.md")));
+    let anchor = found[4].anchor.as_ref().unwrap();
+    assert_eq!(anchor.to_string(), "甲".repeat(1000));
+    assert_eq!(backlinks(&mut fixture, "a.md").page.total, Some(1));
+    assert!(compare(&mut fixture, "a.md") >= 4);
+    fixture.stop();
+}
+
 #[test]
 fn questions_about_links_have_the_documented_errors() {
     let mut fixture = indexed(linked());

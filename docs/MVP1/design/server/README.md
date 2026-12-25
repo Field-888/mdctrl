@@ -109,7 +109,7 @@ crates/mdctrl-server/src/
   history/        history.db、写入线程、补记
   index/          index.db、写入线程、重建与切换、检索、查找、链接图
   logging/        日志层、写出线程、轮转、脱敏
-  util/           时钟、标识、原子替换、SHA-256
+  util/           时钟、标识、原子替换、SHA-256、行列换算
   transport/      由 clients 方向实现
   policy/         由 clients 方向实现
   media/          由 foundation 方向实现
