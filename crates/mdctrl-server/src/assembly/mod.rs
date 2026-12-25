@@ -18,6 +18,8 @@ mod index_tests;
 #[cfg(test)]
 mod link_tests;
 #[cfg(test)]
+mod rebuild_tests;
+#[cfg(test)]
 mod search_tests;
 #[cfg(test)]
 mod session_tests;

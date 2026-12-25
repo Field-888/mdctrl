@@ -17,7 +17,7 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Gives a file another name in the same directory and makes that durable.
+/// Gives a file another name on the same volume and makes that durable.
 ///
 /// Fails with [`io::ErrorKind::AlreadyExists`] if the new name is taken. A file that another
 /// program creates there between the check and the rename is lost, so this is for names that nobody
@@ -26,6 +26,9 @@ pub(crate) fn rename_file(from: &Path, to: &Path) -> io::Result<()> {
     require_free(to)?;
     fs::rename(from, to)?;
     sync_directory(to);
+    if from.parent() != to.parent() {
+        sync_directory(from);
+    }
     Ok(())
 }
 

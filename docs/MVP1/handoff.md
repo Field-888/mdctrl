@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-15、SV-17 已实现。下一项是 SV-16，实现重建与切换 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-17 已实现。下一项是 SV-18，在第二次合并后与三方联调 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -36,7 +36,7 @@
 | FC-03、FC-04、FC-06 | `protocol/src/domain/view.rs`、`base/range.rs`、`domain/search.rs` | 类型已实现，尚无栅格化与跳转 | 消费方测试尚未覆盖 |
 | FC-05、FC-07 | 无 | 未实现，属 FD-10 与 clients 4、5 | 尚未覆盖 |
 | SC-01 | `server/src/assembly/start.rs`、`options.rs`，`workspace/` | 实现 | `server/tests/public_api.rs`、`cli/tests/public_contract.rs`、`server/src/workspace/tests.rs` |
-| SC-02、SC-03 | `server/src/assembly/start.rs`，目录在 `catalog.rs` | 部分，`Inspect` 已可从公共入口启动，`Full` 仍返回 `internal`，见第 3 节 | `server/tests/public_api.rs`、`server/src/assembly/session_tests.rs`、`workspace_tests.rs`、`catalog.rs` |
+| SC-02、SC-03 | `server/src/assembly/start.rs`，目录在 `catalog.rs` | 实现，`Full` 与 `Inspect` 都可从公共入口启动 | `server/tests/public_api.rs`、`server/src/assembly/session_tests.rs`、`workspace_tests.rs`、`catalog.rs` |
 | SC-04、SX-08 | `server/src/assembly/shutdown.rs`、`transport/mod.rs`、`logging/` | 实现，包括线程、`server.json`、日志与工作区锁 | `server/src/logging/tests.rs`、`server/src/assembly/session_tests.rs`、`tests.rs`、`workspace_tests.rs`、`transport/tests.rs` |
 | SC-05 | `server/src/transport/` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
 | SC-06、SC-07、SC-09 | `server/src/transport/embedded.rs`、`endpoint.rs` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs`、`cli/tests/public_contract.rs` |
@@ -47,20 +47,20 @@
 | SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。目标的模型不在缓存、索引也没有同一内容时，跨文档锚点不核验 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
 | SC-14 | DTO 与描述符在 `protocol/src/domain/`，服务在 `server/src/document/`，链接图在 `server/src/index/links.rs` | 实现 | 协议往返测试，`server/src/assembly/workspace_tests.rs`、`link_tests.rs`、`update_tests.rs`、`server/src/index/links_tests.rs` |
 | SC-15 | `server/src/index/` 的 `search.rs`、`query.rs`、`snippet.rs`、`find.rs` | 实现 | `server/src/index/search_tests.rs`、`find_tests.rs`、`server/src/assembly/search_tests.rs` |
-| SC-16 | `server/src/index/` | 部分，首次建库、增量、`index.update` 与 `index.status` 已实现，`index.rebuild` 见 SV-16 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`update_tests.rs`、`session_tests.rs` |
+| SC-16 | `server/src/index/` | 实现 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`update_tests.rs`、`rebuild_tests.rs`、`session_tests.rs` |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
 | SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，已由会话调用 | 同上，`server/src/assembly/tests.rs` |
 | SX-03 | `server/src/assembly/catalog.rs`、`route.rs` | 实现 | `server/src/assembly/catalog.rs`、`tests.rs` |
-| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现，Job 的运行、进度、取消与终态已由 `index.update` 使用 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
+| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现，Job 的运行、进度、取消与终态已由 `index.update` 与 `index.rebuild` 使用 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
 
 `Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，只用脚本化会话测试过。
 
-测试替身：`server/src/dispatch/testing.rs` 提供内存 `ServerCore` 与回复、事件、Job 记录器，`tui/src/testkit.rs` 提供脚本化后端与内存终端。`server/src/assembly/session_tests.rs` 使用真实 transport、分派线程与工作区锁，尚未实现的业务服务由测试服务代替。以上都只在单元测试中编译，使用替身的用例通过不代表真实联调通过。
+测试替身：`server/src/dispatch/testing.rs` 提供内存 `ServerCore` 与回复、事件、Job 记录器，`tui/src/testkit.rs` 提供脚本化后端与内存终端。`server/src/assembly/session_tests.rs` 使用真实 transport、分派线程与工作区锁，部分用例以测试服务代替业务服务。以上都只在单元测试中编译，使用替身的用例通过不代表真实联调通过。
 
 ## 3 临时实现
 
-除 `start_embedded` 外，代码中用 `Placeholder` 标出：
+代码中用 `Placeholder` 标出：
 
 | 位置 | 当前行为 | 替换任务 |
 | --- | --- | --- |
@@ -68,11 +68,8 @@
 | `render/src/parse/mod.rs` | 检查大小与源码后返回 `ParserFailure` | FD-08 |
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
 | `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
-| `server/src/assembly/start.rs` | 目录中的原语全部有实现之前，以 `Full` 启动的 `start_embedded` 返回 `internal`，不访问文件，不启动线程 | SV-16 |
 | `tui/src/app.rs` | 除中断外返回 `TuiError::Terminal` | clients 5 |
 | `cli/src/lib.rs` | 五个命令按未知参数处理，退出码为 1 | clients 4、8 |
-
-`index.tokenizer` 的热加载尚未接入：配置重载已经更新 `ConfigStore` 并发布事件，但没有通知索引，由 SV-16 接入。
 
 接通后会用到、目前没有生产调用方的内部项带有 `expect(dead_code)`，并注明任务。接通后编译器会提示这些标注已多余，此时删除。`policy` 的 `SessionContext` 使用 `allow`，需要手动删除。
 
@@ -88,7 +85,7 @@
 - clients 5：`TerminalIo` 目前只有进入、恢复与尺寸，输入与绘制方法随终端依赖一起加入。`ThemeName` 暂为 `Light` 与 `Dark`。
 - clients 4：server 不导出 `ErrorReport`，CLI 不能在函数签名中写出它，须在 `map_err` 中直接调用 `report_to_error_info`。
 
-embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联调，包括 E-04、E-12、E-14 与 A-15 的 server 部分。`index.update` 的 Job 事件、取消与溢出后的重新同步也已联调，包括 E-03、E-13 的更新部分与 E-15 乙。CLI 与终端界面尚未与真实 server 联调。
+embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联调，包括 E-04、E-12、E-14 与 A-15 的 server 部分。`index.update` 与 `index.rebuild` 的 Job 事件、取消与溢出后的重新同步也已联调，包括 E-03、E-13 的 server 部分与 E-15 乙。CLI 与终端界面尚未与真实 server 联调。
 
 ## 5 依赖
 

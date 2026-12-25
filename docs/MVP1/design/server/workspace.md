@@ -210,7 +210,7 @@ server 把所有分区原样交给 core，包括空表。未知分区与未知�
 | `workspace.*`、`index.include_ignored` | 换用新的扫描规则，取消进行中的扫描并重新开始。正在读取的文档按新规则重读，旧结果丢弃 |
 | `history.series.*` | 从下一次观察起使用新边界 |
 | `index.weights.*` | 索引[发布新的排序版本](index.md#7-配置变化) |
-| `index.tokenizer` | 索引调度重建，由 SV-16 接入 |
+| `index.tokenizer` | 索引[调度重建](index.md#7-配置变化) |
 | `index.pinyin` | 只更新提示，不重建 |
 | `logging.*` | 日志线程重新加载 |
 | 其余分区 | MVP1 不使用，仅校验并保留 |

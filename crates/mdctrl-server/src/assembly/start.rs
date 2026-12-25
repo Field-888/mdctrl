@@ -9,12 +9,10 @@ use mdctrl_protocol::domain::workspace::LockInfo;
 use mdctrl_protocol::runtime::RuntimeLimits;
 use mdctrl_protocol::{ByteSize, PrimitiveRegistry};
 
-use super::catalog::{
-    RouteTable, ServiceSpec, build_catalog, register_services, service_primitives,
-};
+use super::catalog::{RouteTable, ServiceSpec, build_catalog, register_services};
 use super::options::{InitOptions, InitReport, ServerOptions, StartupMode};
 use super::runtime::{QueryJob, Runtime, RuntimeState, ServiceLinks, drain};
-use super::services::{IMPLEMENTED, build_services};
+use super::services::build_services;
 use super::shutdown::{RunningServer, SHUTDOWN_LIMIT, ServerHandle};
 use super::subscriptions::{EventOutlet, FOLLOW_UP_LIMIT, FollowUpQueue, PathSignals, TimerQueue};
 use super::threads::{
@@ -51,22 +49,10 @@ pub fn init_workspace(options: InitOptions) -> Result<InitReport, ErrorReport> {
 /// Starts a server inside this process and returns a client that has not shaken hands yet.
 ///
 /// Close the client first and then call [`ServerHandle::shutdown`].
-///
-/// Only [`StartupMode::Inspect`] is available yet. In the other mode some primitives of the catalog
-/// have no service, so the call fails with `internal` before any file, lock or thread is touched.
 pub fn start_embedded(
     options: ServerOptions,
 ) -> Result<(ServerHandle, EmbeddedClient), ErrorReport> {
     let catalog = build_catalog(options.mode)?;
-    let missing: Vec<_> = service_primitives(&catalog)
-        .into_keys()
-        .filter(|id| !IMPLEMENTED.contains(&id.as_ref()))
-        .map(String::from)
-        .collect();
-    if !missing.is_empty() {
-        let missing = missing.join(", ");
-        return Err(internal(format!("not implemented yet: {missing}")));
-    }
     start_with(&Host::default(), &options, catalog, build_services)
 }
 

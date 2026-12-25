@@ -43,7 +43,7 @@ const WIDE_TEXT: &str = "# 标题，全角：标点！\n\n\
     | 列一 | Column two |\n| --- | --- |\n\
     | 单元格里的长文字，需要折行才能放得下，继续写 | another cell with enough words to wrap |\n";
 
-fn request(name: &str, viewport: Viewport) -> DocumentViewRequest {
+pub(super) fn request(name: &str, viewport: Viewport) -> DocumentViewRequest {
     DocumentViewRequest {
         path: path(name),
         viewport,
@@ -54,7 +54,7 @@ fn request(name: &str, viewport: Viewport) -> DocumentViewRequest {
     }
 }
 
-fn viewport(start_line: u32, height: u32, width: u32) -> Viewport {
+pub(super) fn viewport(start_line: u32, height: u32, width: u32) -> Viewport {
     Viewport {
         start_line,
         height,

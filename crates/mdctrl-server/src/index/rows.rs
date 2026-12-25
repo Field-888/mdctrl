@@ -8,8 +8,8 @@ use mdctrl_protocol::{
     ByteSize, CoverageReason, DocumentFingerprint, DocumentPath, IndexVersion, SourcePosition,
     SourceSpan, Timestamp,
 };
-use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::types::{Type, Value};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 
 use super::extract::ExtractedDocument;
 use super::links;
@@ -107,6 +107,117 @@ pub(super) fn update_document(
         connection.prepare_cached(sql)?.execute([id])?;
     }
     insert_parts(connection, id, path, texts)
+}
+
+/// Tables with the rows of a document: name, column with its number, and the other columns.
+const PARTS: [(&str, &str, &[&str]); 5] = [
+    (
+        "documents",
+        "doc_id",
+        &[
+            "path",
+            "fingerprint",
+            "title",
+            "size",
+            "source",
+            "indexed_at",
+        ],
+    ),
+    (
+        "fts",
+        "rowid",
+        &["path", "title", "headings", "body", "meta"],
+    ),
+    (
+        "text_segments",
+        "doc_id",
+        &[
+            "field",
+            "seq",
+            "text_start",
+            "text_end",
+            "src_start_line",
+            "src_start_col",
+            "src_end_line",
+            "src_end_col",
+            "linear",
+        ],
+    ),
+    ("anchors", "doc_id", &["anchor", "block_id", "line"]),
+    (
+        "links",
+        "src_doc_id",
+        &[
+            "seq",
+            "kind",
+            "raw_target",
+            "target_path",
+            "src_start_line",
+            "src_start_col",
+            "src_end_line",
+            "src_end_col",
+        ],
+    ),
+];
+
+/// Everything that a database contains of one document, on the way into another one.
+pub(super) struct StoredDocument {
+    /// Rows of each table in [`PARTS`].
+    parts: Vec<Vec<Vec<Value>>>,
+    pub size: u64,
+}
+
+impl StoredDocument {
+    /// `None` when the document is not indexed.
+    pub(super) fn read(
+        connection: &Connection,
+        path: &DocumentPath,
+    ) -> rusqlite::Result<Option<Self>> {
+        let sql = "SELECT doc_id, coalesce(size, 0) FROM documents WHERE path = ?1";
+        let mut statement = connection.prepare_cached(sql)?;
+        let found = statement.query_row([path.as_str()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        });
+        let Some((id, size)) = found.optional()? else {
+            return Ok(None);
+        };
+        let mut parts = Vec::new();
+        for (table, key, columns) in PARTS {
+            let names = columns.join(", ");
+            let sql = format!("SELECT {names} FROM {table} WHERE {key} = ?1");
+            let mut statement = connection.prepare_cached(&sql)?;
+            let rows = statement.query_map([id], |row| {
+                (0..columns.len()).map(|column| row.get(column)).collect()
+            })?;
+            parts.push(rows.collect::<Result<_, _>>()?);
+        }
+        Ok(Some(Self {
+            parts,
+            size: u64::try_from(size).unwrap_or_default(),
+        }))
+    }
+
+    /// Adds the document to a database that does not have it. It counts as out of date there, and
+    /// its links have to be resolved again.
+    pub(super) fn insert(self, connection: &Connection) -> rusqlite::Result<()> {
+        let mut id = Value::Null;
+        for ((table, key, columns), rows) in PARTS.into_iter().zip(self.parts) {
+            let names = columns.join(", ");
+            let places = ", ?".repeat(columns.len());
+            let sql = format!("INSERT INTO {table} ({key}, {names}) VALUES (?{places})");
+            let mut insert = connection.prepare_cached(&sql)?;
+            for row in rows {
+                insert.execute(params_from_iter([id.clone()].into_iter().chain(row)))?;
+            }
+            // The first table gives the document its number.
+            if id == Value::Null {
+                let number = connection.last_insert_rowid();
+                mark(connection, number, true)?;
+                id = Value::Integer(number);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Notes whether the content of a document is out of date.

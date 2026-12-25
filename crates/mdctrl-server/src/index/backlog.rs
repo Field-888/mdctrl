@@ -21,6 +21,48 @@ pub(super) struct Cut {
     pub workspace: Arc<WorkspaceHandle>,
 }
 
+impl Cut {
+    /// Returns the one that contains more changes.
+    pub(super) fn newer(self, other: Option<Self>) -> Self {
+        match other {
+            Some(other) if other.through > self.through => other,
+            _ => self,
+        }
+    }
+
+    /// What the index should contain. `known` are the documents that it contains now, because some
+    /// of them can stay although they are not listed.
+    pub(super) fn targets<'a>(
+        &self,
+        known: impl Iterator<Item = &'a DocumentPath>,
+    ) -> BTreeMap<DocumentPath, IndexTarget> {
+        let progress = self.snapshot.progress.as_ref();
+        let unlisted = known.map(|path| (path.clone(), target_of_unlisted(path, progress)));
+        let mut targets: BTreeMap<_, _> = unlisted.collect();
+        // Deleted ones are gone, even when their directory cannot be examined any more.
+        for published in self.snapshot.published() {
+            let path = published.document.path().clone();
+            targets.insert(path, target_of(published, progress));
+        }
+        targets
+    }
+
+    /// Regions that go with these targets.
+    pub(super) fn regions(&self, targets: &BTreeMap<DocumentPath, IndexTarget>) -> Regions {
+        let is_document = |path: &DocumentPath| {
+            (targets.get(path)).is_some_and(|target| *target != IndexTarget::Removed)
+        };
+        let failed = self.snapshot.progress.failed_regions.iter();
+        let failed = failed.filter(|(path, _)| !is_document(path));
+        Regions {
+            failed: failed
+                .map(|(path, reason)| (path.clone(), *reason))
+                .collect(),
+            is_covered: self.snapshot.is_complete(),
+        }
+    }
+}
+
 /// What the database says about its coverage and its documents.
 #[derive(Default)]
 pub(super) struct Stored {
@@ -69,9 +111,14 @@ impl Backlog {
         self.seen
     }
 
+    /// Notes a change that is about no document.
+    pub(super) fn see(&mut self, number: u64) {
+        self.seen = self.seen.max(number);
+    }
+
     /// Notes a change, unless something newer is known.
     pub(super) fn change(&mut self, number: u64, path: DocumentPath, target: IndexTarget) {
-        self.seen = self.seen.max(number);
+        self.see(number);
         let newest = self.latest.get(&path).map(|(number, _)| *number);
         if number <= newest.unwrap_or(self.through) {
             return;
@@ -105,39 +152,25 @@ impl Backlog {
         }
     }
 
+    /// Same for a content whose texts were found after all.
+    pub(super) fn forget_failure(&mut self, path: &DocumentPath) {
+        self.failed.remove(path);
+    }
+
     /// Compares the whole workspace with the database. An older list than the last one says
     /// nothing.
     pub(super) fn compare(&mut self, cut: &Cut, stored: &Stored) {
-        self.seen = self.seen.max(cut.through);
+        self.see(cut.through);
         if cut.through <= self.through {
             return;
         }
         self.through = cut.through;
         self.latest.retain(|_, (number, _)| *number > cut.through);
-        let progress = cut.snapshot.progress.as_ref();
-        let unlisted = stored.rows.keys();
-        let unlisted = unlisted.map(|path| (path.clone(), target_of_unlisted(path, progress)));
-        let mut targets: BTreeMap<_, _> = unlisted.collect();
-        // Deleted ones are gone, even when their directory cannot be examined any more.
-        for published in cut.snapshot.published() {
-            let path = published.document.path().clone();
-            targets.insert(path, target_of(published, progress));
-        }
+        let mut targets = cut.targets(stored.rows.keys());
         for (path, (_, target)) in &self.latest {
             targets.insert(path.clone(), target.clone());
         }
-
-        let is_document = |path: &DocumentPath| {
-            (targets.get(path)).is_some_and(|target| *target != IndexTarget::Removed)
-        };
-        let failed = progress.failed_regions.iter();
-        let failed = failed.filter(|(path, _)| !is_document(path));
-        let regions = Regions {
-            failed: failed
-                .map(|(path, reason)| (path.clone(), *reason))
-                .collect(),
-            is_covered: cut.snapshot.is_complete(),
-        };
+        let regions = cut.regions(&targets);
         let gaps = stored.gaps.iter();
         let gaps = gaps.filter(|(path, _)| !stored.rows.contains_key(*path));
         let is_same = stored.is_covered == regions.is_covered && gaps.eq(regions.failed.iter());
@@ -289,8 +322,14 @@ impl Backlog {
 
 #[cfg(test)]
 mod tests {
+    use mdctrl_protocol::domain::workspace::ScanState;
+
     use super::*;
     use crate::index::testing::content;
+    use crate::util::ManualClock;
+    use crate::util::testing::TempDir;
+    use crate::workspace::testing::{RealFs, workspace_of};
+    use crate::workspace::{Catalog, ScanProgress};
 
     fn path(name: &str) -> DocumentPath {
         DocumentPath::new(name).unwrap()
@@ -358,6 +397,73 @@ mod tests {
         // Once it was another one, the old content gets another chance.
         backlog.change(4, path("a.md"), readable("坏"));
         assert!(backlog.is_wanted(&path("a.md"), &readable("坏")));
+    }
+
+    /// The next database can have what the one before could not get.
+    #[test]
+    fn a_failure_is_forgotten_when_the_texts_are_found() {
+        let mut backlog = Backlog::default();
+        backlog.remember_failure(&path("a.md"), content("一").fingerprint);
+        backlog.forget_failure(&path("a.md"));
+        backlog.change(1, path("a.md"), readable("一"));
+        settle(&mut backlog, "一");
+        assert!(backlog.is_settled());
+    }
+
+    /// I-30: the list 12 says that a document cannot be read, and the change 13 that it can again.
+    /// Whichever arrives first, the change counts.
+    #[test]
+    fn lists_and_changes_can_arrive_in_any_order() {
+        let directory = TempDir::new();
+        std::fs::create_dir(directory.path().join(".mdctrl")).unwrap();
+        let workspace = workspace_of(directory.path(), Arc::new(RealFs));
+        let unreadable = IndexTarget::Unavailable(CoverageReason::PermissionDenied);
+        let list = |through: u64| {
+            let mut catalog = Catalog::new(&ManualClock::new(0));
+            catalog.set_progress(ScanProgress {
+                state: ScanState::Incomplete,
+                failed_regions: [(path("a.md"), CoverageReason::PermissionDenied)].into(),
+                counted: None,
+            });
+            Cut {
+                through,
+                snapshot: catalog.snapshot(),
+                workspace: Arc::clone(&workspace),
+            }
+        };
+        let row = DocumentRow {
+            fingerprint: Some(content("甲").fingerprint),
+            is_stale: false,
+        };
+        let stored = Stored {
+            rows: [(path("a.md"), row)].into(),
+            gaps: BTreeMap::new(),
+            is_covered: false,
+        };
+        for is_change_first in [false, true] {
+            let mut backlog = Backlog::default();
+            // Whatever the order, the newest list counts.
+            let newest = list(12).newer(Some(list(11)));
+            let newest = list(10).newer(Some(newest));
+            assert_eq!(newest.through, 12);
+            if is_change_first {
+                backlog.change(13, path("a.md"), readable("甲"));
+                backlog.compare(&newest, &stored);
+            } else {
+                backlog.compare(&newest, &stored);
+                assert!(backlog.is_wanted(&path("a.md"), &unreadable));
+                backlog.change(13, path("a.md"), readable("甲"));
+            }
+            settle(&mut backlog, "甲");
+            assert!(backlog.is_settled(), "{is_change_first}");
+            assert_eq!(backlog.seen(), 13);
+
+            backlog.compare(&list(14), &stored);
+            for number in [13, 14] {
+                backlog.change(number, path("a.md"), readable("甲"));
+                assert!(backlog.is_wanted(&path("a.md"), &unreadable));
+            }
+        }
     }
 
     #[test]

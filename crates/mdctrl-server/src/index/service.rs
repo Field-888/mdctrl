@@ -1,4 +1,4 @@
-//! Index service: `index.status`, `index.update`, and what the index thread has to follow.
+//! Index service: `index.status`, the jobs of clients, and what the index thread has to follow.
 //!
 //! This side numbers the changes, sets the timers and registers builds and the tasks of clients.
 //! The thread does the work.
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use mdctrl_core::ErrorReport;
 use mdctrl_protocol::domain::index::{
-    IndexFailedEvent, IndexStatus, IndexStatusPrimitive, IndexTask, IndexTaskKind,
+    IndexFailedEvent, IndexRebuildPrimitive, IndexStatus, IndexStatusPrimitive, IndexTaskKind,
     IndexUpdatePrimitive, IndexUpdatedEvent, topics,
 };
 use mdctrl_protocol::domain::workspace::ScanState;
@@ -44,6 +44,8 @@ const UPDATE_PAUSES: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
 ];
+/// How long a rebuild waits for a task that is in the way.
+const BUSY_PAUSE: Duration = Duration::from_secs(1);
 /// Changes are written when no other follows for this time.
 const QUIET: Duration = Duration::from_millis(200);
 /// Changes that never rest are written after this time.
@@ -52,13 +54,21 @@ const LONGEST_WAIT: Duration = Duration::from_secs(1);
 /// What the index thread tells.
 pub(super) enum IndexReport {
     /// Another version was published, or the last one turned out to be up to date.
-    Published(Box<IndexStatus>),
+    Published {
+        status: Box<IndexStatus>,
+        /// It is another database.
+        is_new: bool,
+    },
     /// Work without a result. The status tells it already.
     Failed {
         job_id: Option<JobId>,
         error: ErrorInfo,
-        is_build: bool,
+        /// What the server has to do later on its own.
+        retry: Option<Retry>,
     },
+    /// The configuration has another tokenizer than the database. It can be searched until another
+    /// one is built.
+    OtherTokenizer,
     /// Contents were gone when they were needed. Their changes should follow.
     Blocked,
     /// The database in use cannot be read any more.
@@ -67,11 +77,17 @@ pub(super) enum IndexReport {
     Panicked,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Retry {
+    Build,
+    Update,
+}
+
 impl CommandBody for IndexReport {
     const NAME: &'static str = "index.report";
 }
 
-/// Timer: builds the database after a failure.
+/// Timer: builds the database after a failure, or when another task was in the way.
 struct RetryBuild;
 
 impl CommandBody for RetryBuild {
@@ -164,7 +180,7 @@ pub(crate) fn start(
             worker.run(inbox);
         })?;
     if is_missing {
-        planner.build();
+        planner.build(MINUTE);
     }
     Ok(IndexService {
         status: board.status(),
@@ -194,8 +210,13 @@ pub(crate) fn service(index: IndexService) -> ServiceSpec {
         let planner = Rc::new(RefCell::new(planner));
         let shared = Rc::clone(&planner);
         scope.job::<IndexUpdatePrimitive>(move |request| {
-            let paths = request.payload.paths;
-            shared.borrow_mut().update(paths, request.ticket)
+            let (kind, paths) = (IndexTaskKind::Updating, request.payload.paths);
+            shared.borrow_mut().start_job(kind, paths, request.ticket)
+        })?;
+        let shared = Rc::clone(&planner);
+        scope.job::<IndexRebuildPrimitive>(move |request| {
+            let kind = IndexTaskKind::Rebuilding;
+            shared.borrow_mut().start_job(kind, None, request.ticket)
         })?;
         let shared = Rc::clone(&planner);
         scope.command(move |report: IndexReport| {
@@ -224,6 +245,7 @@ pub(crate) fn service(index: IndexService) -> ServiceSpec {
     .query::<IndexStatusPrimitive>();
     if is_full {
         spec.job::<IndexUpdatePrimitive>()
+            .job::<IndexRebuildPrimitive>()
     } else {
         spec
     }
@@ -258,6 +280,12 @@ impl Planner {
         }
         if let Some(weights) = news.weights() {
             self.send(IndexMessage::Weights(weights.clone()));
+        }
+        if let Some(tokenizer) = news.tokenizer() {
+            let number = self.next_number();
+            // Until the thread has compared it with the database, that one may be of no use.
+            self.board.announce(number);
+            self.send(IndexMessage::Tokenizer { number, tokenizer });
         }
         if !news.published().is_empty() || !news.files().is_empty() {
             self.plan_update();
@@ -322,22 +350,26 @@ impl Planner {
 
     // Tasks.
 
-    /// Builds a database without a request, unless another task is running, which is returned.
-    fn build(&mut self) -> Option<IndexTask> {
-        let kind = IndexTaskKind::Building;
+    /// Builds a database without a request, also when there is one already. When another task is in
+    /// the way, it is tried again after `pause`.
+    fn build(&mut self, pause: Duration) {
         let job_id = self.ids.next_job_id();
-        let running = self.board.begin(kind, &job_id).err();
-        if running.is_none() {
-            self.send_build(job_id);
+        match self.board.begin(IndexTaskKind::Rebuilding, &job_id) {
+            Ok(kind) => self.send_build(kind, job_id),
+            Err(_) => self.plan_build(pause),
         }
-        running
     }
 
-    fn send_build(&mut self, job_id: JobId) {
+    fn plan_build(&self, pause: Duration) {
+        let at = self.clock.instant() + pause;
+        self.links.timers.set(at, RetryBuild);
+    }
+
+    fn send_build(&mut self, kind: IndexTaskKind, job_id: JobId) {
         let cut = self.cut_for_task();
         self.send(IndexMessage::Task(Box::new(Task {
             job_id,
-            kind: IndexTaskKind::Building,
+            kind,
             job: None,
             paths: None,
             cut,
@@ -345,23 +377,24 @@ impl Planner {
     }
 
     fn retry_build(&mut self) {
-        let is_missing = self.board.status().index_version == IndexVersion(0);
-        if is_missing && self.build().is_some() {
-            // A client builds it, and may still change its mind.
-            self.links
-                .timers
-                .set(self.clock.instant() + MINUTE, RetryBuild);
+        if self.board.status().index_version == IndexVersion(0) {
+            // A client may be building it, and may still change its mind.
+            self.build(MINUTE);
+        } else {
+            // Only the thread knows whether that is still necessary.
+            self.send(IndexMessage::RetryRebuild);
         }
     }
 
     /// Starts the task of a client.
-    fn update(
+    fn start_job(
         &mut self,
+        kind: IndexTaskKind,
         paths: Option<Vec<DocumentPath>>,
         ticket: JobTicket,
     ) -> Result<Accepted, ErrorReport> {
         let job_id = ticket.job_id.clone();
-        let kind = self.board.begin_update(&job_id).map_err(|running| {
+        let kind = self.board.begin(kind, &job_id).map_err(|running| {
             ErrorReport::new(ServerError::IndexBusy {
                 kind: running.kind,
                 job_id: running.job_id,
@@ -392,8 +425,10 @@ impl Planner {
 
     fn on_report(&mut self, report: IndexReport) {
         match report {
-            IndexReport::Published(status) => {
-                self.failed_builds = 0;
+            IndexReport::Published { status, is_new } => {
+                if is_new {
+                    self.failed_builds = 0;
+                }
                 self.failed_updates = 0;
                 let event = IndexUpdatedEvent {
                     index_version: status.index_version,
@@ -407,25 +442,26 @@ impl Planner {
             IndexReport::Failed {
                 job_id,
                 error,
-                is_build,
+                retry,
             } => {
-                if is_build {
-                    let pause = pause(&BUILD_PAUSES, &mut self.failed_builds);
-                    self.links
-                        .timers
-                        .set(self.clock.instant() + pause, RetryBuild);
-                } else {
-                    self.plan_retry();
+                match retry {
+                    Some(Retry::Build) => {
+                        let pause = pause(&BUILD_PAUSES, &mut self.failed_builds);
+                        self.plan_build(pause);
+                    }
+                    Some(Retry::Update) => self.plan_retry(),
+                    None => {}
                 }
                 self.publish_failure(job_id, error);
             }
+            IndexReport::OtherTokenizer => self.build(BUSY_PAUSE),
             IndexReport::Blocked => self.plan_retry(),
             IndexReport::Damaged => {
                 let job_id = self.ids.next_job_id();
                 // Nobody sees a missing index without a task.
                 self.board.lose(Some(&job_id));
                 self.send(IndexMessage::Discard);
-                self.send_build(job_id);
+                self.send_build(IndexTaskKind::Building, job_id);
             }
             IndexReport::Panicked => {
                 let job_id = self.board.status().task.map(|task| task.job_id);

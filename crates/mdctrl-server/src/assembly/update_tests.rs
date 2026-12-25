@@ -31,7 +31,7 @@ use crate::workspace::{Host, Reconcile, WatchSignal};
 
 const WINDOW: Duration = Duration::from_millis(250);
 
-fn search(fixture: &mut Fixture, text: &str) -> Vec<String> {
+pub(super) fn search(fixture: &mut Fixture, text: &str) -> Vec<String> {
     let reply = fixture.ask::<SearchQueryPrimitive>(SearchQueryRequest {
         query: text.to_owned(),
         path: None,
@@ -49,12 +49,12 @@ fn search(fixture: &mut Fixture, text: &str) -> Vec<String> {
     found
 }
 
-fn version(fixture: &Fixture) -> u64 {
+pub(super) fn version(fixture: &Fixture) -> u64 {
     shown(fixture).index_version.0
 }
 
 /// Regions that are not indexed, with their reasons.
-fn regions(fixture: &Fixture) -> Vec<String> {
+pub(super) fn regions(fixture: &Fixture) -> Vec<String> {
     let coverage = shown(fixture).coverage;
     assert_eq!(coverage.complete, coverage.failed_regions.is_empty());
     let regions = coverage.failed_regions.iter();
@@ -64,7 +64,7 @@ fn regions(fixture: &Fixture) -> Vec<String> {
 }
 
 /// Every table, without the numbers and times that depend on the way there.
-fn contents(fixture: &Fixture) -> Vec<String> {
+pub(super) fn contents(fixture: &Fixture) -> Vec<String> {
     let queries = [
         "SELECT key, value FROM index_meta
          WHERE key NOT IN ('index_version', 'built_at', 'updated_at') ORDER BY key",
@@ -108,7 +108,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// Contents of a new index of the same files.
-fn contents_of_new(fixture: &Fixture) -> Vec<String> {
+pub(super) fn contents_of_new(fixture: &Fixture) -> Vec<String> {
     let directory = workspace(&[]);
     copy(fixture.directory.path(), directory.path());
     let fresh = indexed(directory);
@@ -117,7 +117,7 @@ fn contents_of_new(fixture: &Fixture) -> Vec<String> {
     found
 }
 
-fn hint(fixture: &mut Fixture, watcher: &FakeWatcher, name: &str) {
+pub(super) fn hint(fixture: &mut Fixture, watcher: &FakeWatcher, name: &str) {
     watcher.send(WatchSignal::Changed(fixture.path(name)));
     run_until(fixture, "workspace.watch_hints");
 }
@@ -336,13 +336,13 @@ fn a_request_during_an_automatic_task_can_be_repeated() {
 }
 
 /// Documents that all have the same words.
-fn many(count: usize, text: &str) -> Vec<(String, String)> {
+pub(super) fn many(count: usize, text: &str) -> Vec<(String, String)> {
     (0..count)
         .map(|number| (format!("{number:03}.md"), format!("{text} {number}")))
         .collect()
 }
 
-fn write_all(directory: &TempDir, documents: &[(String, String)]) {
+pub(super) fn write_all(directory: &TempDir, documents: &[(String, String)]) {
     for (name, text) in documents {
         directory.write(name, text);
     }
@@ -624,7 +624,7 @@ fn weights_apply_at_once() {
 }
 
 /// Stops while the thread waits at a step.
-fn stop_at(pause: &Pause, fixture: Fixture) -> TempDir {
+pub(super) fn stop_at(pause: &Pause, fixture: Fixture) -> TempDir {
     let opener = pause.clone();
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(50));
@@ -1051,7 +1051,7 @@ fn a_failure_does_not_lose_the_files_to_look_at() {
     }
 }
 
-fn failure(fixture: &mut Fixture) -> IndexFailedEvent {
+pub(super) fn failure(fixture: &mut Fixture) -> IndexFailedEvent {
     let event = fixture.finish_index();
     assert_eq!(event.topic, topics::FAILED);
     codec::decode_value(&event.payload).unwrap()

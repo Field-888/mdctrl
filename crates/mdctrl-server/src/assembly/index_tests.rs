@@ -22,7 +22,7 @@ use crate::workspace::Host;
 use crate::workspace::testing::{Access, HookedFs};
 
 pub(super) const DATABASE: &str = ".mdctrl/cache/index.db";
-const TEMPORARY: &str = ".mdctrl/cache/tmp";
+pub(super) const TEMPORARY: &str = ".mdctrl/cache/tmp";
 
 pub(super) fn workspace(files: &[(&str, &str)]) -> TempDir {
     let directory = TempDir::new();
@@ -87,7 +87,7 @@ fn table(connection: &Connection, sql: &str) -> Vec<String> {
     rows.unwrap().map(Result::unwrap).collect()
 }
 
-fn unfinished(directory: &Path) -> Vec<String> {
+pub(super) fn unfinished(directory: &Path) -> Vec<String> {
     let entries = std::fs::read_dir(directory.join(TEMPORARY)).unwrap();
     let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
     names.collect()
@@ -177,6 +177,7 @@ impl Pause {
         let host = self.host();
         self.release();
         let mut fixture = Fixture::start_indexed(directory, host);
+        fixture.finish_index();
         fixture.rest();
         fixture.events.take();
         self.steps.lock().unwrap().clear();
@@ -653,24 +654,21 @@ fn other_rules_make_every_document_out_of_date() {
 }
 
 #[test]
-fn unfinished_files_are_removed_unless_an_exchange_is_recorded() {
+fn unfinished_files_are_removed() {
     let directory = indexed(workspace(&[("a.md", "甲")])).stop();
-    let own = ["index-1.db", "index-1.db-journal", "index-22.db-wal"];
-    let other = [
-        "index-.db",
-        "index-1.db.txt",
+    let own = [
+        "index-1.db",
+        "index-1.db-journal",
+        "index-22.db-wal",
         "index-backup-3.db",
-        "note.md",
     ];
+    let other = ["index-.db", "index-1.db.txt", "index-backup-.db", "note.md"];
     for name in own.iter().chain(&other) {
         directory.write(&format!("{TEMPORARY}/{name}"), "");
     }
-    let record = directory.write(".mdctrl/cache/index.switch.json", "{}");
     let fixture = Fixture::start_indexed(directory, Host::default());
+    assert_eq!(rows(&fixture, "SELECT path FROM fts").unwrap(), ["a.md"]);
     let directory = fixture.stop();
-    assert_eq!(unfinished(directory.path()).len(), own.len() + other.len());
-    std::fs::remove_file(record).unwrap();
-    let directory = Fixture::start_indexed(directory, Host::default()).stop();
     let mut left = unfinished(directory.path());
     left.sort();
     assert_eq!(left, other);

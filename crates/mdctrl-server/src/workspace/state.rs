@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mdctrl_core::workspace::IndexWeights;
+use mdctrl_core::workspace::{IndexWeights, Tokenizer};
 use mdctrl_core::{
     BusEvent, ConfigLayerKind, DocumentState, ErrorReport, EventTopic, ObservationSource,
 };
@@ -118,6 +118,8 @@ struct Findings {
     files: BTreeSet<DocumentPath>,
     /// Set when the configuration has other ones.
     weights: Option<IndexWeights>,
+    /// Same for the tokenizer.
+    tokenizer: Option<Tokenizer>,
     /// A scan has ended, and every document that it has met was published.
     has_scanned: bool,
 }
@@ -145,6 +147,11 @@ impl WorkspaceNews {
     /// Present when the configuration has other ones.
     pub(crate) fn weights(&self) -> Option<&IndexWeights> {
         self.findings.weights.as_ref()
+    }
+
+    /// Present when the configuration has another one.
+    pub(crate) fn tokenizer(&self) -> Option<Tokenizer> {
+        self.findings.tokenizer
     }
 
     /// A scan has ended, and every document that it has met was published.
@@ -480,6 +487,7 @@ impl WorkspaceState {
         let is_empty = findings.published.is_empty()
             && findings.files.is_empty()
             && findings.weights.is_none()
+            && findings.tokenizer.is_none()
             && !findings.has_scanned;
         (!is_empty).then(|| WorkspaceNews {
             findings,
@@ -621,6 +629,9 @@ impl WorkspaceState {
         }
         if old.index.weights != new.index.weights {
             self.findings.weights = Some(new.index.weights.clone());
+        }
+        if old.index.tokenizer != new.index.tokenizer {
+            self.findings.tokenizer = Some(new.index.tokenizer);
         }
         if old.logging != new.logging {
             self.log.reload(&new.logging);

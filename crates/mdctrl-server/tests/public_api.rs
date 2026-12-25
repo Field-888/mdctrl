@@ -79,12 +79,13 @@ fn a_server_that_cannot_start_changes_nothing() {
     let directory = TempDir::new("public-start");
     // Ends the search for a workspace here, whatever the directories above contain.
     fs::write(directory.0.join("mdctrl.toml"), "").unwrap();
-    for (mode, code) in [
-        (StartupMode::Full, "internal"),
-        (StartupMode::Inspect, "workspace.not_initialized"),
+    let missing = directory.0.join("missing");
+    for (mode, root_hint, code) in [
+        (StartupMode::Full, Some(missing), "workspace.not_found"),
+        (StartupMode::Inspect, None, "workspace.not_initialized"),
     ] {
         let result = start_embedded(ServerOptions {
-            root_hint: None,
+            root_hint,
             cwd: directory.0.clone(),
             mode,
         });

@@ -1,10 +1,12 @@
-//! Files of the index: opening, checking and replacing `index.db`.
+//! Files of the index: opening and checking `index.db`, and making a new database.
 //!
-//! A new database is made under a temporary name and gets its final name when it is complete. The
-//! index can always be built again, so a file that cannot be used counts as missing.
+//! A new database is made under a temporary name and gets its final name when it is complete, see
+//! [`switch`](super::switch). The index can always be built again, so a file that cannot be used
+//! counts as missing.
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mdctrl_core::ErrorReport;
 use mdctrl_core::workspace::{IndexConfig, IndexWeights, Tokenizer};
@@ -27,10 +29,8 @@ use crate::util::sqlite::{
 };
 use crate::workspace::{Anchor, ChangeError, Changes, Fs, FsKind, Host, probe};
 
-const ACTIVE: &str = ".mdctrl/cache/index.db";
-const TEMPORARY: &str = ".mdctrl/cache/tmp";
-/// Written while databases are exchanged. As long as it is there, the files belong together.
-const SWITCH_RECORD: &str = ".mdctrl/cache/index.switch.json";
+pub(super) const ACTIVE: &str = ".mdctrl/cache/index.db";
+pub(super) const TEMPORARY: &str = ".mdctrl/cache/tmp";
 
 /// Moment of the work with the database at which a test can wait or make it fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,10 +55,31 @@ pub(crate) enum IndexStep {
     /// The paths of the new version are published, and its state is not.
     Published,
     Verify,
+    /// Before the queries have to end, so that the files can be exchanged.
+    Switch,
     /// Before the first file is changed that has its final name.
     Install,
     /// The new database has its final name.
     Installed,
+    /// The new database is in use, and nobody was told yet.
+    Switched,
+}
+
+/// How long the exchange of two databases waits for queries that still read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SwitchWaits {
+    pub readers: Duration,
+    /// Pause before another attempt.
+    pub pause: Duration,
+}
+
+impl Default for SwitchWaits {
+    fn default() -> Self {
+        Self {
+            readers: Duration::from_secs(10),
+            pause: Duration::from_secs(5),
+        }
+    }
 }
 
 /// Runs before every [`IndexStep`]. An error becomes the result of the step. Replaced in tests.
@@ -67,7 +88,7 @@ pub(crate) type IndexHook = Arc<dyn Fn(IndexStep) -> rusqlite::Result<()> + Send
 /// Where the index is and how it is built.
 #[derive(Clone)]
 pub(crate) struct IndexPlace {
-    fs: Arc<dyn Fs>,
+    pub(super) fs: Arc<dyn Fs>,
     anchor: Anchor,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) log: Log,
@@ -75,6 +96,7 @@ pub(crate) struct IndexPlace {
     pub(super) tokenizer: Tokenizer,
     pub(super) weights: IndexWeights,
     pub(super) hook: IndexHook,
+    pub(super) waits: SwitchWaits,
 }
 
 /// Index as the services find it at startup.
@@ -91,6 +113,8 @@ pub(crate) struct OpenedIndex {
     pub(super) readers: Vec<Connection>,
     pub(super) published: Published,
     pub(super) paths: Arc<PathTable>,
+    /// As in [`schema::tokenizer_name`].
+    pub(super) tokenizer: Option<String>,
 }
 
 /// Why a database cannot be used. Contains no path outside of the workspace.
@@ -145,13 +169,13 @@ impl IndexPlace {
             tokenizer: config.tokenizer,
             weights: config.weights.clone(),
             hook: Arc::clone(&host.index_hook),
+            waits: host.index_waits,
         }
     }
 
     /// Opens the index at startup. Nothing that goes wrong here keeps the server from starting.
     pub(crate) fn open(self) -> IndexAccess {
-        self.remove_leftovers();
-        let opened = match self.open_existing() {
+        let opened = match self.recover().and_then(|()| self.open_existing()) {
             Ok(opened) => opened,
             Err(Unusable(reason)) => {
                 self.log.warn(&format!(
@@ -163,7 +187,7 @@ impl IndexPlace {
         IndexAccess::Full(Box::new(self), opened.map(Box::new))
     }
 
-    fn open_existing(&self) -> Result<Option<OpenedIndex>, Unusable> {
+    pub(super) fn open_existing(&self) -> Result<Option<OpenedIndex>, Unusable> {
         (self.hook)(IndexStep::Open)?;
         if !self.exists(ACTIVE)? {
             return Ok(None);
@@ -171,6 +195,13 @@ impl IndexPlace {
         let connection = self.connect(ACTIVE, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         check(&connection)?;
         self.attach(connection).map(Some)
+    }
+
+    /// Reads what clients would see of a database, and changes nothing.
+    pub(super) fn look_at(&self, name: &str) -> Result<Published, Unusable> {
+        let connection = self.connect(name, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        check(&connection)?;
+        published(&connection)
     }
 
     /// Reads the state of the index and changes nothing.
@@ -188,25 +219,27 @@ impl IndexPlace {
     }
 
     fn published(&self) -> Result<Option<Published>, Unusable> {
-        if !self.exists(ACTIVE)? {
+        // After an interruption, the last one that was in use can have another name.
+        let Some(name) = self.current() else {
+            return Ok(None);
+        };
+        if !self.exists(&name)? {
             return Ok(None);
         }
-        let connection = self.connect(ACTIVE, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        check(&connection)?;
-        published(&connection).map(Some)
+        self.look_at(&name).map(Some)
     }
 
-    fn changes(&self) -> Changes<'_> {
+    pub(super) fn changes(&self) -> Changes<'_> {
         Changes::new(self.fs.as_ref(), &self.anchor)
     }
 
     /// Returns whether anything has this name.
-    fn exists(&self, name: &str) -> Result<bool, Unusable> {
+    pub(super) fn exists(&self, name: &str) -> Result<bool, Unusable> {
         let path = self.changes().place(name)?;
         Ok(probe(self.fs.as_ref(), &path, false)?.is_some())
     }
 
-    fn connect(&self, name: &str, access: OpenFlags) -> Result<Connection, Unusable> {
+    pub(super) fn connect(&self, name: &str, access: OpenFlags) -> Result<Connection, Unusable> {
         let path = self.changes().place(name)?;
         let may_create = access.contains(OpenFlags::SQLITE_OPEN_CREATE);
         match probe(self.fs.as_ref(), &path, false)? {
@@ -219,7 +252,7 @@ impl IndexPlace {
     }
 
     /// Prepares a checked database for one writer and several readers.
-    fn attach(&self, mut writer: Connection) -> Result<OpenedIndex, Unusable> {
+    pub(super) fn attach(&self, mut writer: Connection) -> Result<OpenedIndex, Unusable> {
         let mode = if self.has_shared_memory {
             "WAL"
         } else {
@@ -233,6 +266,7 @@ impl IndexPlace {
         // open at the same time can find it busy.
         let published = published(&writer)?;
         let paths = Arc::new(rows::path_table(&writer, published.version)?);
+        let tokenizer = read_meta(&writer, meta::TOKENIZER)?;
         let mut readers = Vec::new();
         for _ in 0..QUERY_THREADS {
             let reader = self.connect(ACTIVE, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -244,6 +278,7 @@ impl IndexPlace {
             readers,
             published,
             paths,
+            tokenizer,
         })
     }
 
@@ -260,59 +295,19 @@ impl IndexPlace {
             name: candidate(stamp),
         };
         let access = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
-        let connection = self.connect(&candidate.name, access)?;
-        // An interrupted build is thrown away, so nothing has to be durable before the end.
-        connection.pragma_update_and_check(None, "journal_mode", "MEMORY", |_| Ok(()))?;
-        connection.pragma_update(None, "synchronous", "OFF")?;
-        connection.pragma_update(None, "foreign_keys", true)?;
+        let connection = candidate.connect(access)?;
         schema::create(&connection, self.tokenizer)?;
         Ok((candidate, connection))
     }
 
-    /// Writes the description of a complete database and makes the whole file durable.
-    pub(super) fn seal(
-        &self,
-        connection: &mut Connection,
-        version: IndexVersion,
-        is_covered: bool,
-    ) -> Result<(), Unusable> {
-        let now = self.clock.now();
-        // The end of the transaction flushes everything that was written before as well.
-        connection.pragma_update(None, "synchronous", "FULL")?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (key, value) in [
-            (meta::INDEX_VERSION, version.0.to_string().as_str()),
-            (meta::BUILT_AT, now.as_str()),
-            (meta::UPDATED_AT, now.as_str()),
-            (meta::TOKENIZER, schema::tokenizer_name(self.tokenizer)),
-            (meta::WEIGHTS, &schema::encode_weights(&self.weights)),
-            (meta::EXTRACT_KEY, &extract_key()),
-            (meta::COVERAGE_COMPLETE, if is_covered { "1" } else { "0" }),
-        ] {
-            write_meta(&transaction, key, value)?;
+    /// Fails when somebody still uses a database, because then its log belongs to it.
+    pub(super) fn require_closed(&self, name: &str) -> Result<(), Unusable> {
+        for suffix in COMPANIONS {
+            if self.exists(&format!("{name}{suffix}"))? {
+                return Err(Unusable("a database is still in use".to_owned()));
+            }
         }
-        transaction.commit()?;
         Ok(())
-    }
-
-    /// Removes databases that an interrupted build left behind.
-    fn remove_leftovers(&self) {
-        let removed = || -> Result<(), Unusable> {
-            if self.exists(SWITCH_RECORD)? {
-                return Ok(());
-            }
-            let directory = self.changes().place(TEMPORARY)?;
-            for entry in self.fs.read_dir(&directory)? {
-                if let Some(name) = entry.name.to_str().filter(|name| is_candidate(name)) {
-                    self.changes().remove_file(&format!("{TEMPORARY}/{name}"))?;
-                }
-            }
-            Ok(())
-        };
-        if let Err(Unusable(reason)) = removed() {
-            self.log
-                .warn(&format!("cannot remove an unfinished index: {reason}"));
-        }
     }
 
     /// Removes the closed database that was in use.
@@ -321,7 +316,7 @@ impl IndexPlace {
     }
 
     /// Removes a database and what SQLite keeps next to it.
-    fn remove(&self, name: &str) -> Result<(), Unusable> {
+    pub(super) fn remove(&self, name: &str) -> Result<(), Unusable> {
         // The database goes first. Without it, the others have no meaning.
         for suffix in [""].into_iter().chain(COMPANIONS) {
             let name = format!("{name}{suffix}");
@@ -337,21 +332,11 @@ fn candidate(stamp: i64) -> String {
     format!("{TEMPORARY}/index-{stamp}.db")
 }
 
-/// Recognizes the names of unfinished databases and their companions.
-fn is_candidate(name: &str) -> bool {
-    let stem = COMPANIONS
-        .iter()
-        .find_map(|suffix| name.strip_suffix(suffix));
-    let stamp = stem.unwrap_or(name).strip_prefix("index-");
-    let stamp = stamp.and_then(|rest| rest.strip_suffix(".db"));
-    stamp
-        .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|found| found.is_ascii_digit()))
-}
-
 /// Database that is not in use yet. Removed when it is dropped.
 pub(super) struct Candidate<'a> {
-    place: &'a IndexPlace,
-    name: String,
+    pub(super) place: &'a IndexPlace,
+    /// Relative to the workspace.
+    pub(super) name: String,
 }
 
 impl Drop for Candidate<'_> {
@@ -366,21 +351,45 @@ impl Drop for Candidate<'_> {
 }
 
 impl Candidate<'_> {
-    /// Gives the closed database its final name and opens it. There must not be another one in use.
-    pub(super) fn install(self) -> Result<OpenedIndex, Unusable> {
-        let place = self.place;
-        for suffix in COMPANIONS {
-            if place.exists(&format!("{}{suffix}", self.name))? {
-                return Err(Unusable("the new database was not closed".to_owned()));
-            }
+    fn connect(&self, access: OpenFlags) -> Result<Connection, Unusable> {
+        let connection = self.place.connect(&self.name, access)?;
+        // An interrupted build is thrown away, so nothing has to be durable before the end.
+        connection.pragma_update_and_check(None, "journal_mode", "MEMORY", |_| Ok(()))?;
+        connection.pragma_update(None, "synchronous", "OFF")?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        Ok(connection)
+    }
+
+    /// Writes the description of a complete database and makes the whole file durable. Can be
+    /// repeated with other values.
+    pub(super) fn seal(
+        &self,
+        version: IndexVersion,
+        weights: &IndexWeights,
+        is_covered: bool,
+    ) -> Result<(), Unusable> {
+        let mut connection = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let now = self.place.clock.now();
+        // The end of the transaction flushes everything that was written before as well.
+        connection.pragma_update(None, "synchronous", "FULL")?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (key, value) in [
+            (meta::INDEX_VERSION, version.0.to_string().as_str()),
+            (meta::BUILT_AT, now.as_str()),
+            (meta::UPDATED_AT, now.as_str()),
+            (
+                meta::TOKENIZER,
+                schema::tokenizer_name(self.place.tokenizer),
+            ),
+            (meta::WEIGHTS, &schema::encode_weights(weights)),
+            (meta::EXTRACT_KEY, &extract_key()),
+            (meta::COVERAGE_COMPLETE, if is_covered { "1" } else { "0" }),
+        ] {
+            write_meta(&transaction, key, value)?;
         }
-        (place.hook)(IndexStep::Install)?;
-        // A file that could not be used, and the log of a database that is gone.
-        place.remove(ACTIVE)?;
-        place.changes().rename(&self.name, ACTIVE)?;
-        (place.hook)(IndexStep::Installed)?;
-        let connection = place.connect(ACTIVE, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        place.attach(connection)
+        transaction.commit()?;
+        connection.close().map_err(|(_, error)| error)?;
+        self.place.require_closed(&self.name)
     }
 }
 

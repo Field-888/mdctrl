@@ -1,20 +1,24 @@
 //! Building a whole database from the published documents.
+//!
+//! The one in use stays as it is until the new one is complete. Documents that cannot be read now
+//! are taken over from it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-use mdctrl_protocol::{CoverageReason, DocumentFingerprint, DocumentPath, IndexVersion};
+use mdctrl_core::workspace::Tokenizer;
+use mdctrl_protocol::{CoverageReason, DocumentFingerprint, DocumentPath};
 use mdctrl_render::DocModel;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::backlog::Cut;
 use super::job::{Halt, Task};
 use super::links::Resolver;
-use super::open::{IndexStep, OpenedIndex, Unusable};
-use super::rows;
-use super::target::{IndexTarget, target_of};
-use super::task::Phase;
-use super::update::content;
+use super::open::{IndexStep, Unusable};
+use super::rows::{self, StoredDocument};
+use super::target::IndexTarget;
+use super::task::{Phase, Published};
+use super::update::{UpdateError, content};
 use super::writer::Worker;
 use crate::dispatch::WorkerInbox;
 use crate::model::ModelAnswer;
@@ -31,7 +35,22 @@ pub(super) const STEPS: i32 = 10_000;
 
 pub(super) enum BuildError {
     Cancelled,
+    /// The configuration has another tokenizer by now, so the new database is of no use.
+    OtherTokenizer,
+    /// The database in use cannot be used any more.
+    Damaged,
     Failed(String),
+}
+
+/// Error of the database in use.
+impl From<UpdateError> for BuildError {
+    fn from(error: UpdateError) -> Self {
+        match error {
+            UpdateError::Cancelled => Self::Cancelled,
+            UpdateError::Damaged => Self::Damaged,
+            UpdateError::Failed(reason) => Self::Failed(reason),
+        }
+    }
 }
 
 impl<T: Into<Unusable>> From<T> for BuildError {
@@ -42,8 +61,8 @@ impl<T: Into<Unusable>> From<T> for BuildError {
 }
 
 /// Document on its way into the database.
-struct Item<'a> {
-    path: &'a DocumentPath,
+struct Item {
+    path: DocumentPath,
     material: Material,
 }
 
@@ -57,9 +76,9 @@ enum Material {
 /// What is written for a document.
 enum Written {
     Model(DocumentFingerprint, Arc<DocModel>),
-    Gap(CoverageReason),
-    /// The content is another one by now. Its change follows.
-    Superseded,
+    /// What the database in use has, because of this gap. Without a gap, the content is another one
+    /// by now, and its change follows.
+    Old(Option<CoverageReason>),
 }
 
 impl Worker {
@@ -70,14 +89,14 @@ impl Worker {
         task: &Task,
         cut: &Cut,
         halt: &Halt,
-    ) -> Result<OpenedIndex, BuildError> {
+    ) -> Result<Published, BuildError> {
         let result = self.try_build(inbox, task, cut, halt);
         self.requests.clear();
-        // An interrupted statement fails like any other.
-        if halt.is_cancelled() && result.is_err() {
-            return Err(BuildError::Cancelled);
+        match result {
+            // An interrupted statement fails like any other.
+            Err(BuildError::Failed(_)) if halt.is_cancelled() => Err(BuildError::Cancelled),
+            result => result,
         }
-        result
     }
 
     fn try_build(
@@ -86,14 +105,13 @@ impl Worker {
         task: &Task,
         cut: &Cut,
         halt: &Halt,
-    ) -> Result<OpenedIndex, BuildError> {
-        let total = cut.snapshot.documents().count();
-        self.advance(task, Phase::Extracting, 0, total);
+    ) -> Result<Published, BuildError> {
+        // Has the tokenizer of this moment, whatever arrives later.
         let place = self.place.clone();
         let (candidate, mut connection) = place.create()?;
         let stop = halt.clone();
         connection.progress_handler(STEPS, Some(move || stop.is_cancelled()))?;
-        self.fill(&mut connection, inbox, task, cut, halt)?;
+        let total = self.fill(&mut connection, inbox, task, cut, halt)?;
         // Only now it is known which documents and anchors exist.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         Resolver::new(&transaction, Arc::clone(&cut.workspace), halt).resolve_all()?;
@@ -102,20 +120,30 @@ impl Worker {
         self.advance(task, Phase::Verifying, total, total);
         (place.hook)(IndexStep::Verify)?;
         verify(&connection, total)?;
-        // Clients compare versions, so none is used twice.
-        let version = IndexVersion(self.last_version + 1);
-        place.seal(&mut connection, version, cut.snapshot.is_complete())?;
         connection
             .close()
             .map_err(|(_, error)| Unusable::from(error))?;
-        if halt.is_cancelled() {
-            return Err(BuildError::Cancelled);
-        }
         self.advance(task, Phase::Switching, total, total);
-        Ok(candidate.install()?)
+        self.switch(inbox, &candidate, cut.snapshot.is_complete(), halt)
     }
 
-    /// Writes every document.
+    /// Safe point of a build. Follows what has arrived, but only weights change the database in
+    /// use. Everything else waits until the build has ended.
+    pub(super) fn pass(
+        &mut self,
+        inbox: &WorkerInbox,
+        tokenizer: Tokenizer,
+        halt: &Halt,
+    ) -> Result<(), BuildError> {
+        self.receive_all();
+        self.check(halt)?;
+        if self.place.tokenizer != tokenizer {
+            return Err(BuildError::OtherTokenizer);
+        }
+        Ok(self.set_weights(inbox)?)
+    }
+
+    /// Writes every document and returns their number.
     fn fill(
         &mut self,
         connection: &mut Connection,
@@ -123,12 +151,20 @@ impl Worker {
         task: &Task,
         cut: &Cut,
         halt: &Halt,
-    ) -> Result<(), BuildError> {
-        let progress = cut.snapshot.progress.as_ref();
+    ) -> Result<usize, BuildError> {
+        let tokenizer = self.place.tokenizer;
+        let known = match &self.connection {
+            Some(active) => rows::documents(active).map_err(UpdateError::from)?,
+            None => BTreeMap::new(),
+        };
+        let mut targets = cut.targets(known.keys());
+        let regions = cut.regions(&targets);
+        targets.retain(|_, target| *target != IndexTarget::Removed);
+        let total = targets.len();
+        self.advance(task, Phase::Extracting, 0, total);
         let now = self.place.clock.now().unix_millis().unwrap_or_default();
-        let total = cut.snapshot.documents().count();
-        let mut documents = cut.snapshot.documents();
-        let mut items: VecDeque<Item<'_>> = VecDeque::new();
+        let mut targets = targets.into_iter();
+        let mut items: VecDeque<Item> = VecDeque::new();
         let mut done = 0;
         loop {
             let transaction =
@@ -136,61 +172,53 @@ impl Worker {
             let (mut count, mut bytes) = (0, 0);
             while count < BATCH_DOCUMENTS && bytes < BATCH_BYTES {
                 while items.len() < MAX_REQUESTS
-                    && let Some(published) = documents.next()
+                    && let Some((path, target)) = targets.next()
                 {
-                    let path = published.document.path();
-                    let material = match target_of(published, progress) {
+                    let material = match target {
                         IndexTarget::Readable(fingerprint) => {
-                            let request = self.request_model(inbox, path, &fingerprint);
+                            let request = self.request_model(inbox, &path, &fingerprint);
                             Material::Requested(request, fingerprint)
                         }
                         IndexTarget::Unavailable(reason) => Material::Gap(reason),
-                        // The list has no such documents.
+                        // Left out above.
                         IndexTarget::Removed => continue,
                     };
                     items.push_back(Item { path, material });
                 }
-                let Some(item) = items.front() else {
+                let Some(Item { path, material }) = items.pop_front() else {
                     break;
                 };
-                let written = match &item.material {
-                    Material::Gap(reason) => Written::Gap(*reason),
-                    Material::Requested(request, fingerprint) => match self.take_answer(*request) {
-                        Some(ModelAnswer::Ready(model)) => {
-                            Written::Model(fingerprint.clone(), model)
-                        }
+                let written = match material {
+                    Material::Gap(reason) => Written::Old(Some(reason)),
+                    Material::Requested(request, fingerprint) => match self.take_answer(request) {
+                        Some(ModelAnswer::Ready(model)) => Written::Model(fingerprint, model),
                         Some(ModelAnswer::Failed) => {
-                            let failed = fingerprint.clone();
-                            self.backlog.remember_failure(item.path, failed);
-                            Written::Gap(CoverageReason::ReadFailed)
+                            self.backlog.remember_failure(&path, fingerprint);
+                            Written::Old(Some(CoverageReason::ReadFailed))
                         }
-                        Some(ModelAnswer::Superseded) => Written::Superseded,
+                        Some(ModelAnswer::Superseded) => Written::Old(None),
                         None => {
+                            let material = Material::Requested(request, fingerprint);
+                            items.push_front(Item { path, material });
                             self.receive(halt);
-                            if halt.is_cancelled() {
-                                return Err(BuildError::Cancelled);
-                            }
+                            self.pass(inbox, tokenizer, halt)?;
                             continue;
                         }
                     },
                 };
-                let path = item.path;
-                items.pop_front();
-                if halt.is_cancelled() {
-                    return Err(BuildError::Cancelled);
-                }
                 (self.place.hook)(IndexStep::Write)?;
-                bytes += self.write(&transaction, path, written, now)?;
+                self.pass(inbox, tokenizer, halt)?;
+                bytes += self.write(&transaction, &path, written, now)?;
                 count += 1;
                 done += 1;
                 self.advance(task, Phase::Extracting, done, total);
             }
             if count == 0 {
-                for (path, reason) in &progress.failed_regions {
+                for (path, reason) in &regions.failed {
                     rows::insert_gap(&transaction, path, *reason, now)?;
                 }
                 transaction.commit()?;
-                return Ok(());
+                return Ok(total);
             }
             transaction.commit()?;
         }
@@ -207,6 +235,7 @@ impl Worker {
         let gap = match written {
             Written::Model(fingerprint, model) => {
                 if let Some(content) = content(&self.place, path, fingerprint.clone(), &model) {
+                    self.backlog.forget_failure(path);
                     rows::insert_document(connection, path, Some(&content), now)?;
                     return Ok(content.size.0);
                 }
@@ -214,14 +243,22 @@ impl Worker {
                 self.backlog.remember_failure(path, fingerprint);
                 Some(CoverageReason::ReadFailed)
             }
-            Written::Gap(reason) => Some(reason),
-            Written::Superseded => None,
+            Written::Old(gap) => gap,
         };
-        rows::insert_document(connection, path, None, now)?;
         if let Some(reason) = gap {
             rows::insert_gap(connection, path, reason, now)?;
         }
-        Ok(0)
+        let old = match &self.connection {
+            Some(active) => StoredDocument::read(active, path).map_err(UpdateError::from)?,
+            None => None,
+        };
+        let Some(old) = old else {
+            rows::insert_document(connection, path, None, now)?;
+            return Ok(0);
+        };
+        let size = old.size;
+        old.insert(connection)?;
+        Ok(size)
     }
 }
 
@@ -254,10 +291,24 @@ fn verify(connection: &Connection, total: usize) -> Result<(), Unusable> {
     if (texts, matching) != (expected, expected) {
         return fail("number of documents");
     }
-    let step = total.div_ceil(SAMPLES).max(1);
+    let is_astray: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM links AS l WHERE l.kind = 'Document'
+           AND NOT EXISTS (SELECT 1 FROM documents AS d WHERE d.path = l.target_path))",
+        [],
+        |row| row.get(0),
+    )?;
+    if is_astray {
+        return fail("links");
+    }
+    find_samples(connection, total)
+}
+
+/// Looks up some of the `total` documents by their texts.
+pub(super) fn find_samples(connection: &Connection, total: usize) -> Result<(), Unusable> {
+    let fail = |what: &str| Err(Unusable(format!("the new database is damaged: {what}")));
+    let step = i64::try_from(total.div_ceil(SAMPLES).max(1)).unwrap_or(i64::MAX);
     let mut sample =
         connection.prepare("SELECT path FROM documents WHERE doc_id % ?1 = 0 ORDER BY doc_id")?;
-    let step = i64::try_from(step).unwrap_or(i64::MAX);
     let paths = sample.query_map([step], |row| row.get::<_, String>(0))?;
     let mut search = connection.prepare(
         "SELECT count(*) FROM fts JOIN documents ON documents.doc_id = fts.rowid

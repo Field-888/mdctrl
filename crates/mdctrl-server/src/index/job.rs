@@ -22,6 +22,14 @@ pub(super) struct Task {
     pub cut: Option<Cut>,
 }
 
+impl Task {
+    /// Returns whether it replaces a database that can be read, only because the configuration has
+    /// another tokenizer.
+    pub(super) fn is_for_tokenizer(&self) -> bool {
+        self.kind == IndexTaskKind::Rebuilding && self.job.is_none()
+    }
+}
+
 /// Job of a client. Always ends exactly once, at the latest when it is dropped.
 pub(super) struct Job(Option<JobTicket>);
 

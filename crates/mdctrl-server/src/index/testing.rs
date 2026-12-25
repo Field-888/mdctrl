@@ -281,14 +281,15 @@ impl Database {
             has_shared_memory: true,
         };
         let place = database.place();
-        let (candidate, mut connection) = place.create().unwrap();
+        let (candidate, connection) = place.create().unwrap();
         for (path, source) in documents {
             let path = DocumentPath::new(*path).unwrap();
             rows::insert_document(&connection, &path, Some(&content(source)), 0).unwrap();
         }
-        place.seal(&mut connection, IndexVersion(1), true).unwrap();
         connection.close().unwrap();
-        candidate.install().unwrap();
+        let version = IndexVersion(1);
+        candidate.seal(version, &place.weights, true).unwrap();
+        candidate.install_first(version).unwrap();
         database
     }
 

@@ -268,6 +268,26 @@ fn every_list_of_primitives_is_the_same() {
     handle.shutdown().unwrap();
 }
 
+/// A-03 with the real services.
+#[test]
+fn the_real_services_cover_the_whole_catalog() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    for (mode, count) in [(StartupMode::Full, 21), (StartupMode::Inspect, 11)] {
+        let catalog = build_catalog(mode).unwrap();
+        let expected: Vec<_> = catalog.descriptors().cloned().collect();
+        assert_eq!(expected.len(), count);
+        let options = prepared.options(mode);
+        let started = start_with(&prepared.host, &options, catalog, build_services);
+        let (handle, mut client, welcome) = connect(started);
+        let reply = ask::<CatalogPrimitive>(&mut client, CatalogRequest {});
+        assert_eq!(reply.into_data().unwrap().primitives, expected);
+        let ids: Vec<_> = expected.into_iter().map(|found| found.id).collect();
+        assert_eq!(welcome.primitives, ids);
+        client.close().unwrap();
+        handle.shutdown().unwrap();
+    }
+}
+
 /// E-04.
 #[test]
 fn only_requests_of_the_user_reach_the_services() {
@@ -989,10 +1009,7 @@ fn a_server_without_a_watcher_answers_and_stops() {
             log,
             ..prepared.host.clone()
         };
-        let catalog = match mode {
-            StartupMode::Full => catalog(),
-            StartupMode::Inspect => build_catalog(mode).unwrap(),
-        };
+        let catalog = build_catalog(mode).unwrap();
         let started = start_with(&host, &prepared.options(mode), catalog, build_services);
         let (handle, mut client, _) = connect(started);
         wait_for_scan(&mut client);
@@ -1023,10 +1040,7 @@ fn a_server_writes_its_log_until_the_end() {
     prepared.directory.write("a.md", "# Private words\n");
     let start = |mode| {
         let options = prepared.options(mode);
-        let catalog = match mode {
-            StartupMode::Full => catalog(),
-            StartupMode::Inspect => build_catalog(mode).unwrap(),
-        };
+        let catalog = build_catalog(mode).unwrap();
         start_with(&prepared.host, &options, catalog, build_services)
     };
     let (handle, mut client, welcome) = connect(start(StartupMode::Full));
@@ -1174,6 +1188,13 @@ fn update(client: &mut EmbeddedClient, key: Option<&str>) -> Reply<Accepted> {
         .unwrap()
 }
 
+fn rebuild(client: &mut EmbeddedClient) -> Reply<Accepted> {
+    let meta = RequestMeta::default();
+    client
+        .request_wait::<IndexRebuildPrimitive>(IndexRebuildRequest {}, meta, LIMIT)
+        .unwrap()
+}
+
 fn job_error(result: Result<JobInfo, ClientError>) -> String {
     match result {
         Err(ClientError::Protocol(error)) => error.code.to_string(),
@@ -1206,6 +1227,111 @@ fn start_indexed(prepared: &Prepared) -> (ServerHandle, EmbeddedClient, Welcome)
 }
 
 const INDEX_THREAD: &str = "mdctrl-index";
+
+/// A-09, while the index is built again, and while a document is read into a model.
+#[test]
+fn a_shutdown_during_other_work_ends_in_order() {
+    for is_rebuild in [true, false] {
+        for keeps_client in [true, false] {
+            let (mut prepared, gate) = prepare_index(IndexStep::Write);
+            let (parsing, parse) = (Arc::clone(&gate), Arc::clone(&prepared.host.parse));
+            prepared.host.parse = Arc::new(move |document| {
+                parsing.pass();
+                parse(document)
+            });
+            let (handle, mut client, _) = start_indexed(&prepared);
+            wait_for_index(&mut client);
+            client.subscribe(vec![EventScope::Session], None).unwrap();
+            gate.set(Some(if is_rebuild {
+                INDEX_THREAD
+            } else {
+                "mdctrl-io"
+            }));
+            if is_rebuild {
+                let job = rebuild(&mut client).into_data().unwrap().job_id;
+                wait_until(|| client.job_status(job.clone()).unwrap().state == JobState::Running);
+            } else {
+                prepared.directory.write("a.md", "# 别的");
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let client = if keeps_client {
+                Some(client)
+            } else {
+                client.close().unwrap();
+                None
+            };
+            let session = std::thread::spawn(move || {
+                let Some(mut client) = client else {
+                    std::thread::sleep(Duration::from_millis(50));
+                    gate.set(None);
+                    return;
+                };
+                while next_event(&mut client).topic != topics::SESSION_CLOSING {}
+                gate.set(None);
+                loop {
+                    match client.poll(LIMIT) {
+                        Ok(_) => {}
+                        Err(ClientError::Disconnected) => break,
+                        Err(error) => panic!("{error:?}"),
+                    }
+                }
+                client.close().unwrap();
+            });
+            let started = Instant::now();
+            let result = handle.shutdown();
+            session.join().unwrap();
+            result.unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            let root = prepared.directory.path();
+            assert!(!root.join(".mdctrl/server.json").exists());
+            assert!(!root.join(".mdctrl/cache/index.switch.json").exists());
+            let left = std::fs::read_dir(root.join(".mdctrl/cache/tmp")).unwrap();
+            assert_eq!(left.count(), 0);
+            let (handle, mut client, _) = start_indexed(&prepared);
+            // The index is there before anything was scanned.
+            assert!(index_status(&mut client).index_version.0 >= 1);
+            wait_for_index(&mut client);
+            client.close().unwrap();
+            handle.shutdown().unwrap();
+        }
+    }
+}
+
+/// The part of E-13 about rebuilds: whoever has asked for one can end it, and nobody else.
+#[test]
+fn a_client_controls_its_own_rebuild() {
+    let (prepared, gate) = prepare_index(IndexStep::Write);
+    let (handle, mut client, _) = start_indexed(&prepared);
+    wait_for_index(&mut client);
+    gate.set(Some(INDEX_THREAD));
+    let job = rebuild(&mut client).into_data().unwrap().job_id;
+    let task = index_status(&mut client).task.unwrap();
+    assert_eq!((task.kind, &task.job_id), (IndexTaskKind::Rebuilding, &job));
+    assert_eq!(code(&rebuild(&mut client)), "index.busy");
+    assert_eq!(search(&mut client, "A").hits.len(), 1);
+    let cancelled = client.job_cancel(job.clone()).unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelling);
+    gate.set(None);
+    wait_until(|| client.job_status(job.clone()).unwrap().state == JobState::Cancelled);
+    assert_eq!(wait_for_index(&mut client).index_version.0, 1);
+
+    let job = rebuild(&mut client).into_data().unwrap().job_id;
+    wait_until(|| client.job_status(job.clone()).unwrap().state == JobState::Succeeded);
+    let result = client.job_status(job).unwrap().result.unwrap();
+    let result: IndexJobResult = codec::decode_value(&result).unwrap();
+    assert_eq!((result.updated, result.index_version.0), (2, 2));
+
+    // A closed session takes its rebuild with it.
+    gate.set(Some(INDEX_THREAD));
+    assert!(rebuild(&mut client).is_ok());
+    client.close().unwrap();
+    gate.set(None);
+    handle.shutdown().unwrap();
+    let (handle, mut client, _) = start_indexed(&prepared);
+    assert_eq!(wait_for_index(&mut client).index_version.0, 2);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
 
 /// I-22 and the part of E-13 about updates: only the task of a client is a job of its session.
 #[test]

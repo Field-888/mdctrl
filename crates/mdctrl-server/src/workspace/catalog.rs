@@ -255,11 +255,6 @@ impl WorkspaceSnapshot {
         self.documents.get(path).filter(|found| is_visible(found))
     }
 
-    /// Documents that are not deleted, in byte order of their paths.
-    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<PublishedDocument>> {
-        self.documents.values().filter(|found| is_visible(found))
-    }
-
     /// All documents, including deleted ones.
     pub(crate) fn published(&self) -> impl Iterator<Item = &Arc<PublishedDocument>> {
         self.documents.values()

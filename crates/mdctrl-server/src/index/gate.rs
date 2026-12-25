@@ -63,7 +63,8 @@ impl Drop for Reader<'_> {
         let mut inner = self.gate.inner();
         inner.readers -= 1;
         // After the gate was closed, the connection ends here.
-        if inner.paths.is_some() {
+        // So does one of a database that was replaced.
+        if inner.paths.is_some() && inner.generation == self.generation {
             inner.idle.extend(self.connection.take());
         }
         drop(inner);
@@ -137,6 +138,24 @@ impl Gate {
             .wait_timeout_while(inner, limit, |inner| inner.readers > 0);
         drop(waited);
         Held(self)
+    }
+
+    /// Same for work with the files: closes the connections of the readers as well. `None` when
+    /// somebody still reads after `limit`, and then readers are let in again.
+    pub(super) fn vacate(&self, limit: Duration) -> Option<Held<'_>> {
+        let held = self.hold(limit);
+        let mut inner = self.inner();
+        if inner.readers > 0 {
+            return None;
+        }
+        inner.idle.clear();
+        drop(inner);
+        Some(held)
+    }
+
+    /// Returns whether there is a database that nobody has reported as damaged.
+    pub(super) fn is_open(&self) -> bool {
+        self.inner().paths.is_some()
     }
 
     /// Lets nobody in any more and waits for the readers, at most for `limit`.

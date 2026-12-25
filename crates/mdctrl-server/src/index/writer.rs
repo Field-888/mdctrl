@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use mdctrl_core::workspace::IndexWeights;
+use mdctrl_core::workspace::{IndexWeights, Tokenizer};
 use mdctrl_protocol::domain::index::IndexTaskKind;
 use mdctrl_protocol::runtime::JobProgress;
 use mdctrl_protocol::{DocumentFingerprint, DocumentPath};
@@ -20,7 +20,8 @@ use super::gate::Gate;
 use super::job::{Halt, Task, index_failed};
 use super::open::{IndexPlace, IndexStep, OpenedIndex, Unusable, is_intact};
 use super::rebuild::{BuildError, STEPS};
-use super::service::IndexReport;
+use super::schema::tokenizer_name;
+use super::service::{IndexReport, Retry};
 use super::target::IndexTarget;
 use super::task::{Phase, Published, StatusBoard};
 use super::update::{Run, UpdateError};
@@ -56,6 +57,13 @@ pub(super) enum IndexMessage {
     /// Work that is registered on the status board.
     Task(Box<Task>),
     Weights(IndexWeights),
+    /// The number tells the order among the changes.
+    Tokenizer {
+        number: u64,
+        tokenizer: Tokenizer,
+    },
+    /// The pause after a rebuild that failed or could not start is over.
+    RetryRebuild,
     /// The database is damaged. Close and remove it.
     Discard,
     /// Answer to the model request with this number.
@@ -99,6 +107,8 @@ pub(super) struct Worker {
     pub(super) connection: Option<Connection>,
     /// Newest version that was published since the start.
     pub(super) last_version: u64,
+    /// Of the database.
+    tokenizer: Option<String>,
 
     last_request: u64,
     /// Requests of the work on hand, with their answers. Others belong to nobody.
@@ -119,8 +129,12 @@ pub(super) struct Worker {
     pub(super) must_set_weights: bool,
 
     /// Registered task that has not started.
-    task: Option<Box<Task>>,
+    pub(super) task: Option<Box<Task>>,
     has_scan_failed: bool,
+    /// A list has left [`Self::cut`] for the build that is running.
+    is_building: bool,
+    /// The dispatcher knows that another tokenizer is needed.
+    has_asked: bool,
     /// The changes so far can be written.
     pub(super) is_due: bool,
     /// Something has failed, so nothing is written until the pause is over.
@@ -152,6 +166,7 @@ impl Worker {
             cancel: queue.cancel.clone(),
             connection: None,
             last_version: 0,
+            tokenizer: None,
             last_request: 0,
             requests: BTreeMap::new(),
             backlog: Backlog::default(),
@@ -163,6 +178,8 @@ impl Worker {
             must_set_weights: true,
             task: None,
             has_scan_failed: false,
+            is_building: false,
+            has_asked: false,
             is_due: false,
             is_paused: false,
             must_discard: false,
@@ -173,8 +190,9 @@ impl Worker {
         (worker, queue)
     }
 
-    fn open(&mut self, opened: OpenedIndex) -> Published {
+    pub(super) fn open(&mut self, opened: OpenedIndex) -> Published {
         self.last_version = opened.published.version.0;
+        self.tokenizer = opened.tokenizer;
         self.connection = Some(opened.writer);
         self.gate.open(opened.readers, opened.paths);
         opened.published
@@ -217,7 +235,7 @@ impl Worker {
                 target,
             } => self.backlog.change(number, path, target),
             IndexMessage::Files(paths) => self.hinted.extend(paths),
-            IndexMessage::Reconcile(cut) => self.cut = Some(cut),
+            IndexMessage::Reconcile(cut) => self.keep(cut),
             IndexMessage::ScanFailed => self.has_scan_failed = self.task.is_some(),
             IndexMessage::Start { is_retry } => {
                 self.is_due = true;
@@ -235,6 +253,12 @@ impl Worker {
                 self.place.weights = weights;
                 self.must_set_weights = true;
             }
+            IndexMessage::Tokenizer { number, tokenizer } => {
+                self.backlog.see(number);
+                self.place.tokenizer = tokenizer;
+                self.has_asked = false;
+            }
+            IndexMessage::RetryRebuild => self.has_asked = false,
             IndexMessage::Discard => self.must_discard = true,
             IndexMessage::Model { request, answer } => {
                 if let Some(found) = self.requests.get_mut(&request) {
@@ -243,6 +267,11 @@ impl Worker {
             }
             IndexMessage::Stop => self.cancel.cancel(),
         }
+    }
+
+    /// Keeps a list until it is compared with the database, unless there is a newer one.
+    fn keep(&mut self, cut: Cut) {
+        self.cut = Some(cut.newer(self.cut.take()));
     }
 
     /// Follows every message that has arrived.
@@ -266,6 +295,14 @@ impl Worker {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => self.cancel.cancel(),
             }
+        }
+    }
+
+    /// Waits for the next message, but only for a moment and not beyond `end`.
+    pub(super) fn receive_until(&mut self, end: Instant) {
+        let limit = end.saturating_duration_since(Instant::now());
+        if let Ok(message) = self.receiver.recv_timeout(limit.min(LOOK_PAUSE)) {
+            self.follow(message);
         }
     }
 
@@ -368,16 +405,22 @@ impl Worker {
             return false;
         };
         let halt = Halt::new(&self.cancel, task.job.as_ref());
-        // A list that arrived later is the newer one.
-        let cut = self.cut.take().or(task.cut.take());
+        if let Some(cut) = task.cut.take() {
+            self.keep(cut);
+        }
+        let cut = self.cut.take();
+        let is_update = task.kind == IndexTaskKind::Updating;
         match cut {
             _ if halt.is_cancelled() => {
                 self.cut = cut;
                 self.fail_update(inbox, Some(*task), UpdateError::Cancelled, &halt);
             }
-            Some(cut) if task.kind == IndexTaskKind::Building => {
-                self.run_build(inbox, *task, cut, &halt);
+            // The configuration has changed back before this has started.
+            Some(cut) if task.is_for_tokenizer() && !self.needs_rebuild() => {
+                self.cut = Some(cut);
+                self.board.end(&task.job_id);
             }
+            Some(cut) if !is_update => self.run_build(inbox, *task, cut, &halt),
             Some(cut) => {
                 self.cut = Some(cut);
                 self.is_paused = false;
@@ -392,10 +435,10 @@ impl Worker {
             None if self.has_scan_failed => {
                 // Without the documents, an empty index would claim that there are none.
                 let reason = "the documents could not be listed".to_owned();
-                if task.kind == IndexTaskKind::Building {
-                    self.fail_build(inbox, *task, &reason);
-                } else {
+                if is_update {
                     self.fail_update(inbox, Some(*task), UpdateError::Failed(reason), &halt);
+                } else {
+                    self.fail_build(inbox, *task, &reason);
                 }
             }
             None => {
@@ -408,7 +451,14 @@ impl Worker {
 
     /// Follows the changes without a request. Returns whether something was written.
     fn go_on(&mut self, inbox: &WorkerInbox) -> bool {
-        if self.connection.is_none() || self.is_paused {
+        if self.connection.is_none() {
+            return false;
+        }
+        if self.needs_rebuild() && !self.has_asked {
+            self.has_asked = true;
+            self.report(inbox, IndexReport::OtherTokenizer);
+        }
+        if self.is_paused {
             return false;
         }
         let halt = Halt::new(&self.cancel, None);
@@ -445,9 +495,17 @@ impl Worker {
     pub(super) fn settled(&self) -> Option<u64> {
         let is_settled = self.workspace.is_some()
             && self.cut.is_none()
+            && !self.is_building
             && !self.must_set_weights
+            && !self.needs_rebuild()
             && self.backlog.is_settled();
         is_settled.then(|| self.backlog.seen())
+    }
+
+    /// Returns whether the texts are cut into words in another way than the configuration wants.
+    pub(super) fn needs_rebuild(&self) -> bool {
+        let wanted = tokenizer_name(self.place.tokenizer);
+        self.connection.is_some() && self.tokenizer.as_deref() != Some(wanted)
     }
 
     pub(super) fn advance(&self, task: &Task, phase: Phase, done: usize, total: usize) {
@@ -463,36 +521,57 @@ impl Worker {
 
     // Building.
 
-    fn run_build(&mut self, inbox: &WorkerInbox, task: Task, cut: Cut, halt: &Halt) {
+    /// Makes a new database, also when there is one already. That one is in use until the end, and
+    /// stays in use after a failure.
+    fn run_build(&mut self, inbox: &WorkerInbox, task: Task, mut cut: Cut, halt: &Halt) {
         let log = self.place.log.for_job(&task.job_id);
         let started = Instant::now();
         if let Some(job) = &task.job {
             job.run();
         }
-        let opened = match self.build(inbox, &task, &cut, halt) {
-            Ok(opened) => opened,
-            Err(BuildError::Cancelled) => {
-                // The list still counts for a later build.
-                self.cut.get_or_insert(cut);
-                return self.fail_update(inbox, Some(task), UpdateError::Cancelled, halt);
-            }
-            Err(BuildError::Failed(reason)) => {
-                log.error(&format!("the index was not built: {reason}"));
-                return self.fail_build(inbox, task, &reason);
+        self.has_asked = false;
+        self.is_building = true;
+        let built = loop {
+            match self.build(inbox, &task, &cut, halt) {
+                // It starts again with everything that is known by now.
+                Err(BuildError::OtherTokenizer) => cut = cut.newer(self.cut.take()),
+                built => break built,
             }
         };
-        let published = self.open(opened);
+        self.is_building = false;
+        let published = match built {
+            Ok(published) => published,
+            Err(error) => {
+                // The list still counts for the database in use, and for a later build.
+                self.keep(cut);
+                return match error {
+                    BuildError::Damaged => {
+                        self.fail_update(inbox, Some(task), UpdateError::Damaged, halt);
+                    }
+                    BuildError::Failed(reason) => {
+                        log.error(&format!("the index was not built: {reason}"));
+                        self.fail_build(inbox, task, &reason);
+                    }
+                    BuildError::Cancelled | BuildError::OtherTokenizer => {
+                        self.fail_update(inbox, Some(task), UpdateError::Cancelled, halt);
+                    }
+                };
+            }
+        };
         self.is_paused = false;
         let documents = published.documents;
         let caught_up = self.catch_up(cut);
-        let settled = self.settled().filter(|_| caught_up.is_ok());
+        let has_files = self.must_check_files || !self.hinted.is_empty();
+        let settled = self.settled().filter(|_| caught_up.is_ok() && !has_files);
         if task.job.is_none() {
             self.board.end(&task.job_id);
         }
-        let status = self.board.commit(published, settled);
+        let status = Box::new(self.board.commit(published, settled));
         let what = format!("the index of {documents} documents is built");
         log.info_after(&what, started.elapsed());
-        self.report(inbox, IndexReport::Published(Box::new(status)));
+        let is_new = true;
+        self.report(inbox, IndexReport::Published { status, is_new });
+        self.place.finish_switch();
         // Everything in a new database was written now.
         let result = caught_up.and_then(|()| {
             let mut result = self.result_of(&task, &Run::default())?;
@@ -505,14 +584,17 @@ impl Worker {
         }
     }
 
-    /// Finds out what has changed since the list was made that the database was built from.
-    fn catch_up(&mut self, cut: Cut) -> Result<(), UpdateError> {
+    /// Finds out what has changed since the list was made that the database was built from. A
+    /// newer list replaces it, and changes that are newer than both come last.
+    fn catch_up(&mut self, built_from: Cut) -> Result<(), UpdateError> {
         self.receive_all();
-        let newer = self.cut.replace(cut);
+        let through = built_from.through;
+        self.keep(built_from);
+        // The links were resolved a moment ago, so only what a newer list says about files counts.
+        let is_newer = self.cut.as_ref().is_some_and(|cut| cut.through > through);
+        self.backlog.finish_rest();
         self.compare()?;
-        self.cut = newer;
-        // The links were resolved a moment ago.
-        self.must_check_files = false;
+        self.must_check_files = is_newer;
         // The configuration may have changed since the database was created.
         self.must_set_weights = self.has_other_weights()?;
         Ok(())
@@ -521,10 +603,13 @@ impl Worker {
     fn fail_build(&mut self, inbox: &WorkerInbox, task: Task, reason: &str) {
         let error = index_failed(reason);
         self.board.fail(Some(&task.job_id), error.clone());
+        // What a client wanted is not repeated, unless the server needs it as well.
+        let is_needed = self.connection.is_none() || self.needs_rebuild();
+        self.has_asked = is_needed;
         let report = IndexReport::Failed {
             job_id: Some(task.job_id),
             error: error.clone(),
-            is_build: true,
+            retry: is_needed.then_some(Retry::Build),
         };
         self.report(inbox, report);
         if let Some(job) = task.job {

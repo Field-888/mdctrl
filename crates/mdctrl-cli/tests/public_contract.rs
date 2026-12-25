@@ -58,7 +58,7 @@ fn startup_failures_project_to_protocol_errors() {
         mode: StartupMode::default(),
     });
     let info: ErrorInfo = report_to_error_info(started.err().unwrap());
-    assert_eq!(info.code.as_ref(), "internal");
+    assert_eq!(info.code.as_ref(), "workspace.not_found");
 
     let created: Result<Vec<InitItem>, ErrorInfo> = init_workspace(InitOptions {
         root_hint: Some(missing.clone()),

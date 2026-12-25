@@ -101,17 +101,16 @@ impl StatusBoard {
         self.lock().status.clone()
     }
 
-    /// Registers a task, unless there is one already, which is returned.
-    pub(super) fn begin(&self, kind: IndexTaskKind, job_id: &JobId) -> Result<(), IndexTask> {
-        self.change(|inner| inner.begin(kind, job_id))
-    }
-
-    /// Same for a client that wants the index to be up to date. Without a database that means to
-    /// build one.
-    pub(super) fn begin_update(&self, job_id: &JobId) -> Result<IndexTaskKind, IndexTask> {
+    /// Registers a task, unless there is one already, which is returned. Without a database, every
+    /// task has to build one first, so its kind can be another one.
+    pub(super) fn begin(
+        &self,
+        kind: IndexTaskKind,
+        job_id: &JobId,
+    ) -> Result<IndexTaskKind, IndexTask> {
         self.change(|inner| {
             let kind = if inner.has_database() {
-                IndexTaskKind::Updating
+                kind
             } else {
                 IndexTaskKind::Building
             };

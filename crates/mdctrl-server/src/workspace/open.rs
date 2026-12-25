@@ -29,7 +29,7 @@ use super::server_file::{self, ServerFile, ServerState};
 use super::watch::WatchHost;
 use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::history::StepHook;
-use crate::index::IndexHook;
+use crate::index::{IndexHook, SwitchWaits};
 use crate::logging::Log;
 use crate::model::{Parse, parse_document};
 use crate::util::{Clock, SystemClock};
@@ -48,6 +48,7 @@ pub(crate) struct Host {
     pub parse: Parse,
     pub history_hook: StepHook,
     pub index_hook: IndexHook,
+    pub index_waits: SwitchWaits,
 }
 
 impl Default for Host {
@@ -61,6 +62,7 @@ impl Default for Host {
             parse: Arc::new(parse_document),
             history_hook: Arc::new(|_| Ok(())),
             index_hook: Arc::new(|_| Ok(())),
+            index_waits: SwitchWaits::default(),
         }
     }
 }

@@ -36,7 +36,7 @@ pub(crate) trait Fs: Send + Sync {
     /// there is none. Fails when that is no longer true.
     fn open_append(&self, path: &Path, found: Option<&FsMetadata>) -> io::Result<Appending>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
-    /// Renames a file within its directory. Never overwrites an existing entry.
+    /// Renames a file on the same volume. Never overwrites an existing entry.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
 }
 

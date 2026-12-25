@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mdctrl_protocol::domain::index::IndexJobResult;
+use mdctrl_protocol::domain::index::{IndexJobResult, IndexStatus, IndexTaskKind};
 use mdctrl_protocol::{
     ByteSize, DocumentFingerprint, DocumentPath, IndexVersion, Timestamp, codec,
 };
@@ -24,7 +24,7 @@ use super::open::{IndexPlace, IndexStep, Unusable, published};
 use super::rebuild::{BATCH_BYTES, BATCH_DOCUMENTS, MAX_REQUESTS, STEPS};
 use super::rows::{self, Content};
 use super::schema::{encode_weights, meta, read_meta, write_meta};
-use super::service::IndexReport;
+use super::service::{IndexReport, Retry};
 use super::target::{IndexTarget, PathVerdict};
 use super::task::{Phase, Published};
 use super::writer::Worker;
@@ -225,7 +225,7 @@ impl Worker {
             let report = IndexReport::Failed {
                 job_id,
                 error: failure.clone(),
-                is_build: false,
+                retry: Some(Retry::Update),
             };
             self.report(inbox, report);
         }
@@ -257,7 +257,7 @@ impl Worker {
             self.look_at_files(halt)?;
         }
         self.judge()?;
-        if !self.backlog.is_settled() {
+        if !self.backlog.is_settled() || self.needs_rebuild() {
             self.board.doubt();
         }
         Ok(())
@@ -266,6 +266,11 @@ impl Worker {
     /// Compares the newest list of the workspace with the database, if there is one. The files that
     /// links lead to are looked at next.
     pub(super) fn compare(&mut self) -> Result<(), UpdateError> {
+        // The next database is built from the newest list, and is compared with it afterwards.
+        let task = self.task.as_ref();
+        if task.is_some_and(|task| task.kind != IndexTaskKind::Updating) {
+            return Ok(());
+        }
         let (Some(connection), Some(cut)) = (&self.connection, &self.cut) else {
             return Ok(());
         };
@@ -502,8 +507,7 @@ impl Worker {
         if let Some(task) = automatic.filter(|_| settled.is_some()) {
             self.board.end(&task.job_id);
         }
-        let status = self.board.commit(published, settled);
-        self.report(inbox, IndexReport::Published(Box::new(status)));
+        self.report_version(inbox, self.board.commit(published, settled));
     }
 
     pub(super) fn has_other_weights(&self) -> Result<bool, UpdateError> {
@@ -517,13 +521,18 @@ impl Worker {
     /// Tells everybody when nothing is left to do.
     pub(super) fn report_rest(&self, inbox: &WorkerInbox) {
         if let Some(status) = self.settled().and_then(|number| self.board.rest(number)) {
-            self.report(inbox, IndexReport::Published(Box::new(status)));
+            self.report_version(inbox, status);
         }
+    }
+
+    fn report_version(&self, inbox: &WorkerInbox, status: IndexStatus) {
+        let (status, is_new) = (Box::new(status), false);
+        self.report(inbox, IndexReport::Published { status, is_new });
     }
 
     /// Brings the weights in the database into line with the configuration. The texts stay as they
     /// are, and results with these weights belong to another version.
-    fn set_weights(&mut self, inbox: &WorkerInbox) -> Result<(), UpdateError> {
+    pub(super) fn set_weights(&mut self, inbox: &WorkerInbox) -> Result<(), UpdateError> {
         if self.connection.is_none() || !self.must_set_weights {
             return Ok(());
         }

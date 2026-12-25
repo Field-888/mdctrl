@@ -1,7 +1,8 @@
 //! Full-text index in `index.db`, which can be built again at any time.
 //!
 //! One thread owns the connection that writes. Queries read published versions through
-//! [`IndexHandle`]. Exchanging a database that is in use follows with SV-16.
+//! [`IndexHandle`]. They go on while another database is built, and wait only for the moment in which
+//! the files are exchanged.
 
 mod backlog;
 mod batch;
@@ -25,6 +26,7 @@ mod search;
 mod search_tests;
 mod service;
 mod snippet;
+mod switch;
 mod target;
 mod task;
 #[cfg(test)]
@@ -49,7 +51,7 @@ use crate::dispatch::{QueryContext, ServerError};
 
 #[cfg(test)]
 pub(crate) use open::IndexStep;
-pub(crate) use open::{IndexAccess, IndexHook, IndexPlace};
+pub(crate) use open::{IndexAccess, IndexHook, IndexPlace, SwitchWaits};
 pub(crate) use search::search_service;
 pub(crate) use service::{service, start};
 

@@ -10,18 +10,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mdctrl_core::Bus;
 use mdctrl_protocol::domain::document::{
-    self as document_domain, DocumentBacklinksPrimitive, DocumentChangedEvent,
-    DocumentLifecycleState, DocumentLinksPrimitive, DocumentListPrimitive, DocumentListReply,
-    DocumentListRequest, DocumentMetadata, DocumentMetadataPrimitive, DocumentMetadataRequest,
-    DocumentOutline, DocumentOutlinePrimitive, DocumentOutlineRequest, DocumentState,
-    DocumentSummary, DocumentViewPrimitive,
+    self as document_domain, DocumentChangedEvent, DocumentLifecycleState, DocumentListPrimitive,
+    DocumentListReply, DocumentListRequest, DocumentMetadata, DocumentMetadataPrimitive,
+    DocumentMetadataRequest, DocumentOutline, DocumentOutlinePrimitive, DocumentOutlineRequest,
+    DocumentState, DocumentSummary, DocumentViewPrimitive,
 };
 use mdctrl_protocol::domain::history::{self as history_domain, HistoryChangedEvent};
 use mdctrl_protocol::domain::index::{
-    self as index_domain, IndexJobResult, IndexState, IndexStatusPrimitive, IndexUpdatePrimitive,
-    IndexUpdateRequest,
+    self as index_domain, IndexJobResult, IndexRebuildPrimitive, IndexRebuildRequest, IndexState,
+    IndexStatusPrimitive, IndexUpdatePrimitive, IndexUpdateRequest,
 };
-use mdctrl_protocol::domain::search::{SearchFindPrimitive, SearchQueryPrimitive};
 use mdctrl_protocol::domain::workspace::{
     self as workspace_domain, ScanState, WorkspaceScanUpdatedEvent, WorkspaceStatus,
     WorkspaceStatusPrimitive, WorkspaceStatusRequest,
@@ -34,7 +32,7 @@ use mdctrl_protocol::{
 use super::catalog::{build_catalog, register_services};
 use super::options::{InitOptions, ServerOptions, StartupMode};
 use super::runtime::{QueryJob, Runtime, RuntimeState, ServiceLinks};
-use super::services::{IMPLEMENTED, build_services};
+use super::services::build_services;
 use super::start::{LIMITS, ServiceContext, start_with};
 use super::subscriptions::{EventOutlet, FollowUpQueue, PathSignals, TimerQueue};
 use super::threads::{Threads, WorkerPool};
@@ -66,19 +64,9 @@ pub(super) fn init(directory: &TempDir) {
     initialize(&Host::default(), &options).unwrap();
 }
 
-/// Catalog without the service primitives that later tasks implement.
+/// Everything that a server for clients offers.
 pub(super) fn catalog() -> PrimitiveRegistry {
-    let mut catalog = catalog_without_index();
-    for descriptor in [
-        SearchQueryPrimitive::descriptor(),
-        SearchFindPrimitive::descriptor(),
-        DocumentLinksPrimitive::descriptor(),
-        DocumentBacklinksPrimitive::descriptor(),
-        IndexUpdatePrimitive::descriptor(),
-    ] {
-        catalog.register(descriptor.clone()).unwrap();
-    }
-    catalog
+    build_catalog(StartupMode::Full).unwrap()
 }
 
 fn catalog_without_index() -> PrimitiveRegistry {
@@ -360,6 +348,15 @@ impl Fixture {
     /// Asks for an update like a client does, and handles nothing.
     pub(super) fn send_update(&self, paths: Option<&[&str]>) -> TestJob {
         let paths = paths.map(|paths| paths.iter().map(|name| path(name)).collect());
+        self.send_job::<IndexUpdatePrimitive>(IndexUpdateRequest { paths })
+    }
+
+    /// Same for a rebuild.
+    pub(super) fn send_rebuild(&self) -> TestJob {
+        self.send_job::<IndexRebuildPrimitive>(IndexRebuildRequest {})
+    }
+
+    fn send_job<P: Primitive>(&self, payload: P::Request) -> TestJob {
         let job = TestJob {
             job_id: self.ids.next_job_id(),
             cancel: CancelToken::default(),
@@ -375,7 +372,7 @@ impl Fixture {
             deadline: self.clock.instant() + Duration::from_secs(30),
             ..context("r-1", Some(ticket))
         };
-        let request = wire_request::<IndexUpdatePrimitive>("r-1", IndexUpdateRequest { paths });
+        let request = wire_request::<P>("r-1", payload);
         let sink = Box::new(job.reply.clone());
         self.core.dispatch(request, context, sink).unwrap();
         job
@@ -386,6 +383,15 @@ impl Fixture {
         let job = self.send_update(paths);
         let reply = self.wait_for(&job.reply);
         let accepted = value::<IndexUpdatePrimitive>(&reply);
+        assert_eq!(accepted.job_id, job.job_id);
+        job
+    }
+
+    /// Same for a rebuild.
+    pub(super) fn begin_rebuild(&mut self) -> TestJob {
+        let job = self.send_rebuild();
+        let reply = self.wait_for(&job.reply);
+        let accepted = value::<IndexRebuildPrimitive>(&reply);
         assert_eq!(accepted.job_id, job.job_id);
         job
     }
@@ -2035,22 +2041,4 @@ fn an_inspection_never_initializes() {
         assert_eq!(contents(directory.path()), before);
         assert!(!directory.path().join(".mdctrl").exists());
     }
-}
-
-#[test]
-fn only_finished_primitives_are_declared_as_implemented() {
-    let known: Vec<_> = catalog()
-        .descriptors()
-        .map(|found| found.id.to_string())
-        .collect();
-    assert!(
-        IMPLEMENTED
-            .iter()
-            .all(|id| known.iter().any(|found| found == id))
-    );
-    let services: Vec<_> = known
-        .iter()
-        .filter(|id| !id.starts_with("runtime."))
-        .collect();
-    assert_eq!(services.len(), IMPLEMENTED.len());
 }
