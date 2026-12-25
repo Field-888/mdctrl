@@ -1388,3 +1388,21 @@ fn manual_invalid_layout_source_ranges_propagate_source_error() {
         Err(LayoutError::Source(_))
     ));
 }
+
+/// Counting every column from the start of the source line would take minutes here.
+#[test]
+fn long_source_lines_take_linear_time() {
+    let text = "lorem 中文，é👩 ".repeat(12_000);
+    let text = text.trim_end();
+    for source in [text.to_owned(), format!("```\n{text}\n```")] {
+        let model = build_model(&source);
+        let layout = run_layout(&model, 40, &MediaMetrics::default()).unwrap();
+        assert_line_invariants(&layout);
+        let shown: String = layout.lines.iter().map(line_text).collect();
+        let visible = |text: &str| -> String { text.split_whitespace().collect() };
+        assert!(visible(&shown) == visible(text));
+        let last = layout.source_index.line_spans.iter().flatten().last();
+        let columns = u32::try_from(text.chars().count()).unwrap();
+        assert_eq!(last.unwrap().end().column(), columns + 1);
+    }
+}
