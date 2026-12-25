@@ -3,7 +3,7 @@
 use mdctrl_core::{ErrorReport, WorkspaceError, validate_document_path};
 use mdctrl_protocol::domain::document::{DocumentListReply, DocumentListRequest};
 use mdctrl_protocol::validate::validate_path_prefix;
-use mdctrl_protocol::{LimitKind, PageInfo};
+use mdctrl_protocol::{LimitKind, PageInfo, PageRequest};
 
 use super::project;
 use crate::dispatch::ServerError;
@@ -17,11 +17,7 @@ pub(super) fn page(
 ) -> Result<DocumentListReply, ErrorReport> {
     let prefix = request.prefix.as_deref().unwrap_or_default();
     check_prefix(prefix)?;
-    if request.page.limit > max_results {
-        return Err(ErrorReport::new(ServerError::LimitExceeded {
-            kind: LimitKind::ResultCount,
-        }));
-    }
+    check_page(request.page, max_results)?;
     // Paths are sorted by bytes, so those with a common prefix are next to each other.
     let documents = &listing.documents;
     let start = documents.partition_point(|found| found.document.path().as_str() < prefix);
@@ -45,6 +41,16 @@ pub(super) fn page(
         scan_complete: listing.summary.complete,
         scan_updated_at: listing.summary.updated_at.clone(),
     })
+}
+
+/// Refuses pages with more results than clients were told.
+pub(crate) fn check_page(page: PageRequest, max_results: u32) -> Result<(), ErrorReport> {
+    if page.limit > max_results {
+        return Err(ErrorReport::new(ServerError::LimitExceeded {
+            kind: LimitKind::ResultCount,
+        }));
+    }
+    Ok(())
 }
 
 /// Reports an invalid prefix like an invalid path.

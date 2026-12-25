@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10 与 SV-11 已实现。监听提示的防抖尚无调用方。下一项是 SV-12，实现文件名查找 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-12 已实现。监听提示的防抖尚无调用方。下一项是 SV-13，实现链接图 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -46,7 +46,7 @@
 | SC-12 | `server/src/document/` | 实现 | 同上 |
 | SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。没有索引时跨文档锚点不核验，见 SV-13 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
 | SC-14 | DTO 与描述符在 `protocol/src/domain/`，大纲在 `server/src/document/` | 大纲已实现，出链与反链只有协议类型，见 SV-13 | 协议往返测试，`server/src/assembly/workspace_tests.rs` |
-| SC-15 | `server/src/index/` 的 `search.rs`、`query.rs`、`snippet.rs` | `search.query` 已实现，`search.find` 只有协议类型，见 SV-12 | `server/src/index/search_tests.rs`、`server/src/assembly/search_tests.rs` |
+| SC-15 | `server/src/index/` 的 `search.rs`、`query.rs`、`snippet.rs`、`find.rs` | 实现 | `server/src/index/search_tests.rs`、`find_tests.rs`、`server/src/assembly/search_tests.rs` |
 | SC-16 | `server/src/index/` | 部分，首次建库、失败重试与 `index.status` 已实现，增量与手动任务见 SV-15、SV-16 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`session_tests.rs` |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
@@ -98,6 +98,7 @@ embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联
 | `ignore` 0.4 | 扫描目录与匹配忽略规则 | Unlicense OR MIT |
 | `rusqlite` 0.44，`bundled`、`hooks` | 历史库与索引库，随程序静态编译 SQLite，构建需要 C 编译器。`hooks` 用于中断超时的查询 | MIT |
 | `libsimple` 0.10.3，不带默认 feature | 索引的中文分词，构建需要 `patch`、`cmake`、`make` 和 C++14 编译器，运行时链接 libstdc++ | MIT |
+| `nucleo-matcher` 0.3，只开 `unicode-casefold`、`unicode-normalization` | 文件名模糊匹配 | MPL-2.0，发行时保留声明 |
 | `sha2` 0.11 | 内容指纹与 WorkspaceId | MIT OR Apache-2.0 |
 | `toml` 1.2 | 读取配置与 `meta.toml` | MIT OR Apache-2.0 |
 

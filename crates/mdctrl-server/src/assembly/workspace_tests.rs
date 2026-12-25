@@ -17,7 +17,7 @@ use mdctrl_protocol::domain::document::{
 };
 use mdctrl_protocol::domain::history::{self as history_domain, HistoryChangedEvent};
 use mdctrl_protocol::domain::index::{self as index_domain, IndexStatusPrimitive};
-use mdctrl_protocol::domain::search::SearchQueryPrimitive;
+use mdctrl_protocol::domain::search::{SearchFindPrimitive, SearchQueryPrimitive};
 use mdctrl_protocol::domain::workspace::{
     self as workspace_domain, ScanState, WorkspaceScanUpdatedEvent, WorkspaceStatus,
     WorkspaceStatusPrimitive, WorkspaceStatusRequest,
@@ -61,9 +61,12 @@ pub(super) fn init(directory: &TempDir) {
 /// Catalog without the service primitives that later tasks implement.
 pub(super) fn catalog() -> PrimitiveRegistry {
     let mut catalog = catalog_without_index();
-    catalog
-        .register(SearchQueryPrimitive::descriptor().clone())
-        .unwrap();
+    for descriptor in [
+        SearchQueryPrimitive::descriptor(),
+        SearchFindPrimitive::descriptor(),
+    ] {
+        catalog.register(descriptor.clone()).unwrap();
+    }
     catalog
 }
 

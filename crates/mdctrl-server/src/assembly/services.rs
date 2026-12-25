@@ -16,6 +16,7 @@ pub(super) const IMPLEMENTED: &[&str] = &[
     "document.outline",
     "document.view",
     "search.query",
+    "search.find",
     "index.status",
 ];
 

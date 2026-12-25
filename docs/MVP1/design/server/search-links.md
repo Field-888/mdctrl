@@ -208,7 +208,7 @@ pub(crate) struct PathTable {
     pub entries: Vec<PathEntry>,    // sorted by path bytes
 }
 
-pub(crate) fn find(
+pub(super) fn find(
     table: &PathTable,
     request: &SearchFindRequest,
     context: &QueryContext,
@@ -217,8 +217,8 @@ pub(crate) fn find(
 
 | 步骤 | 规则 |
 | --- | --- |
-| 解析 | 用 `nucleo-matcher` 的 `Pattern::new`，按空白分词，每个词都要匹配。`!`、`^`、`$` 按普通字符处理 |
-| 匹配 | 忽略大小写，字符按 Unicode 标量比较，使用面向路径的配置 |
+| 解析 | 按 Unicode 空白切分，每个词都要匹配，次序不限。每个词用 `nucleo-matcher` 的 `Atom::new` 建立，`!`、`^`、`$`、`\` 按普通字符处理。超过 256 个标量时返回 `protocol.limit_exceeded` |
+| 匹配 | 忽略大小写，字符按 Unicode 标量比较，不归一带重音的字母，使用面向路径的配置 |
 | 得分 | 整条路径的得分。全部词都能在文件名内匹配时，改用文件名得分并加固定加分 64 |
 | 过滤 | 先按 `path` 前缀筛选，再匹配 |
 | 排序 | 得分降序，路径字节序升序。`total` 为匹配总数 |
@@ -226,7 +226,7 @@ pub(crate) fn find(
 
 例如输入 `devplan` 时，`docs/devPlan.md` 的文件名完整匹配，排在仅由目录和文件名零散字符组成的匹配之前。加分值由[测试](testing.md#3-用例)中的固定排序用例校准。
 
-匹配在查询线程上线性执行，每 1024 条路径检查一次取消和截止时间。结果没有正文坐标，client 从头打开文档。标题只随结果返回，不参与匹配，因为协议把 `pattern` 定义为文件名或路径片段。
+匹配在查询线程上线性执行，每 1024 条路径检查一次取消和截止时间。取得路径表后即结束读事务，匹配期间不占用数据库连接。1 万条合成路径的热查询 p95 约 1.8 ms，2026-12-25 在 WSL2 的 Ubuntu 24.04 上以 release 配置测得，关闭了 LTO。结果没有正文坐标，client 从头打开文档。标题只随结果返回，不参与匹配，因为协议把 `pattern` 定义为文件名或路径片段。
 
 ## 5 链接图
 

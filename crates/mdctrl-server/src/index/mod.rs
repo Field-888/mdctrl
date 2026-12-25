@@ -5,6 +5,9 @@
 //! with SV-15 and SV-16.
 
 mod extract;
+mod find;
+#[cfg(test)]
+mod find_tests;
 mod frontmatter;
 mod gate;
 mod open;
@@ -56,7 +59,6 @@ pub(crate) struct IndexSnapshot<'a> {
     pub version: IndexVersion,
     pub weights: IndexWeights,
     /// Paths and titles of exactly this version.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by SV-12"))]
     pub paths: Arc<PathTable>,
 }
 
@@ -65,7 +67,6 @@ pub(crate) struct IndexSnapshot<'a> {
 pub(crate) struct PathTable {
     pub version: IndexVersion,
     /// Sorted by the bytes of the paths.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by SV-12"))]
     pub entries: Vec<PathEntry>,
 }
 

@@ -6,7 +6,8 @@ use std::time::Instant;
 use mdctrl_protocol::domain::document::{DocumentViewPrimitive, DocumentViewRequest};
 use mdctrl_protocol::domain::index::{self as index_domain, IndexState};
 use mdctrl_protocol::domain::search::{
-    SearchQueryPrimitive, SearchQueryReply, SearchQueryRequest, SearchSnippet,
+    SearchFindPrimitive, SearchFindReply, SearchFindRequest, SearchQueryPrimitive,
+    SearchQueryReply, SearchQueryRequest, SearchSnippet,
 };
 use mdctrl_protocol::domain::view::View;
 use mdctrl_protocol::domain::workspace::{WorkspaceStatusPrimitive, WorkspaceStatusRequest};
@@ -80,9 +81,32 @@ fn search(fixture: &mut Fixture, query: &str) -> SearchQueryReply {
     value::<SearchQueryPrimitive>(&fixture.ask::<SearchQueryPrimitive>(request(query)))
 }
 
+fn find_request(pattern: &str) -> SearchFindRequest {
+    let SearchQueryRequest { query, path, page } = request(pattern);
+    SearchFindRequest {
+        pattern: query,
+        path,
+        page,
+    }
+}
+
+fn find(fixture: &mut Fixture, pattern: &str) -> SearchFindReply {
+    value::<SearchFindPrimitive>(&fixture.ask::<SearchFindPrimitive>(find_request(pattern)))
+}
+
+/// Code of the error, which is the same for both searches.
 fn failure(fixture: &mut Fixture, request: SearchQueryRequest) -> String {
+    let find = SearchFindRequest {
+        pattern: request.query.clone(),
+        path: request.path.clone(),
+        page: request.page,
+    };
+    let found = fixture.ask::<SearchFindPrimitive>(find);
+    let found = result::<SearchFindPrimitive>(&found).unwrap_err();
     let reply = fixture.ask::<SearchQueryPrimitive>(request);
-    result::<SearchQueryPrimitive>(&reply).unwrap_err()
+    let code = result::<SearchQueryPrimitive>(&reply).unwrap_err();
+    assert_eq!(found, code);
+    code
 }
 
 /// State in the details of the error, and its hint.
@@ -115,6 +139,9 @@ fn searches_need_a_database_but_no_scan() {
     let (state, hint) = unavailable(&mut fixture);
     assert_eq!(state, "missing");
     assert!(hint.contains("mdctrl open"));
+    let reply = fixture.ask::<SearchFindPrimitive>(find_request("a"));
+    let error = result::<SearchFindPrimitive>(&reply).unwrap_err();
+    assert_eq!(error, "index.unavailable");
     pause.wait(&mut fixture);
     unavailable(&mut fixture);
     pause.release();
@@ -127,6 +154,34 @@ fn searches_need_a_database_but_no_scan() {
     let mut fixture = Fixture::start_indexed(fixture.stop(), Host::default());
     assert_eq!(status(&mut fixture).state, IndexState::Stale);
     assert_eq!(search(&mut fixture, "检索"), first);
+    let found = find(&mut fixture, "A.md");
+    assert_eq!((found.index_version.0, found.hits.len()), (1, 1));
+    fixture.stop();
+}
+
+/// Documents without a content are found by their paths, and the title comes with the path.
+#[test]
+fn documents_are_found_by_their_paths() {
+    let directory = workspace(&[
+        ("docs/devPlan.md", "# 开发计划"),
+        ("设计/检索.md", "正文"),
+        ("notes.txt", ""),
+    ]);
+    directory.write("bad-plan.md", [0xff]);
+    let mut fixture = indexed(directory);
+    let mut found = |pattern: &str| {
+        let hits = find(&mut fixture, pattern).hits.into_iter();
+        hits.map(|hit| (hit.path.to_string(), hit.title))
+            .collect::<Vec<_>>()
+    };
+    let title = Some("开发计划".to_owned());
+    let plan = ("docs/devPlan.md".to_owned(), title);
+    assert_eq!(found("devplan"), std::slice::from_ref(&plan));
+    // Titles are shown and not searched.
+    assert_eq!(found("计划"), []);
+    assert_eq!(found("设 检"), [("设计/检索.md".to_owned(), None)]);
+    assert_eq!(found("notes"), []);
+    assert_eq!(found("plan"), [("bad-plan.md".to_owned(), None), plan]);
     fixture.stop();
 }
 
@@ -168,6 +223,7 @@ fn requests_beyond_the_limits_are_refused() {
     let mut fixture = indexed(workspace(&[("docs/a.md", "检索")]));
     // Characters count, not bytes.
     assert!(search(&mut fixture, &"检".repeat(256)).hits.is_empty());
+    assert!(find(&mut fixture, &"检".repeat(256)).hits.is_empty());
     let long = request(&"检".repeat(257));
     assert_eq!(failure(&mut fixture, long), "protocol.limit_exceeded");
     let mut large = request("检索");
@@ -183,6 +239,10 @@ fn requests_beyond_the_limits_are_refused() {
     inside.path = Some("docs/".to_owned());
     let reply = fixture.ask::<SearchQueryPrimitive>(inside);
     assert_eq!(value::<SearchQueryPrimitive>(&reply).hits.len(), 1);
+    let mut inside = find_request("a");
+    inside.path = Some("docs/".to_owned());
+    let reply = fixture.ask::<SearchFindPrimitive>(inside);
+    assert_eq!(value::<SearchFindPrimitive>(&reply).hits.len(), 1);
     fixture.stop();
 }
 
@@ -211,10 +271,15 @@ fn pinyin_is_refused_with_a_warning() {
             assert_eq!(warnings(&reply), expected, "{setting} {query}");
             replies.push(value::<SearchQueryPrimitive>(&reply));
         }
+        let reply = fixture.ask::<SearchFindPrimitive>(find_request("md"));
+        assert_eq!(warnings(&reply), expected, "{setting}");
+        let paths = value::<SearchFindPrimitive>(&reply);
+        assert_eq!(paths.hits.len(), 2);
         let reply = fixture.ask::<WorkspaceStatusPrimitive>(WorkspaceStatusRequest {});
         assert_eq!(warnings(&reply), expected, "{setting}");
         assert_eq!(replies[1].hits.len(), 1);
         // Matches, order and version are the same.
+        let replies = (replies, paths);
         assert_eq!(*first.get_or_insert_with(|| replies.clone()), replies);
         directory = fixture.stop();
     }
