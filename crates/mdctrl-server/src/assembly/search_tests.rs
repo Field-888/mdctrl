@@ -363,7 +363,7 @@ fn compare(view: &View, snippet: &SearchSnippet) -> Verdict {
     }
 }
 
-/// S-19 with hits. Links follow with SV-13.
+/// S-19 with hits.
 #[test]
 fn a_client_notices_that_a_position_is_out_of_date() {
     let cases = [

@@ -397,6 +397,33 @@ fn new_documents_of_one_batch_can_refer_to_each_other() {
     assert_eq!(missing(&graph.edges(), &with_gap), expected);
 }
 
+/// Other rules can lead to other anchors, so the old ones prove nothing until the document is read
+/// again.
+#[test]
+fn anchors_of_other_rules_are_no_evidence() {
+    let mut graph = Graph::linked();
+    let sql = "UPDATE documents SET fingerprint = NULL, stale = 1 WHERE path = 'b.md'";
+    graph.connection.execute(sql, []).unwrap();
+    let text = "[1](b.md#第一节) [2](b.md#没有)";
+    graph.apply(vec![("new.md", write(text))], &[]);
+    let found = |graph: &Graph| {
+        let edges = graph.edges().into_iter();
+        let edges = edges.filter(|edge| edge.starts_with("new.md"));
+        edges.collect::<Vec<_>>()
+    };
+    let expected = [
+        "new.md 0 Document b.md 第一节 -",
+        "new.md 1 Document b.md 没有 -",
+    ];
+    assert_eq!(found(&graph), expected);
+    graph.apply(vec![("b.md", write(source_of("b.md")))], &[]);
+    let expected = [
+        "new.md 0 Document b.md 第一节 1",
+        "new.md 1 Unresolved b.md 没有 0",
+    ];
+    assert_eq!(found(&graph), expected);
+}
+
 /// S-16.
 #[test]
 fn links_to_other_files_follow_the_hints() {

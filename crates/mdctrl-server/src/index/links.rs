@@ -113,11 +113,11 @@ impl TargetEvidence for Evidence<'_> {
     fn has_anchor(&self, path: &DocumentPath, anchor: &AnchorId) -> Option<bool> {
         let anchor: &str = anchor.as_ref();
         let answer = || {
-            // Without a source the anchors of the document are not known.
+            // Without a fingerprint the document has no content, or one that other rules have read.
             let mut statement = self.connection.prepare_cached(
                 "SELECT EXISTS (SELECT 1 FROM anchors AS a
                                 WHERE a.doc_id = d.doc_id AND a.anchor = ?2)
-                 FROM documents AS d WHERE d.path = ?1 AND d.source IS NOT NULL",
+                 FROM documents AS d WHERE d.path = ?1 AND d.fingerprint IS NOT NULL",
             )?;
             let found = statement.query_row([path.as_str(), anchor], |row| row.get(0));
             found.optional()

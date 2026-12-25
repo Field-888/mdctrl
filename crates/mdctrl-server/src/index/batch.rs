@@ -21,7 +21,7 @@ pub(super) enum Change {
 /// What the links to a document depend on.
 struct Before {
     id: i64,
-    /// `None` without a content.
+    /// `None` when they are not known, because there is no content or other rules have read it.
     anchors: Option<BTreeSet<String>>,
 }
 
@@ -82,12 +82,12 @@ fn anchors(texts: &ExtractedDocument) -> BTreeSet<String> {
 }
 
 fn read(connection: &Connection, path: &DocumentPath) -> rusqlite::Result<Option<Before>> {
-    let sql = "SELECT doc_id, source IS NOT NULL FROM documents WHERE path = ?1";
+    let sql = "SELECT doc_id, fingerprint IS NOT NULL FROM documents WHERE path = ?1";
     let mut statement = connection.prepare_cached(sql)?;
     let found = statement.query_row([path.as_str()], |row| {
         Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
     });
-    let Some((id, has_content)) = found.optional()? else {
+    let Some((id, is_known)) = found.optional()? else {
         return Ok(None);
     };
     let mut statement =
@@ -96,6 +96,6 @@ fn read(connection: &Connection, path: &DocumentPath) -> rusqlite::Result<Option
     let anchors: BTreeSet<String> = anchors.collect::<Result<_, _>>()?;
     Ok(Some(Before {
         id,
-        anchors: has_content.then_some(anchors),
+        anchors: is_known.then_some(anchors),
     }))
 }

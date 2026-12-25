@@ -23,7 +23,7 @@ use crate::workspace::{
 pub(crate) struct LinkContext {
     pub snapshot: WorkspaceSnapshot,
     pub workspace: Arc<WorkspaceHandle>,
-    /// Knows the anchors of documents whose models are not loaded. Missing in inspection.
+    /// Knows the anchors of documents whose models are not loaded. A server can be without one.
     pub index: Option<IndexHandle>,
 }
 
@@ -43,7 +43,7 @@ struct Evidence<'a> {
 
 impl Evidence<'_> {
     /// Asks the index, unless that would mean to wait. It may have an older content.
-    fn is_indexed(
+    fn ask_index(
         &self,
         path: &DocumentPath,
         fingerprint: &DocumentFingerprint,
@@ -84,7 +84,7 @@ impl TargetEvidence for Evidence<'_> {
         let version = published.document.version()?;
         match self.models.get(&model_key(&version.fingerprint)) {
             Some(model) => Some(contains(&model)),
-            None => self.is_indexed(path, &version.fingerprint, anchor),
+            None => self.ask_index(path, &version.fingerprint, anchor),
         }
     }
 }
