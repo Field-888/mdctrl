@@ -36,7 +36,7 @@ mod tests;
 use crate::dispatch::CommandBody;
 
 pub(crate) use anchor::Anchor;
-pub(crate) use catalog::{Catalog, Listing, PublishedDocument, WorkspaceSnapshot};
+pub(crate) use catalog::{Catalog, Listing, PublishedDocument, ScanProgress, WorkspaceSnapshot};
 pub(crate) use changes::{ChangeError, Changes};
 pub(crate) use config::ConfigStore;
 pub(crate) use fs::{Fs, FsKind, probe};
@@ -50,9 +50,9 @@ pub(crate) use path::WorkspaceHandle;
 pub(crate) use read::{SourceBytes, UnreadableReason};
 pub(crate) use server_file::{ServerFile, ServerState};
 pub(crate) use service::{SharedState, handle, service, start};
-pub(crate) use state::Demand;
 #[cfg(test)]
 pub(crate) use state::WorkspaceState;
+pub(crate) use state::{Demand, ScanCompleted};
 
 /// Compares the whole workspace with the published state again.
 pub(crate) struct Reconcile;

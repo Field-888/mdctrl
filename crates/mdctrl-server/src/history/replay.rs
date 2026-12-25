@@ -14,8 +14,8 @@ use mdctrl_protocol::{
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use super::ids::NextIds;
-use super::open::is_invalid_value;
 use super::schema::Named;
+use crate::util::sqlite::is_invalid_value;
 
 /// Appends to the node of the change before, whatever the times are.
 const SAME_NODE: SeriesPolicy = SeriesPolicy {

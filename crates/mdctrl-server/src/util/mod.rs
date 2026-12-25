@@ -4,6 +4,7 @@ mod atomic;
 mod clock;
 mod hash;
 mod ids;
+pub(crate) mod sqlite;
 #[cfg(test)]
 pub(crate) mod testing;
 

@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use mdctrl_core::{Bus, ErrorReport};
+use mdctrl_core::Bus;
 use mdctrl_protocol::domain::document::{
     self as document_domain, DocumentChangedEvent, DocumentLifecycleState, DocumentListPrimitive,
     DocumentListReply, DocumentListRequest, DocumentMetadata, DocumentMetadataPrimitive,
@@ -16,7 +16,7 @@ use mdctrl_protocol::domain::document::{
     DocumentState, DocumentSummary, DocumentViewPrimitive,
 };
 use mdctrl_protocol::domain::history::{self as history_domain, HistoryChangedEvent};
-use mdctrl_protocol::domain::index::IndexStatusPrimitive;
+use mdctrl_protocol::domain::index::{self as index_domain, IndexStatusPrimitive};
 use mdctrl_protocol::domain::workspace::{
     self as workspace_domain, ScanState, WorkspaceScanUpdatedEvent, WorkspaceStatus,
     WorkspaceStatusPrimitive, WorkspaceStatusRequest,
@@ -26,7 +26,7 @@ use mdctrl_protocol::{
     Reply, Value, WireRequest, codec, runtime,
 };
 
-use super::catalog::{ServiceSpec, build_catalog, register_services};
+use super::catalog::{build_catalog, register_services};
 use super::options::{InitOptions, ServerOptions, StartupMode};
 use super::runtime::{QueryJob, Runtime, RuntimeState, ServiceLinks};
 use super::services::{IMPLEMENTED, build_services};
@@ -34,19 +34,18 @@ use super::start::{LIMITS, ServiceContext, start_with};
 use super::subscriptions::{EventOutlet, FollowUpQueue, PathSignals, TimerQueue};
 use super::threads::{Threads, WorkerPool};
 use crate::dispatch::testing::{Recorder, TestCore, context, wire_request};
-use crate::dispatch::{
-    CoreMessage, DispatchContext, ServerCore, ServerEvent, WorkerMessage, internal,
-};
+use crate::dispatch::{CoreMessage, DispatchContext, ServerCore, ServerEvent, WorkerMessage};
 use crate::history::HistoryPlace;
+use crate::index::{IndexAccess, IndexHandle, IndexPlace};
 use crate::logging::Log;
 use crate::model::parse_document;
 use crate::util::testing::TempDir;
-use crate::util::{Clock, ManualClock, to_timestamp};
+use crate::util::{Clock, IdSource, ManualClock, to_timestamp};
 use crate::workspace::testing::{Access, Fs, HookedFs, RealFs, isolated};
 use crate::workspace::{
     Host, Reconcile, SharedState, WorkspaceLock, WorkspaceState, initialize, open,
 };
-use crate::{document, history, workspace};
+use crate::{document, history, index, workspace};
 
 const WINDOW: Duration = Duration::from_millis(250);
 
@@ -67,6 +66,7 @@ pub(super) fn catalog() -> PrimitiveRegistry {
         DocumentMetadataPrimitive::descriptor(),
         DocumentOutlinePrimitive::descriptor(),
         DocumentViewPrimitive::descriptor(),
+        IndexStatusPrimitive::descriptor(),
     ];
     for descriptor in runtime::descriptors().iter().copied().chain(finished) {
         catalog.register(descriptor.clone()).unwrap();
@@ -117,6 +117,8 @@ pub(super) struct Fixture {
     pub(super) events: Recorder<ServerEvent>,
     threads: Threads,
     lock: WorkspaceLock,
+    /// Missing without an index thread.
+    pub(super) index: Option<IndexHandle>,
 }
 
 impl Fixture {
@@ -133,8 +135,22 @@ impl Fixture {
         Self::start_with(directory, host)
     }
 
-    /// Starts with this file system and parser.
+    /// Starts with this file system and parser. The index is only looked at, so that nothing but
+    /// the test asks for documents.
     pub(super) fn start_with(directory: TempDir, host: Host) -> Self {
+        Self::start_index(directory, host, IndexPlace::inspect)
+    }
+
+    /// Starts with an index that is kept up to date.
+    pub(super) fn start_indexed(directory: TempDir, host: Host) -> Self {
+        Self::start_index(directory, host, IndexPlace::open)
+    }
+
+    fn start_index(
+        directory: TempDir,
+        host: Host,
+        open_index: impl FnOnce(IndexPlace) -> IndexAccess,
+    ) -> Self {
         let now = to_timestamp(SystemTime::now()).unix_millis().unwrap();
         let clock = Arc::new(ManualClock::new(now));
         let host = Host {
@@ -157,9 +173,16 @@ impl Fixture {
         links.events.attach(Box::new(events.clone()));
         let place = HistoryPlace::new(&host, &opened.anchor, opened.workspace.id());
         let database = place.open().unwrap();
+        let index = open_index(IndexPlace::new(
+            &host,
+            &opened.anchor,
+            &opened.config.active().effective.index,
+        ));
         let mut context = ServiceContext {
             mode: StartupMode::Full,
             history: Some((place, database)),
+            index: Some(index),
+            ids: Arc::new(IdSource::default()),
             lock: opened.server_file.lock_info(),
             host,
             workspace: opened.workspace,
@@ -171,10 +194,13 @@ impl Fixture {
             inbox: core.worker_inbox(),
         };
         let state = workspace::start(&mut context).unwrap();
+        let index = index::start(&mut context, &state).unwrap();
+        let handle = index.handle.clone();
         let services = vec![
             workspace::service(&context, &state),
             document::service(&context, &state, &LIMITS),
             history::service(&context, &state),
+            index::service(index),
         ];
         let mut bus = Bus::default();
         let routes = register_services(&mut bus, services, &catalog).unwrap();
@@ -201,17 +227,37 @@ impl Fixture {
             events,
             threads,
             lock,
+            index: handle,
         }
     }
 
     /// Ends the server like a shutdown does and returns the workspace.
     pub(super) fn stop(self) -> TempDir {
         // The last clones of the services go first.
-        drop((self.state, self.runtime, self.inbox));
+        drop((self.state, self.runtime, self.inbox, self.index));
         let outcome = self.threads.wait(Instant::now() + Duration::from_secs(20));
         assert!(outcome.stuck.is_empty() && outcome.panicked.is_empty());
         drop(self.lock);
         self.directory
+    }
+
+    /// Handles messages until the index is built or could not be, and returns this event.
+    pub(super) fn finish_index(&mut self) -> ServerEvent {
+        loop {
+            let topics = [index_domain::topics::UPDATED, index_domain::topics::FAILED];
+            let mut events = self.events.take().into_iter();
+            if let Some(event) = events.find(|event| topics.contains(&event.topic)) {
+                return event;
+            }
+            let message = self.inbox.recv_timeout(Duration::from_secs(20)).unwrap();
+            self.runtime.handle(message);
+            self.runtime.advance();
+        }
+    }
+
+    /// Runs what is due.
+    pub(super) fn advance(&mut self) {
+        self.runtime.advance();
     }
 
     /// Returns whether nothing was sent since the last call.
@@ -376,7 +422,7 @@ impl Fixture {
         self.list_page(None, page(0, 1000))
     }
 
-    fn names(&mut self) -> Vec<String> {
+    pub(super) fn names(&mut self) -> Vec<String> {
         names(&self.list())
     }
 
@@ -1653,18 +1699,6 @@ impl Prepared {
     }
 }
 
-/// The index service is a stand-in, because its task comes later.
-pub(super) fn with_index(context: ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> {
-    let mut services = build_services(context)?;
-    services.push(
-        ServiceSpec::new("index", |scope| {
-            scope.query::<IndexStatusPrimitive>(|_| Err(internal("not part of this test")))
-        })
-        .query::<IndexStatusPrimitive>(),
-    );
-    Ok(services)
-}
-
 fn request<P: Primitive>(core: &ServerCore, payload: P::Request) -> Reply<Value> {
     let replies = Recorder::default();
     let sink = Box::new(replies.clone());
@@ -1770,7 +1804,8 @@ fn an_inspection_counts_documents_and_changes_nothing() {
     let before = contents(root);
     let options = prepared.options(StartupMode::Inspect);
     let catalog = build_catalog(StartupMode::Inspect).unwrap();
-    let (mut handle, _client) = start_with(&prepared.host, &options, catalog, with_index).unwrap();
+    let (mut handle, _client) =
+        start_with(&prepared.host, &options, catalog, build_services).unwrap();
     let core = handle.running_mut().unwrap().core.clone();
     let summary = || {
         let reply = request::<WorkspaceStatusPrimitive>(&core, WorkspaceStatusRequest {});
@@ -1809,7 +1844,7 @@ fn an_inspection_never_initializes() {
             fs: isolated(directory.path()),
             ..Host::default()
         };
-        let started = start_with(&host, &options, catalog, with_index);
+        let started = start_with(&host, &options, catalog, build_services);
         let code = started.err().unwrap().primary().code().to_string();
         let expected = match marker {
             Some(_) => "workspace.not_initialized",

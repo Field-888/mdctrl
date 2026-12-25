@@ -395,33 +395,6 @@ fn triggers_of_the_file_do_not_run() {
     assert_eq!(place.dump()["changes"].len(), 2);
 }
 
-#[test]
-fn mounts_without_shared_memory_are_recognized() {
-    let mounts = "\
-/dev/sdc / ext4 rw 0 0
-drives /mnt/e 9p rw 0 0
-/dev/sdd /mnt/e/local ext4 rw 0 0
-server:/x /net/my\\040files nfs4 rw 0 0
-none /mnt/wsl tmpfs rw 0 0
-sshfs /ssh fuse.sshfs rw 0 0
-/dev/sde /over ext4 rw 0 0
-//s/x /over cifs rw 0 0
-";
-    for (path, expected) in [
-        ("/home/x", false),
-        ("/mnt/e/work", true),
-        ("/mnt/e", true),
-        ("/mnt/east", false),
-        ("/mnt/e/local/x", false),
-        ("/net/my files/x", true),
-        ("/ssh/x", true),
-        ("/over/x", true),
-    ] {
-        assert_eq!(is_remote(mounts, Path::new(path)), expected, "{path}");
-    }
-    assert!(!is_remote("", Path::new("/x")));
-}
-
 /// A database that was used on a local disk is opened where shared memory does not work.
 #[test]
 fn a_write_ahead_log_is_ended_without_shared_memory() {

@@ -12,6 +12,7 @@ use mdctrl_protocol::{DocumentFingerprint, Timestamp};
 use mdctrl_render::DocModel;
 
 use super::pool::ParsedDocument;
+use super::request::ModelRequest;
 use crate::assembly::Priority;
 use crate::history::InputSeq;
 use crate::workspace::{PublishedDocument, SourceBytes, UnreadableReason};
@@ -122,6 +123,8 @@ pub(crate) struct PathSlot {
     committing: Option<Committing>,
     /// A request waits for the document.
     is_wanted: bool,
+    /// The index waits for the model of the published content.
+    request: Option<ModelRequest>,
     /// The document left the workspace while history was working on it.
     is_forgotten: bool,
 }
@@ -158,6 +161,24 @@ impl PathSlot {
         self.is_wanted
     }
 
+    /// Notes that the index waits for the model. An earlier request is given up.
+    pub(crate) fn request(&mut self, request: ModelRequest) {
+        self.request = Some(request);
+    }
+
+    pub(crate) fn requested(&self) -> Option<&DocumentFingerprint> {
+        self.request.as_ref().map(|request| &request.fingerprint)
+    }
+
+    pub(crate) fn take_request(&mut self) -> Option<ModelRequest> {
+        self.request.take()
+    }
+
+    /// Returns whether somebody needs the model of the document.
+    fn needs_model(&self) -> bool {
+        self.is_wanted || self.request.is_some()
+    }
+
     pub(crate) fn priority(&self) -> Priority {
         if self.is_wanted {
             Priority::Interactive
@@ -183,7 +204,7 @@ impl PathSlot {
 
     /// Returns whether nothing is left that needs the slot.
     pub(crate) fn is_empty(&self) -> bool {
-        self.is_stable() && self.running.is_none() && !self.is_reading() && !self.is_wanted
+        self.is_stable() && self.running.is_none() && !self.is_reading() && !self.needs_model()
     }
 
     /// Returns whether no other part of the server works on the document.
@@ -240,13 +261,13 @@ impl PathSlot {
         let is_last_readable = base.is_some_and(|base| base.has_content(&content.fingerprint));
         let is_unchanged = is_last_readable && state == Some(DocumentState::Present);
         // A scan that sees the same content again is no use of the model.
-        let model = if is_unchanged && !self.is_wanted {
+        let model = if is_unchanged && !self.needs_model() {
             None
         } else {
             load(&content.fingerprint)
         };
         // The model of an observation in progress is at hand until it is published.
-        let is_model_missing = self.is_wanted
+        let is_model_missing = self.needs_model()
             && model.is_none()
             && self.committing.is_none()
             && base.is_some_and(|base| base.parse.is_ok());

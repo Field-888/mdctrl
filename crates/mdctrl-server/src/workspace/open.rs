@@ -28,14 +28,15 @@ use super::root::{
 use super::server_file::{self, ServerFile, ServerState};
 use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::history::StepHook;
+use crate::index::IndexHook;
 use crate::logging::Log;
 use crate::model::{Parse, parse_document};
 use crate::util::{Clock, SystemClock};
 
 const HISTORY_DIR: &str = ".mdctrl/history";
 
-/// Access to everything outside the process, the parser and the check before every step of
-/// history. Replaced in tests.
+/// Access to everything outside the process, the parser and the checks before every step of history
+/// and of the index. Replaced in tests.
 #[derive(Clone)]
 pub(crate) struct Host {
     pub fs: Arc<dyn Fs>,
@@ -44,6 +45,7 @@ pub(crate) struct Host {
     pub log: Log,
     pub parse: Parse,
     pub history_hook: StepHook,
+    pub index_hook: IndexHook,
 }
 
 impl Default for Host {
@@ -55,6 +57,7 @@ impl Default for Host {
             log: Log::default(),
             parse: Arc::new(parse_document),
             history_hook: Arc::new(|_| Ok(())),
+            index_hook: Arc::new(|_| Ok(())),
         }
     }
 }

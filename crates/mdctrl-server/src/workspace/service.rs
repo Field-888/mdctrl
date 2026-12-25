@@ -18,7 +18,7 @@ use super::state::{
 };
 use crate::assembly::{RegistrationScope, ServiceContext, ServiceSpec};
 use crate::dispatch::{Answer, CommandBody, QueryOutput, redact_key_path};
-use crate::model::ParseDone;
+use crate::model::{ModelRequest, ParseDone};
 
 /// Workspace state shared by the services on the dispatcher thread.
 pub(crate) type SharedState = Rc<RefCell<WorkspaceState>>;
@@ -72,6 +72,9 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
         handle(scope, &state, |state, demand: Demand| {
             state.demand(&demand.path);
         })?;
+        handle(scope, &state, |state, request: ModelRequest| {
+            state.request_model(request);
+        })?;
         handle(scope, &state, |state, _: RetryReads| state.retry_reads())?;
         handle(scope, &state, |state, _: PublishLate| state.publish_late())?;
         handle(scope, &state, |state, _: CompareHistory| {
@@ -97,6 +100,9 @@ pub(crate) fn handle<T: CommandBody>(
         action(&mut state, command);
         for changed in state.take_changed() {
             publisher.publish(changed);
+        }
+        if let Some(completed) = state.take_completed() {
+            publisher.publish(completed);
         }
         Ok(())
     })

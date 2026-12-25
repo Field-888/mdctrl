@@ -1,0 +1,186 @@
+//! Connections of the readers.
+//!
+//! A reader borrows a connection for one read transaction. It sees the table of paths that belongs
+//! to the version in the database, although both are published one after the other.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use mdctrl_core::ErrorReport;
+use rusqlite::{Connection, TransactionBehavior};
+
+use super::schema::{decode_weights, meta, read_meta};
+use super::{IndexSnapshot, PathTable};
+use crate::dispatch::{QueryContext, internal};
+use crate::util::sqlite::describe;
+
+/// How long a reader sleeps before it looks at its deadline again.
+const PAUSE: Duration = Duration::from_millis(20);
+/// Steps of the database engine between two looks at the deadline, much less than a millisecond.
+const STEPS: i32 = 1_000;
+
+#[derive(Default)]
+struct Inner {
+    /// Connections that nobody uses.
+    idle: Vec<Connection>,
+    readers: usize,
+    /// Missing as long as there is no database to read.
+    paths: Option<Arc<PathTable>>,
+}
+
+#[derive(Default)]
+pub(super) struct Gate {
+    inner: Mutex<Inner>,
+    changed: Condvar,
+}
+
+/// Borrowed connection. Goes back when it is dropped, also after a panic.
+struct Reader<'a> {
+    gate: &'a Gate,
+    connection: Option<Connection>,
+    paths: Arc<PathTable>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.gate.inner();
+        inner.readers -= 1;
+        // After the gate was closed, the connection ends here.
+        if inner.paths.is_some() {
+            inner.idle.extend(self.connection.take());
+        }
+        drop(inner);
+        self.gate.changed.notify_all();
+    }
+}
+
+impl Gate {
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        // Every change is complete before anything can panic.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets readers in. There must be at least one connection.
+    pub(super) fn open(&self, connections: Vec<Connection>, paths: Arc<PathTable>) {
+        let mut inner = self.inner();
+        inner.idle = connections;
+        inner.paths = Some(paths);
+        drop(inner);
+        self.changed.notify_all();
+    }
+
+    /// Replaces the table of paths after a transaction was committed.
+    #[cfg(test)]
+    pub(super) fn publish(&self, paths: Arc<PathTable>) {
+        self.inner().paths = Some(paths);
+        self.changed.notify_all();
+    }
+
+    /// Lets nobody in any more and waits for the readers, at most for `limit`.
+    pub(super) fn close(&self, limit: Duration) {
+        let mut inner = self.inner();
+        inner.paths = None;
+        inner.idle.clear();
+        let waited = self
+            .changed
+            .wait_timeout_while(inner, limit, |inner| inner.readers > 0);
+        drop(waited);
+    }
+
+    /// Runs `read` on a snapshot, or returns `None` when there is no database.
+    pub(super) fn read<T>(
+        &self,
+        context: &QueryContext,
+        read: impl FnOnce(&IndexSnapshot<'_>) -> Result<T, ErrorReport>,
+    ) -> Result<Option<T>, ErrorReport> {
+        let mut read = Some(read);
+        loop {
+            context.check()?;
+            let Some(mut reader) = self.borrow(context)? else {
+                return Ok(None);
+            };
+            let paths = Arc::clone(&reader.paths);
+            let Some(connection) = &mut reader.connection else {
+                return Ok(None);
+            };
+            let (clock, cancel) = (Arc::clone(&context.clock), context.cancel.clone());
+            let deadline = context.deadline;
+            let is_late = move || cancel.is_cancelled() || clock.instant() >= deadline;
+            connection
+                .progress_handler(STEPS, Some(is_late))
+                .map_err(failed)?;
+            let result = snapshot(connection, paths).and_then(|snapshot| {
+                let Some(snapshot) = snapshot else {
+                    return Ok(None);
+                };
+                // Taken only here, and this ends the loop.
+                read.take().map(|read| read(&snapshot)).transpose()
+            });
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .map_err(failed)?;
+            match result {
+                Ok(Some(value)) => return Ok(Some(value)),
+                // Another version was committed and is about to be published.
+                Ok(None) => drop(reader),
+                Err(report) => {
+                    // An interrupted statement fails like any other.
+                    context.check()?;
+                    return Err(report);
+                }
+            }
+            let waited = self.changed.wait_timeout(self.inner(), PAUSE);
+            drop(waited);
+        }
+    }
+
+    /// Takes a connection and the table that was published last.
+    fn borrow(&self, context: &QueryContext) -> Result<Option<Reader<'_>>, ErrorReport> {
+        let mut inner = self.inner();
+        loop {
+            let Some(paths) = inner.paths.clone() else {
+                return Ok(None);
+            };
+            if let Some(connection) = inner.idle.pop() {
+                inner.readers += 1;
+                return Ok(Some(Reader {
+                    gate: self,
+                    connection: Some(connection),
+                    paths,
+                }));
+            }
+            let waited = self.changed.wait_timeout(inner, PAUSE);
+            inner = waited.unwrap_or_else(PoisonError::into_inner).0;
+            context.check()?;
+        }
+    }
+}
+
+/// Starts a read transaction. `None` when the database has another version than the table.
+fn snapshot(
+    connection: &mut Connection,
+    paths: Arc<PathTable>,
+) -> Result<Option<IndexSnapshot<'_>>, ErrorReport> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(failed)?;
+    // The first statement decides which version the transaction sees.
+    let version = read_meta(&transaction, meta::INDEX_VERSION).map_err(failed)?;
+    if version != Some(paths.version.0.to_string()) {
+        return Ok(None);
+    }
+    let weights = read_meta(&transaction, meta::WEIGHTS).map_err(failed)?;
+    let weights = weights.and_then(|text| decode_weights(&text));
+    let weights = weights.ok_or_else(|| internal("the index has no weights"))?;
+    Ok(Some(IndexSnapshot {
+        transaction,
+        version: paths.version,
+        weights,
+        paths,
+    }))
+}
+
+/// Error of a statement, without paths and values.
+pub(super) fn failed(error: rusqlite::Error) -> ErrorReport {
+    internal(format!("cannot read the index: {}", describe(&error)))
+}

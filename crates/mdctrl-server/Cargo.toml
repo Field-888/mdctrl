@@ -10,6 +10,7 @@ mdctrl-core = { workspace = true }
 mdctrl-render = { workspace = true }
 mdctrl-protocol = { workspace = true }
 ignore = { workspace = true }
+libsimple = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

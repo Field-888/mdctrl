@@ -5,6 +5,7 @@
 //! dispatcher tests, the second part the real workspace and document services.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,10 +37,9 @@ use super::services::build_services;
 use super::shutdown::ServerHandle;
 use super::start::{ServiceContext, start_with};
 use super::tests::{Probe, Server, Started, all_services, empty_list, error_code};
-use super::workspace_tests::{
-    Gate, Prepared, catalog, contents, gated, names, wait_until, with_index,
-};
+use super::workspace_tests::{Gate, Prepared, catalog, contents, gated, names, wait_until};
 use crate::dispatch::{CommandBody, InternalCommand, WorkerMessage, report_to_error_info};
+use crate::index::IndexStep;
 use crate::transport::{ClientError, EmbeddedClient, ServerMessage};
 use crate::util::testing::{TestChild, child_task};
 use crate::workspace::Host;
@@ -910,27 +910,95 @@ fn a_client_reads_the_list_page_by_page() {
     handle.shutdown().unwrap();
 }
 
-/// A-17 without the index, which comes with SV-10. Also the first half of A-18.
+/// The index belongs to the server, not to the client that is connected while it is built.
+#[test]
+fn a_closed_client_does_not_stop_the_index() {
+    for is_dropped in [false, true] {
+        let gate = Arc::new(Gate::default());
+        gate.set(Some("mdctrl-index"));
+        let mut prepared = Prepared::new(Arc::new(RealFs));
+        let shared = Arc::clone(&gate);
+        prepared.host.index_hook = Arc::new(move |step| {
+            if step == IndexStep::Create {
+                shared.pass();
+            }
+            Ok(())
+        });
+        let options = prepared.options(StartupMode::Full);
+        let started = start_with(&prepared.host, &options, catalog(), build_services);
+        let (handle, mut client, _) = connect(started);
+        wait_for_scan(&mut client);
+        let status = ask::<IndexStatusPrimitive>(&mut client, IndexStatusRequest {});
+        assert!(status.into_data().unwrap().task.is_some());
+        if is_dropped {
+            drop(client);
+        } else {
+            client.close().unwrap();
+        }
+        let database = prepared.directory.path().join(".mdctrl/cache/index.db");
+        assert!(!database.exists());
+        gate.set(None);
+        wait_until(|| database.exists());
+        handle.shutdown().unwrap();
+
+        // The next server shows what was built without the client.
+        let options = prepared.options(StartupMode::Inspect);
+        let catalog = build_catalog(StartupMode::Inspect).unwrap();
+        let started = start_with(&prepared.host, &options, catalog, build_services);
+        let (handle, mut client, _) = connect(started);
+        let status = ask::<IndexStatusPrimitive>(&mut client, IndexStatusRequest {});
+        assert_eq!(status.into_data().unwrap().documents, 2);
+        client.close().unwrap();
+        handle.shutdown().unwrap();
+    }
+}
+
+/// A-17 and the first half of A-18.
 #[test]
 fn an_inspection_keeps_every_state_as_it_is() {
-    // Only names and bytes matter, because nothing may open these files.
-    let states: [&[&str]; 4] = [
-        &[],
-        &["cache/index.db"],
-        &["cache/index.switch.json", "cache/tmp/index-1.db"],
-        &["history.db", "history.db-wal"],
+    let states: [(&[&str], IndexState); 5] = [
+        (&[], IndexState::Missing),
+        (&["cache/index.db"], IndexState::Error),
+        (
+            &["cache/index.switch.json", "cache/tmp/index-1.db"],
+            IndexState::Missing,
+        ),
+        // Nothing may open these files.
+        (&["history.db", "history.db-wal"], IndexState::Missing),
+        (&["history/lagged"], IndexState::Stale),
     ];
-    for state in states {
+    for (files, expected) in states {
         let prepared = Prepared::new(Arc::new(RealFs));
-        for name in state {
+        if expected == IndexState::Stale {
+            let options = prepared.options(StartupMode::Full);
+            let started = start_with(&prepared.host, &options, catalog(), build_services);
+            let (handle, mut client, _) = connect(started);
+            wait_until(|| {
+                let reply = ask::<IndexStatusPrimitive>(&mut client, IndexStatusRequest {});
+                reply.into_data().unwrap().state == IndexState::Ready
+            });
+            client.close().unwrap();
+            handle.shutdown().unwrap();
+        }
+        for name in files {
             let name = format!(".mdctrl/{name}");
             prepared.directory.write(&name, "damaged");
         }
         let root = prepared.directory.path();
-        let before = contents(root);
+        // SQLite may leave these after reading.
+        let is_kept = |path: &Path| {
+            let name = path.to_string_lossy();
+            !name.ends_with("index.db-shm") && !name.ends_with("index.db-wal")
+        };
+        let kept = || {
+            let mut found = contents(root);
+            found.retain(|path, _| is_kept(path));
+            found
+        };
+        let before = kept();
         let options = prepared.options(StartupMode::Inspect);
         let catalog = build_catalog(StartupMode::Inspect).unwrap();
-        let started = start_with(&prepared.host, &options, catalog, with_index);
+        let started = start_with(&prepared.host, &options, catalog, build_services);
         let (handle, mut client, welcome) = connect(started);
         assert_eq!(welcome.primitives.len(), 11);
         wait_for_scan(&mut client);
@@ -939,6 +1007,16 @@ fn an_inspection_keeps_every_state_as_it_is() {
         assert_eq!(status.state, WorkspaceState::Ready);
         assert_eq!(status.scan_summary.documents, 2);
         assert_eq!(status.lock.unwrap().pid, std::process::id());
+        let reply = ask::<IndexStatusPrimitive>(&mut client, IndexStatusRequest {});
+        let index = reply.into_data().unwrap();
+        assert_eq!((index.state, index.task), (expected, None), "{files:?}");
+        let is_readable = expected == IndexState::Stale;
+        let documents = if is_readable { 2 } else { 0 };
+        assert_eq!(
+            (index.index_version.0, index.documents),
+            (u64::from(is_readable), documents)
+        );
+        assert_eq!(index.last_error.is_some(), expected == IndexState::Error);
 
         request_everything(&mut client);
         let mut unsupported = 0;
@@ -950,17 +1028,12 @@ fn an_inspection_keeps_every_state_as_it_is() {
         assert_eq!(unsupported, 10);
         client.close().unwrap();
         handle.shutdown().unwrap();
-        assert_eq!(contents(root), before, "{state:?}");
+        assert_eq!(kept(), before, "{files:?}");
     }
 }
 
-/// The corpus that later tasks search. Ignored instead of passing unnoticed where the commit is
-/// missing, as in the shallow clone of the CI.
-#[test]
-#[ignore = "needs a clone that has the commit ef59ab8"]
-fn the_fixed_corpus_is_listed_completely() {
-    let prepared = Prepared::new(Arc::new(RealFs));
-    let root = prepared.directory.path();
+/// Writes the fixed corpus into a workspace and removes the documents of [`Prepared`].
+pub(super) fn export_corpus(root: &Path) {
     for name in ["a.md", "b.md"] {
         std::fs::remove_file(root.join(name)).unwrap();
     }
@@ -978,6 +1051,15 @@ fn the_fixed_corpus_is_listed_completely() {
         .args(["-xf", "corpus.tar"])
         .status();
     assert!(unpacked.unwrap().success());
+}
+
+/// The corpus that later tasks search. Ignored instead of passing unnoticed where the commit is
+/// missing, as in the shallow clone of the CI.
+#[test]
+#[ignore = "needs a clone that has the commit ef59ab8"]
+fn the_fixed_corpus_is_listed_completely() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    export_corpus(prepared.directory.path());
     let options = prepared.options(StartupMode::Full);
     let began = Instant::now();
     let started = start_with(&prepared.host, &options, catalog(), build_services);

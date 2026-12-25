@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08 已实现。监听提示的防抖尚无调用方。下一项是 SV-10，实现索引建库与抽取 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08 与 SV-10 已实现。监听提示的防抖尚无调用方。下一项是 SV-11，实现中文全文检索 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -36,7 +36,7 @@
 | FC-03、FC-04、FC-06 | `protocol/src/domain/view.rs`、`base/range.rs`、`domain/search.rs` | 类型已实现，尚无栅格化与跳转 | 消费方测试尚未覆盖 |
 | FC-05、FC-07 | 无 | 未实现，属 FD-10 与 clients 4、5 | 尚未覆盖 |
 | SC-01 | `server/src/assembly/start.rs`、`options.rs`，`workspace/` | 实现 | `server/tests/public_api.rs`、`cli/tests/public_contract.rs`、`server/src/workspace/tests.rs` |
-| SC-02、SC-03 | `server/src/assembly/start.rs`，目录在 `catalog.rs` | 部分，启动流程与两种目录已实现，公共入口仍返回 `internal`，见第 3 节 | `server/tests/public_api.rs`、`server/src/assembly/session_tests.rs`、`workspace_tests.rs`、`catalog.rs` |
+| SC-02、SC-03 | `server/src/assembly/start.rs`，目录在 `catalog.rs` | 部分，`Inspect` 已可从公共入口启动，`Full` 仍返回 `internal`，见第 3 节 | `server/tests/public_api.rs`、`server/src/assembly/session_tests.rs`、`workspace_tests.rs`、`catalog.rs` |
 | SC-04、SX-08 | `server/src/assembly/shutdown.rs`、`transport/mod.rs` | 实现，包括线程、`server.json` 与工作区锁 | `server/src/assembly/session_tests.rs`、`tests.rs`、`workspace_tests.rs`、`transport/tests.rs` |
 | SC-05 | `server/src/transport/` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
 | SC-06、SC-07、SC-09 | `server/src/transport/embedded.rs`、`endpoint.rs` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs`、`cli/tests/public_contract.rs` |
@@ -45,12 +45,13 @@
 | SC-11 | `server/src/workspace/service.rs` | 实现，`history.lagged` 警告已加入，索引的警告随对应任务加入 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
 | SC-12 | `server/src/document/` | 实现 | 同上 |
 | SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。没有索引时跨文档锚点不核验，见 SV-13 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
-| SC-14～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
+| SC-14、SC-15 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
+| SC-16 | `server/src/index/` | 部分，首次建库、失败重试与 `index.status` 已实现，增量与手动任务见 SV-15、SV-16 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`session_tests.rs` |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
 | SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，已由会话调用 | 同上，`server/src/assembly/tests.rs` |
 | SX-03 | `server/src/assembly/catalog.rs`、`route.rs` | 实现 | `server/src/assembly/catalog.rs`、`tests.rs` |
-| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现。Job 的运行、进度与终态由 SV-10、SV-15 接入 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
+| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现。Job 的运行、进度与终态由 SV-15 接入 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
 
 `Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，只用脚本化会话测试过。
 
@@ -66,7 +67,7 @@
 | `render/src/parse/mod.rs` | 检查大小与源码后返回 `ParserFailure` | FD-08 |
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
 | `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
-| `server/src/assembly/start.rs` | 目录中的原语全部有实现之前，`start_embedded` 返回 `internal`，不访问文件，不启动线程 | `Full` 到 SV-16，`Inspect` 到 SV-10 |
+| `server/src/assembly/start.rs` | 目录中的原语全部有实现之前，以 `Full` 启动的 `start_embedded` 返回 `internal`，不访问文件，不启动线程 | SV-16 |
 | `tui/src/app.rs` | 除中断外返回 `TuiError::Terminal` | clients 5 |
 | `cli/src/lib.rs` | 五个命令按未知参数处理，退出码为 1 | clients 4、8 |
 
@@ -94,7 +95,8 @@ embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联
 | `serde_json` 1 | JSON codec | MIT OR Apache-2.0 |
 | `thiserror` 2 | 库错误类型 | MIT OR Apache-2.0 |
 | `ignore` 0.4 | 扫描目录与匹配忽略规则 | Unlicense OR MIT |
-| `rusqlite` 0.44，`bundled` | 历史库，随程序静态编译 SQLite，构建需要 C 编译器 | MIT |
+| `rusqlite` 0.44，`bundled`、`hooks` | 历史库与索引库，随程序静态编译 SQLite，构建需要 C 编译器。`hooks` 用于中断超时的查询 | MIT |
+| `libsimple` 0.10.3，不带默认 feature | 索引的中文分词，构建需要 `patch`、`cmake`、`make` 和 C++14 编译器，运行时链接 libstdc++ | MIT |
 | `sha2` 0.11 | 内容指纹与 WorkspaceId | MIT OR Apache-2.0 |
 | `toml` 1.2 | 读取配置与 `meta.toml` | MIT OR Apache-2.0 |
 

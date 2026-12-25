@@ -245,8 +245,8 @@ type Documents = BTreeMap<DocumentPath, Arc<PublishedDocument>>;
 #[derive(Clone, Debug)]
 pub(crate) struct WorkspaceSnapshot {
     documents: Arc<Documents>,
-    /// Whether the scan has met every document.
-    pub is_complete: bool,
+    /// Result of the last scan.
+    pub progress: Arc<ScanProgress>,
 }
 
 impl WorkspaceSnapshot {
@@ -254,12 +254,22 @@ impl WorkspaceSnapshot {
     pub(crate) fn get(&self, path: &DocumentPath) -> Option<&Arc<PublishedDocument>> {
         self.documents.get(path).filter(|found| is_visible(found))
     }
+
+    /// Documents that are not deleted, in byte order of their paths.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<PublishedDocument>> {
+        self.documents.values().filter(|found| is_visible(found))
+    }
+
+    /// Returns whether the last scan has met every document.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.progress.state == ScanState::Ready
+    }
 }
 
 pub(crate) struct Catalog {
     /// Copied by the first change after a snapshot, as long as the snapshot is in use.
     documents: Arc<Documents>,
-    progress: ScanProgress,
+    progress: Arc<ScanProgress>,
     listing: Arc<Listing>,
     /// The listing could not be replaced, because no larger time exists. Kept until restart.
     is_exhausted: bool,
@@ -280,7 +290,7 @@ impl Catalog {
         };
         Self {
             documents: Arc::default(),
-            progress,
+            progress: Arc::new(progress),
             listing: Arc::new(listing),
             is_exhausted: false,
             is_changed: false,
@@ -301,7 +311,7 @@ impl Catalog {
     pub(crate) fn snapshot(&self) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
             documents: Arc::clone(&self.documents),
-            is_complete: self.progress.state == ScanState::Ready,
+            progress: Arc::clone(&self.progress),
         }
     }
 
@@ -379,8 +389,8 @@ impl Catalog {
     }
 
     pub(crate) fn set_progress(&mut self, progress: ScanProgress) {
-        self.is_changed |= self.progress != progress;
-        self.progress = progress;
+        self.is_changed |= *self.progress != progress;
+        self.progress = Arc::new(progress);
     }
 
     /// Listing for clients. Fails when the versions of this run are used up.

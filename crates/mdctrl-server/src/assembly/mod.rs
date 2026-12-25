@@ -14,6 +14,8 @@ mod threads;
 #[cfg(test)]
 mod history_tests;
 #[cfg(test)]
+mod index_tests;
+#[cfg(test)]
 mod session_tests;
 #[cfg(test)]
 mod tests;
@@ -31,4 +33,6 @@ pub(crate) use runtime::ServiceLinks;
 pub use shutdown::ServerHandle;
 pub(crate) use start::ServiceContext;
 pub use start::{init_workspace, start_embedded};
-pub(crate) use threads::{Priority, PriorityPool, READ_THREADS, Threads, WorkerPool, report_end};
+pub(crate) use threads::{
+    Priority, PriorityPool, QUERY_THREADS, READ_THREADS, Threads, WorkerPool, report_end,
+};

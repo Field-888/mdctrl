@@ -22,6 +22,7 @@ use super::threads::{
 };
 use crate::dispatch::{CoreSetup, ServerCore, WorkerInbox, internal};
 use crate::history::{HistoryDatabase, HistoryPlace};
+use crate::index::{IndexAccess, IndexPlace};
 use crate::transport::{self, EmbeddedClient};
 use crate::util::IdSource;
 use crate::workspace::{
@@ -50,8 +51,8 @@ pub fn init_workspace(options: InitOptions) -> Result<InitReport, ErrorReport> {
 ///
 /// Close the client first and then call [`ServerHandle::shutdown`].
 ///
-/// Not available yet: some primitives of the catalog have no service. The call fails with
-/// `internal` before any file, lock or thread is touched.
+/// Only [`StartupMode::Inspect`] is available yet. In the other mode some primitives of the catalog
+/// have no service, so the call fails with `internal` before any file, lock or thread is touched.
 pub fn start_embedded(
     options: ServerOptions,
 ) -> Result<(ServerHandle, EmbeddedClient), ErrorReport> {
@@ -80,6 +81,10 @@ pub(crate) struct ServiceContext {
     pub lock: LockInfo,
     /// Taken by the first service that needs it. `None` in inspection.
     pub history: Option<(HistoryPlace, HistoryDatabase)>,
+    /// Taken by the index service.
+    pub index: Option<IndexAccess>,
+    /// Shared with the transport, so that no two tasks have the same identifier.
+    pub ids: Arc<IdSource>,
     pub links: ServiceLinks,
     pub threads: Threads,
     pub inbox: WorkerInbox,
@@ -105,11 +110,12 @@ pub(super) fn start_with(
         server_file,
         anchor,
     } = opened;
+    let ids = Arc::new(IdSource::default());
     let (core, inbox) = ServerCore::new(CoreSetup {
         catalog: catalog.clone(),
         workspace: info,
         limits: LIMITS,
-        ids: Arc::new(IdSource::default()),
+        ids: Arc::clone(&ids),
         capacity: CORE_CAPACITY,
     });
     let lock_info = server_file.lock_info();
@@ -132,6 +138,11 @@ pub(super) fn start_with(
         }
         StartupMode::Inspect => None,
     };
+    let index = IndexPlace::new(host, &anchor, &config.active().effective.index);
+    let index = Some(match options.mode {
+        StartupMode::Full => index.open(),
+        StartupMode::Inspect => index.inspect(),
+    });
     // Connected before anything else can fill the queue. The client is returned only when the
     // services are ready.
     let (transport, client) = transport::start(core.clone())?;
@@ -165,6 +176,8 @@ pub(super) fn start_with(
             anchor,
             lock: lock_info,
             history,
+            index,
+            ids,
             links: links.clone(),
             threads: threads.clone(),
             inbox: worker_inbox.clone(),

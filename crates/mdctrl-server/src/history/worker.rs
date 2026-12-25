@@ -13,14 +13,13 @@ use mdctrl_core::SeriesPolicy;
 use mdctrl_protocol::{DocumentPath, Timestamp};
 
 use super::lag::{Omitted, Waiting};
-use super::open::{
-    HistoryDatabase, HistoryPlace, LaunchBinding, OpenError, bind, describe, era, open,
-};
+use super::open::{HistoryDatabase, HistoryPlace, LaunchBinding, OpenError, bind, era, open};
 use super::queue::{BATCH, HistoryQueue, Work};
 use super::service::HistoryReport;
 use super::writer::{Remedy, WriteFailure, Writer};
 use super::{HistoryAck, HistoryInput, HistoryNotice, HistoryResult};
 use crate::dispatch::{WorkerInbox, WorkerMessage, describe_for_log};
+use crate::util::sqlite::describe;
 
 /// How long the time of the last look at a document stays in memory.
 const TOUCH_PAUSE: Duration = Duration::from_secs(5);

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mdctrl_core::{DocumentState, ErrorReport, ObservationSource};
+use mdctrl_core::{BusEvent, DocumentState, ErrorReport, EventTopic, ObservationSource};
 use mdctrl_protocol::domain::workspace::{ScanState, ScanSummary, topics};
 use mdctrl_protocol::{CoverageReason, DocumentPath, EventScope, Timestamp};
 
@@ -28,7 +28,7 @@ use crate::assembly::{
 use crate::dispatch::{CancelToken, CommandBody, Found};
 use crate::history::{HistoryAck, HistoryNotice, KnownPath, ReplayLagged};
 use crate::logging::Log;
-use crate::model::{Gap, MAX_DOCUMENT_BYTES, ModelCache, Observed, ParseDone, Seen};
+use crate::model::{Gap, MAX_DOCUMENT_BYTES, ModelCache, ModelRequest, Observed, ParseDone, Seen};
 use crate::util::{Clock, to_timestamp};
 
 /// Longest time that a change waits before clients can see it in the list.
@@ -99,6 +99,19 @@ pub(crate) struct Demand {
 
 impl CommandBody for Demand {
     const NAME: &'static str = "workspace.demand";
+}
+
+/// Bus event: a scan has ended, and every document that it has met was published.
+pub(crate) struct ScanCompleted(EventTopic);
+
+impl ScanCompleted {
+    pub(crate) const TOPIC: &'static str = "workspace.scan_completed";
+}
+
+impl BusEvent for ScanCompleted {
+    fn topic(&self) -> EventTopic {
+        self.0.clone()
+    }
 }
 
 /// Result of a document read.
@@ -279,6 +292,10 @@ pub(crate) struct WorkspaceState {
     busy: BTreeMap<DocumentPath, Instant>,
     pipeline: Pipeline,
     changed: Vec<DocumentChanged>,
+    /// A scan has ended since the last look.
+    has_completed: bool,
+    /// Topic of [`ScanCompleted`].
+    completed_topic: EventTopic,
     active: Option<ActiveScan>,
     /// Another scan that starts when the active one has ended.
     is_requested: bool,
@@ -360,6 +377,8 @@ impl WorkspaceState {
             busy: BTreeMap::new(),
             pipeline,
             changed: Vec::new(),
+            has_completed: false,
+            completed_topic: EventTopic::new(ScanCompleted::TOPIC).map_err(ErrorReport::new)?,
             active: None,
             is_requested: false,
             last_scan_id: 0,
@@ -394,6 +413,12 @@ impl WorkspaceState {
     /// Changes that subscribers have to know, in the order of their publication.
     pub(super) fn take_changed(&mut self) -> Vec<DocumentChanged> {
         std::mem::take(&mut self.changed)
+    }
+
+    /// Tells once that a scan has ended.
+    pub(super) fn take_completed(&mut self) -> Option<ScanCompleted> {
+        let has_completed = std::mem::take(&mut self.has_completed);
+        has_completed.then(|| ScanCompleted(self.completed_topic.clone()))
     }
 
     /// Scan summary for `workspace.status`.
@@ -666,6 +691,12 @@ impl WorkspaceState {
         self.settle();
     }
 
+    /// Finds the model of a content for the index.
+    pub(super) fn request_model(&mut self, request: ModelRequest) {
+        self.pipeline.request_model(request);
+        self.settle();
+    }
+
     pub(super) fn on_parsed(&mut self, done: ParseDone) {
         self.pipeline.parse_finished(done);
         self.settle();
@@ -829,7 +860,8 @@ impl WorkspaceState {
                 if is_unreadable {
                     gap(Gap::Unreadable(UnreadableReason::PermissionDenied))
                 } else if self.pipeline.catalog.has(path) {
-                    return;
+                    // It may never rest, so the index does not wait for it.
+                    return self.pipeline.give_up_request(path);
                 } else {
                     // The document is listed, so a file that never rests does not hold up the scan.
                     gap(Gap::Unknown)
@@ -906,6 +938,7 @@ impl WorkspaceState {
                 failed_regions: coverage.failed_regions,
                 counted: (self.mode == StartupMode::Inspect).then_some(scan.counted),
             });
+            self.has_completed = true;
             self.refresh_listing();
             if std::mem::take(&mut self.is_requested) {
                 self.scan();

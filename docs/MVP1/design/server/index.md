@@ -30,13 +30,15 @@ src/index/
   service.rs      index 服务
   search.rs       search 服务，复用 IndexHandle
   schema.rs       建表、user_version
+  rows.rs         文档行、源码映射、覆盖缺口与路径表的读写
   open.rs         打开、核验、中断恢复
   gate.rs         读者登记与换库闸门
   writer.rs       写入线程、脏集合、批次
   task.rs         任务互斥、进度、取消
   rebuild.rs      候选库构建与核验
   switch.rs       切换记录与文件替换
-  extract.rs      从 DocModel 抽取文本与映射
+  extract.rs      从 DocModel 抽取各字段
+  text.rs         字段文本、清理与源码映射
   frontmatter.rs  frontmatter 字段定位
   query.rs        全文检索
   snippet.rs      片段与高亮
@@ -160,7 +162,9 @@ pub(crate) struct IndexSnapshot<'a> {
 
 - 写入线程独占唯一的写连接，写事务使用 `BEGIN IMMEDIATE`。
 - 只读连接由 `gate.rs` 的连接池持有，数量与查询线程相同，请求期间借出。切换时写入线程可以把空闲连接一并关闭，否则 Windows 上无法改名。
-- `libsimple` 以自动扩展注册，打开连接时就会读取数据库，此时 `busy_timeout` 尚未生效。多个连接同时打开同一个 WAL 库时可能返回 `SQLITE_BUSY_RECOVERY`。因此先打开写连接，读取一次并保持打开，再打开只读连接。启动与换库后都按此顺序执行。
+- `libsimple` 以自动扩展注册，对整个进程的所有新连接生效，而且打开连接时就会读取数据库。因此只在打开索引连接期间注册，打开后立即取消，历史库的连接不受影响。打开连接的过程用进程内的锁串行执行。
+- 工作区所在的磁盘不支持共享内存时，索引改用 `DELETE` 日志模式。其他系统可能留下 WAL 模式的索引库，扩展又会在设置独占模式之前读库，所以 Unix 上用 SQLite 自带的 `unix-excl` VFS 打开。Windows 网络盘没有对应的 VFS，遇到这种库时按不可用处理并重建。
+- 打开连接时 `busy_timeout` 尚未生效。多个连接同时打开同一个 WAL 库时可能返回 `SQLITE_BUSY_RECOVERY`。因此先打开写连接，读取一次并保持打开，再打开只读连接。启动与换库后都按此顺序执行。
 - 查询先取得已发布的 `Arc<PathTable>`，再开启读事务读取版本与权重。版本一致才构造 `IndexSnapshot` 并调用 `f`，直到回复所需的命中、映射与覆盖全部读完，始终保留同一个事务和路径表。
 - 若版本不一致，结束本次读事务、归还连接并退出读者登记，重新获取路径表并开启新事务。每次重试都检查取消和截止时间。`try_read` 遇到不一致直接返回 `None`。重试只发生在调用 `f` 之前。
 - 写入线程在每次提交或换库成功后发布同版本的 `PathTable`，随后才通知订阅者。仅权重变化时可以复用路径数据，版本号仍随提交更新。
@@ -344,7 +348,7 @@ pub(crate) fn judge(
 
 `IndexJobResult` 的 `updated` 为写入的文档数，`skipped` 为指纹相同的文档数，`errors` 为无法索引的文档数。个别文档失败不影响任务成功。`index.update` 指定的路径不在清单和索引中时计入 `errors`，路径不合法时整个请求返回 `path.rejected`。
 
-没有可读库时由 server 自动构建。构建失败后按 1、5、15 min 的间隔重试，之后保持 15 min，期间可以手动重建。
+没有可读库时由 server 自动构建。构建失败后按 1、5、15 min 的间隔重试，之后保持 15 min，期间可以手动重建。重试期间 `state` 保持 `error` 并带有新的 `task`。扫描以 `error` 结束时不建库，按构建失败处理，重试前先重新扫描，以免用空清单建出“没有文档”的索引。索引线程因缺陷退出后，本次运行不再重试。
 
 ## 6 重建与切换
 
@@ -367,6 +371,8 @@ pub(crate) fn judge(
 6. 关闭候选库，确认没有日志伴随文件，刷新到磁盘。
 
 构建期间所有查询继续使用活动库。
+
+冻结清单之后内容又变化的文档不阻塞构建：写入只有路径的占位行并标记 `stale`，完成后 `state` 为 `stale`，由增量更新补上。
 
 切换成功后以新库为准，失败或取消时仍以原活动库为准。有可读库时先保持 `stale`，按以下顺序追平。无可读库则沿用第 5 节的建库失败处理。
 

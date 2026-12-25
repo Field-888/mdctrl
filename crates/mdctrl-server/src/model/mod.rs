@@ -8,11 +8,13 @@ mod cache;
 mod debounce;
 mod limits;
 mod pool;
+mod request;
 mod slot;
 
 pub(crate) use cache::ModelCache;
-pub(crate) use limits::{MAX_DOCUMENT_BYTES, model_key};
+pub(crate) use limits::{MAX_DOCUMENT_BYTES, model_key, rules_version};
 #[cfg(test)]
 pub(crate) use pool::ParsedDocument;
 pub(crate) use pool::{Parse, ParseDone, ParseFailure, ParseJob, ParsePool, parse_document};
+pub(crate) use request::{ModelAnswer, ModelRequest};
 pub(crate) use slot::{Candidate, Change, Committing, Gap, Observed, PathSlot, Seen, Step};

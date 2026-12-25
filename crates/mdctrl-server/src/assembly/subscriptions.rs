@@ -45,7 +45,6 @@ impl FollowUpQueue {
     }
 
     /// Queues a command that concerns the whole workspace.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the watcher, SV-14"))]
     pub(crate) fn push(&self, command: impl CommandBody) {
         self.insert(None, Box::new(command));
     }

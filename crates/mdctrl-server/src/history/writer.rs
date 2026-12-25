@@ -15,13 +15,12 @@ use rusqlite::{
 };
 
 use super::ids::NextIds;
-use super::open::{
-    HistoryPlace, KnownPath, LaunchBinding, Step, StepHook, describe, is_damage, known_paths,
-};
+use super::open::{HistoryPlace, KnownPath, LaunchBinding, Step, StepHook, known_paths};
 use super::replay::{RebuildError, StoredPath, load_changes, load_path, rebuild};
 use super::schema::{NO_CHANGE, Named, REFUSED};
 use super::{HistoryAck, HistoryInput, HistoryResult, InputSeq, Recorded};
 use crate::logging::Log;
+use crate::util::sqlite::{describe, is_damage};
 
 /// Histories that stay in memory.
 const MAX_HISTORIES: usize = 256;

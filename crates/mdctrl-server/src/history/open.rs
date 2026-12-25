@@ -6,19 +6,20 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use mdctrl_core::{DocumentState, ErrorReport};
 use mdctrl_protocol::{DocumentFingerprint, DocumentPath, WorkspaceId};
-use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, ffi, params};
 
 use super::ids::{is_era, new_era};
 use super::schema::{self, Named, meta};
 use crate::logging::Log;
 use crate::util::Clock;
+use crate::util::sqlite::{
+    COMPANIONS, describe, is_damage, is_invalid_value, open_connection, set_locking,
+    supports_shared_memory,
+};
 use crate::workspace::{Anchor, ChangeError, Changes, Fs, FsKind, Host, probe, state_invalid};
 
 const DIRECTORY: &str = ".mdctrl/history";
@@ -26,12 +27,6 @@ const ACTIVE: &str = "history.db";
 const PREPARED: &str = "history.db.prep-";
 const READY: &str = "history.db.ready-";
 const CORRUPT: &str = "history.db.corrupt-";
-/// Files that SQLite keeps next to a database.
-const COMPANIONS: [&str; 3] = ["-journal", "-wal", "-shm"];
-
-/// Nobody else uses the database, so a lock is only left for a moment.
-const BUSY_LIMIT: Duration = Duration::from_secs(1);
-
 /// Moment of the work with the database at which a test can make it fail.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Step {
@@ -128,37 +123,6 @@ impl From<rusqlite::Error> for OpenError {
 impl<E: Into<OpenError>> From<E> for Problem {
     fn from(error: E) -> Self {
         Self::Other(error.into())
-    }
-}
-
-/// Returns whether the content of the database is the reason for a failure.
-pub(super) fn is_damage(error: &rusqlite::Error) -> bool {
-    is_invalid_value(error)
-        || matches!(
-            error.sqlite_error_code(),
-            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-        )
-}
-
-/// Returns whether a stored value cannot be read, for example a text that is not UTF-8. SQLite does
-/// not check that, and another attempt finds the same value.
-pub(super) fn is_invalid_value(error: &rusqlite::Error) -> bool {
-    matches!(
-        error,
-        rusqlite::Error::FromSqlConversionFailure(..)
-            | rusqlite::Error::IntegralValueOutOfRange(..)
-            | rusqlite::Error::InvalidColumnType(..)
-            | rusqlite::Error::Utf8Error(..)
-    )
-}
-
-/// Describes an error of SQLite without paths and values.
-pub(super) fn describe(error: &rusqlite::Error) -> String {
-    match error {
-        rusqlite::Error::SqliteFailure(error, _) => error.to_string(),
-        rusqlite::Error::InvalidPath(_) => "the path is not UTF-8".to_owned(),
-        rusqlite::Error::SqlInputError { error, .. } => error.to_string(),
-        error => error.to_string(),
     }
 }
 
@@ -339,19 +303,7 @@ fn connect(place: &HistoryPlace, name: &str, access: OpenFlags) -> Result<Connec
         }
         None => return Err(io::Error::from(io::ErrorKind::NotFound).into()),
     }
-    // Only one thread uses the connection. A link could lead out of the workspace.
-    let flags = access | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let connection = Connection::open_with_flags(&path, flags).map_err(explain)?;
-    connection.busy_timeout(BUSY_LIMIT).map_err(explain)?;
-    // The file may come from somebody else, so nothing in it is executed.
-    for (setting, value) in [
-        (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
-        (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
-        (DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false),
-        (DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false),
-    ] {
-        connection.set_db_config(setting, value).map_err(explain)?;
-    }
+    let connection = open_connection(&path, access).map_err(explain)?;
     if !place.has_shared_memory {
         // The file may still have a write-ahead log from another system. Only a connection that
         // excludes all others can read it without shared memory.
@@ -454,10 +406,6 @@ fn configure(place: &HistoryPlace, connection: Connection) -> Result<Connection,
     }
     connection.pragma_update(None, "foreign_keys", true)?;
     Ok(connection)
-}
-
-fn set_locking(connection: &Connection, mode: &str) -> rusqlite::Result<()> {
-    connection.pragma_update_and_check(None, "locking_mode", mode, |_| Ok(()))
 }
 
 fn set_durable(connection: &Connection, journal_mode: &str) -> rusqlite::Result<()> {
@@ -577,37 +525,6 @@ pub(super) fn known_paths(connection: &Connection, log: &Log) -> rusqlite::Resul
         log.error(&format!("history has {invalid} paths that are not valid"));
     }
     Ok(known)
-}
-
-/// Returns whether the write-ahead log works in this directory. It needs memory that all users of
-/// the file share, which network file systems and Windows drives inside WSL do not offer.
-fn supports_shared_memory(root: &Path) -> bool {
-    if cfg!(windows) {
-        // A canonical path, so a mapped drive appears under its network name.
-        return !root.to_string_lossy().starts_with(r"\\?\UNC\");
-    }
-    // Other systems without this file count as local.
-    std::fs::read_to_string("/proc/self/mounts").map_or(true, |mounts| !is_remote(&mounts, root))
-}
-
-/// Looks up the file system of a directory in the list of mounts.
-fn is_remote(mounts: &str, directory: &Path) -> bool {
-    const REMOTE: [&str; 9] = [
-        "9p", "afs", "ceph", "cifs", "drvfs", "ncpfs", "smb3", "smbfs", "virtiofs",
-    ];
-    let mounted = mounts.lines().filter_map(|line| {
-        let mut fields = line.split(' ').skip(1);
-        let (target, kind) = (fields.next()?, fields.next()?);
-        let target = target.replace("\\040", " ");
-        directory
-            .starts_with(&target)
-            .then_some((target.len(), kind))
-    });
-    // The longest target is the innermost one, and the last mount covers earlier ones.
-    let innermost = mounted.max_by_key(|(length, _)| *length);
-    innermost.is_some_and(|(_, kind)| {
-        REMOTE.contains(&kind) || kind.starts_with("nfs") || kind.starts_with("fuse.")
-    })
 }
 
 #[cfg(test)]

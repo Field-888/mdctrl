@@ -128,7 +128,7 @@ fn find_unmet(
     links: &LinkContext,
 ) -> BTreeSet<DocumentPath> {
     // Only a complete scan proves that a document does not exist.
-    if links.snapshot.is_complete {
+    if links.snapshot.is_complete() {
         return BTreeSet::new();
     }
     let targets = sources.iter().filter_map(|(_, link)| {

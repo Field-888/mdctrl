@@ -27,6 +27,11 @@ pub(super) fn parse_options() -> ParseOptions {
     }
 }
 
+/// Identifies the current parser and options, which decide what is known about a content.
+pub(crate) fn rules_version() -> String {
+    format!("{}-{}", PARSER_VERSION.0, OPTIONS_VERSION.0)
+}
+
 /// Key of the model that the current parser and options create for a content.
 pub(crate) fn model_key(fingerprint: &DocumentFingerprint) -> DocModelKey {
     DocModelKey {

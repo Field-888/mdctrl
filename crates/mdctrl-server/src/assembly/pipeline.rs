@@ -23,8 +23,8 @@ use crate::history::{
     Recorder,
 };
 use crate::model::{
-    Candidate, Change, Committing, ModelCache, ParseDone, ParseJob, ParsePool, PathSlot, Seen,
-    Step, model_key,
+    Candidate, Change, Committing, ModelAnswer, ModelCache, ModelRequest, ParseDone, ParseJob,
+    ParsePool, PathSlot, Seen, Step, model_key,
 };
 use crate::util::Clock;
 use crate::workspace::{Catalog, PublishedDocument};
@@ -397,6 +397,7 @@ impl Pipeline {
     /// Answers the requests for a path without a document.
     pub(crate) fn settle_without_document(&mut self, path: &DocumentPath, found: Found) {
         self.news.settled.push(path.clone());
+        self.give_up_request(path);
         if self.update(path, |slot, _, _| slot.take_wish()) {
             self.signals.send(PathReady {
                 path: path.clone(),
@@ -437,6 +438,50 @@ impl Pipeline {
             self.answer(path, None);
         } else {
             self.need(path);
+        }
+    }
+
+    /// Finds the model of a published content for the index. Never delays a request of a client.
+    pub(crate) fn request_model(&mut self, request: ModelRequest) {
+        let path = request.path.clone();
+        self.update(&path, |slot, _, _| slot.request(request));
+        self.answer_request(&path, None);
+    }
+
+    /// Answers the index that the content cannot be read now.
+    pub(crate) fn give_up_request(&mut self, path: &DocumentPath) {
+        if self.slots.contains_key(path) {
+            drop(self.update(path, |slot, _, _| slot.take_request()));
+        }
+    }
+
+    /// Answers the index if the published document allows it, or asks for a read.
+    fn answer_request(&mut self, path: &DocumentPath, model: Option<&Arc<DocModel>>) {
+        let slot = self.slots.get(path);
+        let Some((slot, fingerprint)) = slot.and_then(|slot| Some((slot, slot.requested()?)))
+        else {
+            return;
+        };
+        let published = self.catalog.get(path);
+        let published = published.filter(|published| {
+            published.document.state() == DocumentState::Present
+                && published.has_content(fingerprint)
+        });
+        let answer = match published.map(|published| published.parse) {
+            None => ModelAnswer::Superseded,
+            Some(Err(_)) => ModelAnswer::Failed,
+            Some(Ok(())) => {
+                let found = model.cloned();
+                match found.or_else(|| self.models.get(&model_key(fingerprint))) {
+                    Some(model) => ModelAnswer::Ready(model),
+                    // Something newer is about to be published.
+                    None if !slot.is_stable() => return,
+                    None => return self.need(path),
+                }
+            }
+        };
+        if let Some(request) = self.update(path, |slot, _, _| slot.take_request()) {
+            request.answer(answer);
         }
     }
 
@@ -582,6 +627,7 @@ impl Pipeline {
     /// The published state of the document is new, or was confirmed.
     fn settle(&mut self, path: &DocumentPath, model: Option<Arc<DocModel>>) {
         self.news.settled.push(path.clone());
+        self.answer_request(path, model.as_ref());
         self.answer(path, model);
     }
 
