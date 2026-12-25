@@ -13,7 +13,9 @@ use mdctrl_core::SeriesPolicy;
 use mdctrl_protocol::{DocumentPath, Timestamp};
 
 use super::lag::{Omitted, Waiting};
-use super::open::{HistoryDatabase, HistoryPlace, LaunchBinding, OpenError, bind, describe, open};
+use super::open::{
+    HistoryDatabase, HistoryPlace, LaunchBinding, OpenError, bind, describe, era, open,
+};
 use super::queue::{BATCH, HistoryQueue, Work};
 use super::service::HistoryReport;
 use super::writer::{Remedy, WriteFailure, Writer};
@@ -33,8 +35,10 @@ pub(super) struct Worker {
     writer: Option<Writer>,
     /// Kept while there is no connection.
     binding: Option<LaunchBinding>,
-    /// The database contradicts itself, so the next connection needs a new one.
-    is_damaged: bool,
+    /// Era of the database that was opened last.
+    era: Option<String>,
+    /// Era of a database that contradicts itself. The next connection needs another one.
+    damaged: Option<String>,
     waiting: Waiting,
     omitted: Omitted,
     must_reconcile: bool,
@@ -58,7 +62,7 @@ impl Worker {
         database: HistoryDatabase,
         policy: SeriesPolicy,
     ) -> Self {
-        let (writer, binding) = match database {
+        let (writer, binding): (_, Option<LaunchBinding>) = match database {
             HistoryDatabase::Ready {
                 connection,
                 binding,
@@ -71,12 +75,13 @@ impl Worker {
         };
         let is_unavailable = writer.is_none();
         Self {
+            era: binding.as_ref().map(|binding| binding.id_era.clone()),
             last_attempt: place.clock.instant(),
             place,
             policy,
             writer,
             binding,
-            is_damaged: false,
+            damaged: None,
             waiting: Waiting::default(),
             omitted: Omitted::default(),
             must_reconcile: false,
@@ -202,14 +207,15 @@ impl Worker {
     }
 
     fn connect(&mut self) -> Result<Writer, WriteFailure> {
-        let mut connection = open(&self.place, self.is_damaged).map_err(|error| {
+        let mut connection = open(&self.place, self.damaged.as_deref()).map_err(|error| {
             let reason = match error {
                 OpenError::Invalid(report) => describe_for_log(&report),
                 OpenError::Unavailable(reason) => reason,
             };
             WriteFailure::new(Remedy::Reopen, &reason)
         })?;
-        self.is_damaged = false;
+        self.damaged = None;
+        self.era = era(&connection)?;
         let (binding, is_new) = bind(&mut connection, self.binding.as_ref())?;
         if is_new {
             // Other documents may differ from what this database knows.
@@ -263,7 +269,7 @@ impl Worker {
             Remedy::Reopen | Remedy::Discard => self.writer = None,
             Remedy::Replace => {
                 self.writer = None;
-                self.is_damaged = true;
+                self.damaged = self.era.clone();
             }
         }
         // What the round has found out is in the queue, but the round is not complete.

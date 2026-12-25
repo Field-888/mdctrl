@@ -59,7 +59,7 @@ fn a_new_database_is_complete_and_keeps_its_era() {
         (first.clone(), false)
     );
     connection.close().unwrap();
-    let mut connection = open(&place.place, false).unwrap();
+    let mut connection = open(&place.place, None).unwrap();
     assert_eq!(
         bind(&mut connection, Some(&first)).unwrap(),
         (first.clone(), false)
@@ -180,6 +180,8 @@ fn a_kept_database_is_never_overwritten() {
 fn incomplete_databases_are_damaged() {
     let changes = [
         "DROP TABLE applied_inputs",
+        "ALTER TABLE changes RENAME COLUMN source TO origin",
+        "UPDATE history_meta SET value = CAST(x'FF' AS TEXT) WHERE key = 'id_era'",
         "PRAGMA user_version = 0",
         "PRAGMA user_version = -1",
         "DELETE FROM history_meta WHERE key = 'workspace_id'",
@@ -418,4 +420,46 @@ sshfs /ssh fuse.sshfs rw 0 0
         assert_eq!(is_remote(mounts, Path::new(path)), expected, "{path}");
     }
     assert!(!is_remote("", Path::new("/x")));
+}
+
+/// A database that was used on a local disk is opened where shared memory does not work.
+#[test]
+fn a_write_ahead_log_is_ended_without_shared_memory() {
+    let mut place = recorded();
+    // Nobody can use shared memory now.
+    fs::create_dir(place.file("history.db-shm")).unwrap();
+    place.place.has_shared_memory = false;
+    let (connection, _, known) = place.open();
+    assert_eq!(known.len(), 1);
+    fs::remove_dir(place.file("history.db-shm")).unwrap();
+    let mode: String = connection
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    // Another program can look into it.
+    assert_eq!(place.dump()["paths"].len(), 1);
+}
+
+/// Opening fails after the new database is in its place, so the caller asks again.
+#[test]
+fn a_database_is_replaced_once() {
+    let place = recorded();
+    let first = meta_of(&place, meta::ID_ERA);
+    open(&place.place, first.as_deref()).unwrap();
+    let second = meta_of(&place, meta::ID_ERA);
+    assert_ne!(first, second);
+    open(&place.place, first.as_deref()).unwrap();
+    assert_eq!(meta_of(&place, meta::ID_ERA), second);
+    assert_eq!(corrupted(&place), [format!("{CORRUPT}1000")]);
+}
+
+#[test]
+fn a_text_that_is_not_valid_concerns_one_document_only() {
+    let place = recorded();
+    let connection = Connection::open(place.file(ACTIVE)).unwrap();
+    connection
+        .execute_batch("UPDATE paths SET fingerprint = CAST(x'FF' AS TEXT)")
+        .unwrap();
+    connection.close().unwrap();
+    assert!(place.open().2.is_empty());
 }

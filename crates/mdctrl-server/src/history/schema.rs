@@ -5,14 +5,25 @@ use mdctrl_core::{DocumentState, HistoryNodeKind, ObservationSource};
 /// Version of the tables, kept in `PRAGMA user_version`.
 pub(super) const VERSION: i64 = 1;
 
-/// Every table that [`CREATE`] makes.
-pub(super) const TABLES: [&str; 6] = [
-    "history_meta",
-    "paths",
-    "nodes",
-    "node_parents",
-    "changes",
-    "applied_inputs",
+/// Every table that [`CREATE`] makes, with its columns.
+pub(super) const TABLES: [(&str, &str); 6] = [
+    ("history_meta", "key, value"),
+    (
+        "paths",
+        "seq, path, first_seen_at, last_observed_at, last_changed_at, current_state,
+         current_node, fingerprint, revision, launch_seq",
+    ),
+    (
+        "nodes",
+        "seq, id, path, role, kind, state, fingerprint, revision, launch_seq, started_at,
+         ended_at, last_change_at, change_count, status",
+    ),
+    ("node_parents", "child, parent, ord"),
+    (
+        "changes",
+        "seq, id, node, path, kind, observed_at, fingerprint, revision, launch_seq, size, source",
+    ),
+    ("applied_inputs", "input_key, kind, applied_at"),
 ];
 
 /// Columns and value ranges are those of the long-term design, so later versions only add tables
@@ -101,6 +112,9 @@ pub(super) mod meta {
 
 /// `applied_inputs.kind` of an observation that led to no change.
 pub(super) const NO_CHANGE: &str = "None";
+/// `applied_inputs.kind` of an observation that was given up. Without it, the transaction around
+/// it would look incomplete.
+pub(super) const REFUSED: &str = "Refused";
 
 /// Enum whose values are stored under the names of their variants.
 pub(super) trait Named: Copy + 'static {

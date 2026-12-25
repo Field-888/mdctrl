@@ -13,7 +13,7 @@ use std::time::Duration;
 use mdctrl_core::{DocumentState, ErrorReport};
 use mdctrl_protocol::{DocumentFingerprint, DocumentPath, WorkspaceId};
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior, ffi, params};
 
 use super::ids::{is_era, new_era};
 use super::schema::{self, Named, meta};
@@ -56,6 +56,8 @@ pub(crate) struct HistoryPlace {
     workspace_id: WorkspaceId,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) log: Log,
+    /// Whether the write-ahead log works in this directory.
+    has_shared_memory: bool,
     pub(super) hook: StepHook,
 }
 
@@ -131,9 +133,22 @@ impl<E: Into<OpenError>> From<E> for Problem {
 
 /// Returns whether the content of the database is the reason for a failure.
 pub(super) fn is_damage(error: &rusqlite::Error) -> bool {
+    is_invalid_value(error)
+        || matches!(
+            error.sqlite_error_code(),
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        )
+}
+
+/// Returns whether a stored value cannot be read, for example a text that is not UTF-8. SQLite does
+/// not check that, and another attempt finds the same value.
+pub(super) fn is_invalid_value(error: &rusqlite::Error) -> bool {
     matches!(
-        error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..)
     )
 }
 
@@ -155,6 +170,7 @@ impl HistoryPlace {
             workspace_id: workspace_id.clone(),
             clock: Arc::clone(&host.clock),
             log: host.log.clone(),
+            has_shared_memory: supports_shared_memory(anchor.root()),
             hook: Arc::clone(&host.history_hook),
         }
     }
@@ -164,7 +180,7 @@ impl HistoryPlace {
     /// Fails only when the files need a decision. The server starts without a database, because
     /// reading does not depend on history.
     pub(crate) fn open(&self) -> Result<HistoryDatabase, ErrorReport> {
-        let opened = open(self, false).and_then(|mut connection| {
+        let opened = open(self, None).and_then(|mut connection| {
             let (binding, _) = bind(&mut connection, None)?;
             let known = known_paths(&connection, &self.log)?;
             Ok(HistoryDatabase::Ready {
@@ -245,8 +261,9 @@ fn stamp_of(ready: &str) -> Option<i64> {
 
 /// Opens the database. Makes a new one if there is none, or if it is damaged.
 ///
-/// `is_damaged` tells that the caller has found contradictions that the check here does not see.
-pub(super) fn open(place: &HistoryPlace, is_damaged: bool) -> Result<Connection, OpenError> {
+/// `damaged` is the era of a database in which the caller has found contradictions that the check
+/// here does not see. A new one that replaced it already has another era, so it is kept.
+pub(super) fn open(place: &HistoryPlace, damaged: Option<&str>) -> Result<Connection, OpenError> {
     (place.hook)(Step::Open)?;
     let names = place.names()?;
     let is_companion = |name: &str| COMPANIONS.iter().any(|suffix| name.ends_with(suffix));
@@ -277,9 +294,13 @@ pub(super) fn open(place: &HistoryPlace, is_damaged: bool) -> Result<Connection,
         Some(name) => name,
         None => {
             let is_present = names.contains(ACTIVE);
-            if is_present && !is_damaged {
+            if is_present {
                 match examine(place, ACTIVE, OpenFlags::SQLITE_OPEN_READ_WRITE) {
-                    Ok(connection) => return configure(place, connection),
+                    Ok(connection) => {
+                        if damaged.is_none() || era(&connection)?.as_deref() != damaged {
+                            return configure(place, connection);
+                        }
+                    }
                     Err(Problem::Damaged(reason)) => {
                         place.log.error(&format!("history.db is damaged: {reason}"));
                     }
@@ -331,6 +352,11 @@ fn connect(place: &HistoryPlace, name: &str, access: OpenFlags) -> Result<Connec
     ] {
         connection.set_db_config(setting, value).map_err(explain)?;
     }
+    if !place.has_shared_memory {
+        // The file may still have a write-ahead log from another system. Only a connection that
+        // excludes all others can read it without shared memory.
+        set_locking(&connection, "EXCLUSIVE").map_err(explain)?;
+    }
     Ok(connection)
 }
 
@@ -357,13 +383,21 @@ fn check(connection: &Connection, workspace_id: &WorkspaceId) -> Result<(), Prob
         let report = state_invalid("`.mdctrl/history/history.db` belongs to a later version");
         return Err(OpenError::Invalid(report).into());
     }
-    let mut tables = connection
-        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")
-        .map_err(explain)?;
-    for table in schema::TABLES {
-        if !tables.exists([table]).map_err(explain)? {
-            // An empty file is a valid database without tables.
-            return damaged("a table is missing");
+    for (table, columns) in schema::TABLES {
+        // An empty file is a valid database without tables.
+        match connection.prepare(&format!("SELECT {columns} FROM {table}")) {
+            Ok(_) => {}
+            Err(
+                rusqlite::Error::SqlInputError { .. }
+                | rusqlite::Error::SqliteFailure(
+                    ffi::Error {
+                        code: ErrorCode::Unknown,
+                        ..
+                    },
+                    _,
+                ),
+            ) => return damaged("a table or a column is missing"),
+            Err(error) => return Err(explain(error)),
         }
     }
     if version != schema::VERSION {
@@ -383,6 +417,11 @@ fn check(connection: &Connection, workspace_id: &WorkspaceId) -> Result<(), Prob
         return damaged("the numbering is missing");
     }
     Ok(())
+}
+
+/// Reads the name of a checked database.
+pub(super) fn era(connection: &Connection) -> rusqlite::Result<Option<String>> {
+    read_meta(connection, meta::ID_ERA)
 }
 
 fn read_meta(connection: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
@@ -406,14 +445,19 @@ fn parse_launch(text: &str) -> Option<i64> {
 
 /// Prepares a checked database for writing.
 fn configure(place: &HistoryPlace, connection: Connection) -> Result<Connection, OpenError> {
-    let mode = if supports_shared_memory(place.anchor.root()) {
-        "WAL"
+    if place.has_shared_memory {
+        set_durable(&connection, "WAL")?;
     } else {
-        "DELETE"
-    };
-    set_durable(&connection, mode)?;
+        set_durable(&connection, "DELETE")?;
+        // Others may read the database again.
+        set_locking(&connection, "NORMAL")?;
+    }
     connection.pragma_update(None, "foreign_keys", true)?;
     Ok(connection)
+}
+
+fn set_locking(connection: &Connection, mode: &str) -> rusqlite::Result<()> {
+    connection.pragma_update_and_check(None, "locking_mode", mode, |_| Ok(()))
 }
 
 fn set_durable(connection: &Connection, journal_mode: &str) -> rusqlite::Result<()> {
@@ -507,8 +551,14 @@ pub(super) fn known_paths(connection: &Connection, log: &Log) -> rusqlite::Resul
     let mut known = Vec::new();
     let mut invalid = 0_usize;
     while let Some(row) = rows.next()? {
-        let (path, state): (String, String) = (row.get(0)?, row.get(1)?);
-        let fingerprint: Option<String> = row.get(2)?;
+        let (path, state, fingerprint) = match <(String, String, Option<String>)>::try_from(row) {
+            Ok(values) => values,
+            Err(error) if is_invalid_value(&error) => {
+                invalid += 1;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let fingerprint = fingerprint.map(DocumentFingerprint::new).transpose();
         match (
             DocumentPath::new(path),

@@ -14,6 +14,7 @@ use mdctrl_protocol::{
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use super::ids::NextIds;
+use super::open::is_invalid_value;
 use super::schema::Named;
 
 /// Appends to the node of the change before, whatever the times are.
@@ -60,7 +61,17 @@ pub(super) enum RebuildError {
     #[error("{0}")]
     Invalid(&'static str),
     #[error(transparent)]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for RebuildError {
+    fn from(error: rusqlite::Error) -> Self {
+        if is_invalid_value(&error) {
+            INVALID_VALUE
+        } else {
+            Self::Sqlite(error)
+        }
+    }
 }
 
 /// Rebuilds the history that the rows of `path` describe.

@@ -338,7 +338,7 @@ fn an_uncertain_transaction_is_looked_up_before_it_is_repeated() {
             place.on_step(|_| Ok(()));
             for _ in 0..reconnects {
                 writer.close().unwrap();
-                let mut connection = open(&place.place, false).unwrap();
+                let mut connection = open(&place.place, None).unwrap();
                 let (found, is_new) = bind(&mut connection, Some(&binding)).unwrap();
                 assert_eq!((&found, is_new), (&binding, false));
                 writer = Writer::new(&place.place, connection, found, POLICY);
@@ -386,6 +386,9 @@ fn a_contradictory_document_is_not_continued() {
         "UPDATE nodes SET id = '' WHERE seq = 1",
         "UPDATE changes SET fingerprint = '' WHERE seq = 1",
         "UPDATE changes SET size = -1 WHERE seq = 1",
+        // Not UTF-8.
+        "UPDATE changes SET fingerprint = CAST(x'FF' AS TEXT) WHERE seq = 1",
+        "UPDATE paths SET fingerprint = CAST(x'FF' AS TEXT) WHERE path = 'a.md'",
         "DELETE FROM changes WHERE seq = 1",
         "UPDATE changes SET observed_at = 9223372036854775807 WHERE seq = 1",
     ];

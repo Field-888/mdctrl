@@ -19,7 +19,7 @@ use super::open::{
     HistoryPlace, KnownPath, LaunchBinding, Step, StepHook, describe, is_damage, known_paths,
 };
 use super::replay::{RebuildError, StoredPath, load_changes, load_path, rebuild};
-use super::schema::{NO_CHANGE, Named};
+use super::schema::{NO_CHANGE, Named, REFUSED};
 use super::{HistoryAck, HistoryInput, HistoryResult, InputSeq, Recorded};
 use crate::logging::Log;
 
@@ -181,11 +181,11 @@ impl Writer {
         let transaction = self.connection.transaction()?;
         let mut acks = Vec::new();
         for input in inputs {
-            if let Some(change) = applied(&transaction, &self.binding, input)? {
+            if let Some(result) = applied(&transaction, &self.binding, input)? {
                 acks.push(HistoryAck {
                     seq: input.seq,
                     path: input.path.clone(),
-                    result: HistoryResult::Committed(change),
+                    result,
                 });
             }
         }
@@ -236,40 +236,41 @@ struct Batch<'a> {
 
 impl Batch<'_> {
     fn apply(&mut self, input: &HistoryInput) -> Outcome<HistoryResult> {
-        if let Some(change) = applied(&self.transaction, self.binding, input)? {
-            return Ok(HistoryResult::Committed(change));
+        if let Some(result) = applied(&self.transaction, self.binding, input)? {
+            return Ok(result);
         }
-        if self.blocked.contains(&input.path) {
-            return Ok(HistoryResult::Refused);
-        }
-        match self.record(input) {
-            Ok(change) => {
-                let kind = change
-                    .as_ref()
-                    .map_or(NO_CHANGE, |change| change.kind.name());
-                (self.hook)(Step::Write)?;
-                self.transaction
-                    .prepare_cached(
-                        "INSERT INTO applied_inputs (input_key, kind, applied_at)
-                         VALUES (?1, ?2, ?3)",
-                    )?
-                    .execute(params![
-                        input_key(self.binding, input.seq),
-                        kind,
-                        millis(&input.observed_at)?,
-                    ])?;
-                Ok(HistoryResult::Committed(change))
+        let result = if self.blocked.contains(&input.path) {
+            HistoryResult::Refused
+        } else {
+            match self.record(input) {
+                Ok(change) => HistoryResult::Committed(change),
+                Err(RecordError::Rebuild(reason)) => {
+                    self.log.error(&format!(
+                        "the history of {} is not continued: {reason}",
+                        input.path
+                    ));
+                    self.blocked.insert(input.path.clone());
+                    HistoryResult::Refused
+                }
+                Err(RecordError::Write(failure)) => return Err(failure),
             }
-            Err(RecordError::Rebuild(reason)) => {
-                self.log.error(&format!(
-                    "the history of {} is not continued: {reason}",
-                    input.path
-                ));
-                self.blocked.insert(input.path.clone());
-                Ok(HistoryResult::Refused)
-            }
-            Err(RecordError::Write(failure)) => Err(failure),
-        }
+        };
+        let kind = match &result {
+            HistoryResult::Committed(Some(change)) => change.kind.name(),
+            HistoryResult::Committed(None) => NO_CHANGE,
+            HistoryResult::Refused | HistoryResult::Lagged => REFUSED,
+        };
+        (self.hook)(Step::Write)?;
+        self.transaction
+            .prepare_cached(
+                "INSERT INTO applied_inputs (input_key, kind, applied_at) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![
+                input_key(self.binding, input.seq),
+                kind,
+                millis(&input.observed_at)?,
+            ])?;
+        Ok(result)
     }
 
     fn record(&mut self, input: &HistoryInput) -> Result<Option<Recorded>, RecordError> {
@@ -519,7 +520,7 @@ fn applied(
     connection: &Connection,
     binding: &LaunchBinding,
     input: &HistoryInput,
-) -> Outcome<Option<Option<Recorded>>> {
+) -> Outcome<Option<HistoryResult>> {
     let kind: Option<String> = connection
         .prepare_cached("SELECT kind FROM applied_inputs WHERE input_key = ?1")?
         .query_row([input_key(binding, input.seq)], |row| row.get(0))
@@ -527,8 +528,10 @@ fn applied(
     let Some(kind) = kind else {
         return Ok(None);
     };
-    if kind == NO_CHANGE {
-        return Ok(Some(None));
+    match kind.as_str() {
+        NO_CHANGE => return Ok(Some(HistoryResult::Committed(None))),
+        REFUSED => return Ok(Some(HistoryResult::Refused)),
+        _ => {}
     }
     let damaged = || WriteFailure::new(Remedy::Replace, "a recorded change is missing");
     let found: Option<(String, bool)> = connection
@@ -544,12 +547,12 @@ fn applied(
         )
         .optional()?;
     let (node_id, is_new_node) = found.ok_or_else(damaged)?;
-    Ok(Some(Some(Recorded {
+    Ok(Some(HistoryResult::Committed(Some(Recorded {
         kind: HistoryNodeKind::parse(&kind).ok_or_else(damaged)?,
         node_id: node_id.try_into().map_err(|_| damaged())?,
         is_new_node,
         observed_at: input.observed_at.clone(),
-    })))
+    }))))
 }
 
 /// Key of an input. The same for every attempt in one process run and one database.

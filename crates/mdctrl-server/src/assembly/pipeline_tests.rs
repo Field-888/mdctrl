@@ -1063,3 +1063,21 @@ fn only_a_scan_tells_what_became_of_a_missing_document() {
     bench.gap(Gap::Deleted);
     assert_eq!(bench.history(), ["Deleted"]);
 }
+
+/// The queue leaves out an observation that a newer one of the same document replaces, so there is
+/// no answer to it.
+#[test]
+fn a_replaced_observation_does_not_hold_up_the_comparison() {
+    let mut bench = Bench::with("# A");
+    *bench.is_quick.borrow_mut() = false;
+    let path = bench.path.clone();
+    bench.pipeline.reconcile(&path, None);
+    assert_eq!(bench.pipeline.resubmitted(), 1);
+    bench.read("# B");
+    bench.parse("# B");
+    let newest = bench.received.borrow().last().cloned().unwrap();
+    bench
+        .pipeline
+        .history_finished(&ack(&newest, HistoryState::Synced));
+    assert_eq!(bench.pipeline.resubmitted(), 0);
+}

@@ -122,7 +122,7 @@ CREATE TABLE applied_inputs (
 | 版本 | `paths` 中的三列是最后可读版本。跨重启只比较 `fingerprint`，`revision` 只在同一 `launch_seq` 内有意义 |
 | `history_meta` | `workspace_id`、`id_era`、`launch_seq`、`restored_from` |
 | 标识 | 节点为 `hn{era}-{seq}`，change 为 `hc{era}-{seq}`，`era` 是毫秒时间加 8 位随机十六进制，新建库时生成。对外是不透明字符串 |
-| 连接 | 一个写连接，`foreign_keys = ON`，`synchronous = FULL`。默认 WAL，网络文件系统和 WSL 挂载盘使用 DELETE |
+| 连接 | 一个写连接，`foreign_keys = ON`，`synchronous = FULL`。默认 WAL，网络文件系统和 WSL 挂载盘使用 DELETE。这类位置没有可靠的共享内存，而文件可能还是在本地盘上留下的 WAL 模式，因此第一次读取之前先设 `locking_mode = EXCLUSIVE`，转为 DELETE 后恢复 `NORMAL` |
 | schema 版本 | `PRAGMA user_version = 1`，与 `meta.toml` 的 `schema_version` 相同 |
 
 没有建立长期设计中的 `last_node`、`open_series`、`absorbed_by` 和 Git 相关列。前两列可以由现有数据推出，其余在对应功能加入时新增。
@@ -152,16 +152,20 @@ pub(crate) struct KnownPath {
 ```
 
 1. 按文件名处理上次中断的安装：删除 `history.db.prep-*`。存在唯一的 `history.db.ready-*` 时先检查它，再继续安装。
-2. 打开 `history.db`，执行 `PRAGMA quick_check`，核对 `user_version` 与 `workspace_id`。
+2. 打开 `history.db`，执行 `PRAGMA quick_check`，核对 `user_version`、各表的列与 `workspace_id`。
 3. 按[启动序号的绑定规则](#31-启动序号与重连)取得 `launch_seq`，读取 `known` 列表。
 
 | 情况 | 处理 |
 | --- | --- |
 | 文件不存在 | 新建。先在 `history.db.prep-{T}` 中建表并写入新的 `id_era`，检查后改名为 `history.db.ready-{T}`，再改名为 `history.db` |
-| `quick_check` 失败或不是数据库 | 连同 `-wal`、`-shm`、`-journal` 改名为 `history.db.corrupt-{T}`，再按上一行新建，`restored_from` 记为 `new`。日志以 `error` 级别记录历史缺失 |
+| `quick_check` 失败、不是数据库、缺少表或列、元数据无效 | 连同 `-wal`、`-shm`、`-journal` 改名为 `history.db.corrupt-{T}`，再按上一行新建，`restored_from` 记为 `new`。日志以 `error` 级别记录历史缺失 |
 | `user_version` 大于 1，或 `workspace_id` 不符 | `workspace.state_invalid`，启动失败，文件保持原样 |
 | 存在多个 `ready` 文件 | 同上，不猜测使用哪一个 |
 | 权限不足、磁盘满，无法打开也无法新建 | `Unavailable`，启动继续，全部观察进入补记队列 |
+
+`quick_check` 不检查文本是否为有效的 UTF-8。`paths` 中无法读取的行不进入 `known`，记入错误日志；某篇文档的行无法读取时，只有该路径停止写入，见[第 4.3 节](#43-恢复聚合)。
+
+运行中发现库内数据损坏时，历史线程记下该库的 `id_era`。重新打开时只隔离 `id_era` 相同的库，因此新库安装后若打开失败，下次重试不会把它也隔离。
 
 MVP1 没有旧 schema，所以没有备份可供恢复。文件名与长期恢复顺序一致，以后加入备份时可以直接沿用。旧历史始终保留在 `corrupt` 文件中，不自动删除。
 
@@ -277,7 +281,7 @@ flowchart TB
 
 核验在新的读事务中进行，查询整批的键。一批在同一个事务里提交，所以要么全部存在，要么全部不存在：全部存在时按已提交处理，从库中读取结果并发布 `history.changed`；全部不存在时使用原来的键重写整批；只存在一部分说明库内数据不合规则，按损坏处理。连接本身已不可用时先重新打开，再核验。
 
-`applied_inputs.kind` 保存该观察产生的 change 类型，没有产生 change 时为 `None`。核验据此从库中取回原来的结果。
+`applied_inputs.kind` 保存该观察产生的 change 类型，没有产生 change 时为 `None`，所属路径已停止写入时为 `Refused`。核验据此从库中取回原来的结果。`Refused` 也必须写入键，否则同一批的其他观察落盘后，核验会误以为只落盘了一部分。
 
 本次运行写入的键不在运行期间清理，只在下一次进程启动时随 `launch_seq` 递增一并删除。每条观察只占一行短文本，长时间运行也不会明显增大数据库。
 
@@ -383,7 +387,7 @@ pub(crate) enum HistoryNotice {
 
 1. 历史线程取得绑定后按序补完队列（空队列直接继续），在一个读事务中取得全部已知路径，清除标记，以 `ReconcileNeeded` 交给分派线程。
 2. 有扫描正在进行时（包括初扫），分派线程保留这份列表，完成后再继续。
-3. 分派线程逐个处理“清单路径 ∪ 已知路径”，每次最多 256 个，中间照常处理其他消息。重新提交而未得到结果的观察达到 1024 条时暂停，避免对账自身使队列溢出：
+3. 分派线程逐个处理“清单路径 ∪ 已知路径”，每次最多 256 个，中间照常处理其他消息。重新提交而未得到结果的观察达到 1024 条时暂停，避免对账自身使队列溢出。每条路径只计最新的一条，因为被较新观察合并掉的输入不会有结果：
 
 | 路径的情况 | 处理 |
 | --- | --- |

@@ -361,3 +361,33 @@ fn a_panic_ends_the_history_only() {
     assert!(inbox.try_recv().is_ok());
     assert!(!queue.push(present(2, "a.md", "B", 1_001)));
 }
+
+/// A document whose rows contradict each other must not make a complete transaction look
+/// incomplete.
+#[test]
+fn a_refused_document_does_not_condemn_the_database() {
+    let mut bench = Bench::new();
+    bench.observe(vec![present(1, "a.md", "A", 1_000)]);
+    let connection = rusqlite::Connection::open(bench.place.file("history.db")).unwrap();
+    connection
+        .execute("UPDATE paths SET current_node = NULL", [])
+        .unwrap();
+    connection.close().unwrap();
+    let mut bench = Bench::started(bench.place, None);
+    for step in [Step::Commit, Step::Committed] {
+        let seq = if step == Step::Commit { 2 } else { 4 };
+        let text = format!("{seq}");
+        bench.fail(step, ffi::SQLITE_IOERR);
+        bench.observe(vec![
+            present(seq, "a.md", &text, 1_001),
+            present(seq + 1, "b.md", &text, 1_002),
+        ]);
+        bench.repair();
+        let report = bench.replay();
+        assert_eq!(answers(&report), (vec![seq + 1], vec![seq]));
+        assert_eq!(report.acks[0].result, HistoryResult::Refused);
+        assert!(is_synced(&report));
+    }
+    let names = bench.place.names();
+    assert!(!names.iter().any(|name| name.contains("corrupt")));
+}

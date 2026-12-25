@@ -76,8 +76,10 @@ pub(crate) struct Pipeline {
     deadlines: BTreeMap<InputSeq, (Instant, DocumentPath)>,
     /// Documents that were published before their last observation was recorded.
     unrecorded: BTreeMap<DocumentPath, InputSeq>,
-    /// Published observations that were handed over again and are not answered yet.
-    resubmitted: BTreeSet<InputSeq>,
+    /// Published observations that were handed over again and are not answered yet. History may
+    /// leave one out without an answer when a newer one of the same document follows, so only the
+    /// newest counts.
+    resubmitted: BTreeMap<DocumentPath, InputSeq>,
     /// History is not up to date, or it is not known whether it is.
     is_history_behind: bool,
     clock: Arc<dyn Clock>,
@@ -139,7 +141,7 @@ impl Pipeline {
             unresolved: undeleted.map(|known| known.path).collect(),
             deadlines: BTreeMap::new(),
             unrecorded: BTreeMap::new(),
-            resubmitted: BTreeSet::new(),
+            resubmitted: BTreeMap::new(),
             is_history_behind: false,
             catalog: Catalog::new(clock.as_ref()),
             clock,
@@ -249,7 +251,9 @@ impl Pipeline {
     /// Accepts the late answer of history. A document that is published already only gets the new
     /// state of its history, because nothing else changed.
     pub(crate) fn history_finished(&mut self, ack: &HistoryAck) {
-        self.resubmitted.remove(&ack.seq);
+        if self.resubmitted.get(&ack.path) == Some(&ack.seq) {
+            self.resubmitted.remove(&ack.path);
+        }
         if self.unrecorded.get(&ack.path) == Some(&ack.seq) {
             match ack.result {
                 HistoryResult::Committed(_) => self.set_recorded(&ack.path),
@@ -361,7 +365,7 @@ impl Pipeline {
         self.unrecorded.insert(path.clone(), seq);
         if let Some(history) = &mut self.history {
             if history.observe(input).is_none() {
-                self.resubmitted.insert(seq);
+                self.resubmitted.insert(path.clone(), seq);
             }
             if published.observed_at != published.changed_at {
                 history.touch(path, &published.observed_at);
@@ -513,6 +517,7 @@ impl Pipeline {
         }
         let (observation, document) = self.catalog.prepare(path, candidate);
         self.unresolved.remove(path);
+        self.resubmitted.remove(path);
         let seq = self.next_input();
         let result = match &mut self.history {
             Some(history) => history.observe(HistoryInput::new(seq, &observation)),
