@@ -305,14 +305,14 @@ fn view(fixture: &mut Fixture, name: &str, target: Option<SourceSpan>) -> View {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum Verdict {
+pub(super) enum Verdict {
     Match,
     Mismatch,
     Unknown,
 }
 
 /// Compares a view with a snippet, as far as these tests need the rules of the client.
-fn compare(view: &View, snippet: &SearchSnippet) -> Verdict {
+pub(super) fn compare(view: &View, snippet: &SearchSnippet) -> Verdict {
     let original = |range: SourceSpan| -> String {
         let start = snippet.source_span.start();
         assert_eq!(start.line(), snippet.source_span.end().line());
