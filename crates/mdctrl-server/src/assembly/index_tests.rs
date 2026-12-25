@@ -273,7 +273,7 @@ fn an_index_that_cannot_be_used_is_built_again() {
         move |path: &Path| Connection::open(path).unwrap().execute_batch(sql).unwrap()
     };
     type Damage = Box<dyn Fn(&Path)>;
-    let damages: [(&str, Damage); 9] = [
+    let damages: [(&str, Damage); 10] = [
         (
             "text",
             Box::new(|path| std::fs::write(path, "damaged").unwrap()),
@@ -301,6 +301,10 @@ fn an_index_that_cannot_be_used_is_built_again() {
             Box::new(change(
                 "UPDATE index_meta SET value = '0' WHERE key = 'index_version'",
             )),
+        ),
+        (
+            "directory",
+            Box::new(|path| std::fs::remove_dir_all(path.parent().unwrap()).unwrap()),
         ),
         (
             "foreign log",

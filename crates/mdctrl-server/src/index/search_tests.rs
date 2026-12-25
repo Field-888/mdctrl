@@ -285,6 +285,8 @@ fn random_queries_find_what_the_rule_says() {
         "title: 中\n",
         "---\n",
         "\t",
+        "\r",
+        "\r\n",
         "_",
         "\u{202e}",
     ];

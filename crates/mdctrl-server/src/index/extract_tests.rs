@@ -230,6 +230,7 @@ fn any_mixture_of_syntax_keeps_the_mapping() {
         "$",
         "$$\n",
         "\r\n",
+        "\r",
         "\t",
         "\u{3000}",
         "\u{1}",

@@ -101,4 +101,4 @@ embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联
 | `sha2` 0.11 | 内容指纹与 WorkspaceId | MIT OR Apache-2.0 |
 | `toml` 1.2 | 读取配置与 `meta.toml` | MIT OR Apache-2.0 |
 
-对二进制体积的影响尚未测量。其余已批准的依赖由使用它们的任务加入，见 [interfaces.md 第 8.2 节](interfaces.md#82-接口与依赖决策)。
+`libsimple` 使 release 程序增大约 866 KB，其余依赖对体积的影响尚未测量。其余已批准的依赖由使用它们的任务加入，见 [interfaces.md 第 8.2 节](interfaces.md#82-接口与依赖决策)。
