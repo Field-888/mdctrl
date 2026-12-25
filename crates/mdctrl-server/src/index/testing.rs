@@ -42,15 +42,11 @@ impl Lines {
     pub(super) fn cut(&self, span: SourceSpan) -> String {
         let index = |number: u32| number as usize - 1;
         let (start, end) = (span.start(), span.end());
+        let lines = &self.0[index(start.line())..=index(end.line())];
         let mut found = String::new();
-        for line in index(start.line())..=index(end.line()) {
-            let characters = &self.0[line];
-            let is_last = line == index(end.line());
-            let from = if line == index(start.line()) {
-                index(start.column())
-            } else {
-                0
-            };
+        for (line, characters) in lines.iter().enumerate() {
+            let is_last = line + 1 == lines.len();
+            let from = if line == 0 { index(start.column()) } else { 0 };
             let to = if is_last {
                 index(end.column())
             } else {
