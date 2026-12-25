@@ -1,10 +1,9 @@
 //! Shared document models and layouts, debouncing and parsing.
 //!
-//! [`PathSlot`] and [`PathDebouncer`](debounce::PathDebouncer) are state machines without clock and
+//! [`PathSlot`] and [`PathDebouncer`] are state machines without clock and
 //! input or output. The pipeline in `assembly` connects them with reading and history.
 
 mod cache;
-#[cfg_attr(not(test), expect(dead_code, reason = "fed by the watcher, SV-14"))]
 mod debounce;
 mod limits;
 mod pool;
@@ -12,6 +11,7 @@ mod request;
 mod slot;
 
 pub(crate) use cache::ModelCache;
+pub(crate) use debounce::PathDebouncer;
 pub(crate) use limits::{MAX_DOCUMENT_BYTES, model_key, rules_version};
 #[cfg(test)]
 pub(crate) use pool::ParsedDocument;

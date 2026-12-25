@@ -17,6 +17,7 @@ mod writer;
 
 use std::time::Instant;
 
+use mdctrl_core::workspace::HistorySeriesConfig;
 use mdctrl_core::{
     DocumentObservation, DocumentState, ErrorReport, HistoryNodeKind, ObservationSource,
     SeriesPolicy,
@@ -119,6 +120,17 @@ pub(crate) trait Recorder {
 
     /// Notes that every difference of this round was handed over.
     fn reconciled(&mut self, round: u64);
+
+    /// Uses another policy once everything that was accepted before is recorded.
+    fn set_policy(&mut self, policy: SeriesPolicy);
+}
+
+pub(crate) fn series_policy(series: &HistorySeriesConfig) -> SeriesPolicy {
+    SeriesPolicy {
+        idle_ms: series.idle_ms,
+        span_ms: series.span_ms,
+        max_changes: series.max_changes,
+    }
 }
 
 /// Side of the dispatcher. Dropping it ends the thread, which records everything it has accepted.
@@ -131,12 +143,7 @@ impl HistoryHandle {
         place: HistoryPlace,
         database: HistoryDatabase,
     ) -> Result<Self, ErrorReport> {
-        let series = &context.config.active().effective.history.series;
-        let policy = SeriesPolicy {
-            idle_ms: series.idle_ms,
-            span_ms: series.span_ms,
-            max_changes: series.max_changes,
-        };
+        let policy = series_policy(&context.config.active().effective.history.series);
         if matches!(database, HistoryDatabase::Unavailable) {
             let at = context.host.clock.instant() + FIRST_PAUSE;
             context.links.timers.set(at, ReplayLagged);
@@ -175,5 +182,9 @@ impl Recorder for HistoryHandle {
 
     fn reconciled(&mut self, round: u64) {
         self.0.reconciled(round);
+    }
+
+    fn set_policy(&mut self, policy: SeriesPolicy) {
+        self.0.set_policy(policy);
     }
 }

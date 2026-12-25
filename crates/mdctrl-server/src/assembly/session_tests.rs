@@ -40,10 +40,12 @@ use super::tests::{Probe, Server, Started, all_services, empty_list, error_code}
 use super::workspace_tests::{Gate, Prepared, catalog, contents, gated, names, wait_until};
 use crate::dispatch::{CommandBody, InternalCommand, WorkerMessage, report_to_error_info};
 use crate::index::IndexStep;
+use crate::logging::Log;
 use crate::transport::{ClientError, EmbeddedClient, ServerMessage};
 use crate::util::testing::{TestChild, child_task};
 use crate::workspace::Host;
 use crate::workspace::testing::{Access, HookedFs, RealFs};
+use crate::workspace::watch_testing::FakeWatcher;
 
 /// Longer than anything here takes. Only a failure waits for it.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -920,6 +922,95 @@ fn log_records(root: &Path) -> Vec<serde_json::Value> {
 }
 
 const DEBUG_LOG: &str = "[logging]\nlevel = \"debug\"\nformat = \"json\"\n";
+
+/// The part of E-02, E-09 and E-15 with changes that the system reports.
+#[test]
+fn a_client_hears_about_changes_of_others() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    let root = prepared.directory.path().to_path_buf();
+    let options = prepared.options(StartupMode::Full);
+    let started = start_with(&prepared.host, &options, catalog(), build_services);
+    let (handle, mut client, _) = connect(started);
+    wait_for_scan(&mut client);
+    let scopes = vec![EventScope::Workspace, EventScope::Document(path())];
+    client.subscribe(scopes, None).unwrap();
+    // Every topic with its scope, in the order of arrival. History and the index are left out.
+    let mut next = |topic: &EventTopic| loop {
+        let event = next_event(&mut client);
+        let text = serde_json::to_string(&event).unwrap();
+        assert!(!text.contains(&*root.to_string_lossy()), "{text}");
+        if event.topic == *topic {
+            break event;
+        }
+        // The other document has no subscription.
+        assert_ne!(
+            event.scope,
+            EventScope::Document(DocumentPath::new("b.md").unwrap())
+        );
+    };
+    let changed_topic = mdctrl_protocol::domain::document::topics::CHANGED;
+    prepared.directory.write("a.md", "# Changed\n");
+    let event = next(&changed_topic);
+    assert_eq!(event.scope, EventScope::Document(path()));
+    let changed: DocumentChangedEvent = codec::decode_value(&event.payload).unwrap();
+    assert_eq!(changed.reason, DocumentChangedReason::Modified);
+
+    std::fs::rename(root.join("b.md"), root.join("c.md")).unwrap();
+    let event = next(&workspace_domain::topics::SCAN_UPDATED);
+    assert_eq!(event.scope, EventScope::Workspace);
+
+    let exclude = "[workspace]\nexclude = [\"c.md\"]\n";
+    prepared.directory.write("mdctrl.toml", exclude);
+    let event = next(&workspace_domain::topics::CONFIG_CHANGED);
+    assert_eq!(event.scope, EventScope::Workspace);
+    let changed: workspace_domain::WorkspaceConfigChangedEvent =
+        codec::decode_value(&event.payload).unwrap();
+    assert_eq!(changed.changed_paths, ["workspace.exclude"]);
+    wait_until(|| {
+        let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 10)));
+        names(&reply.into_data().unwrap()) == ["a.md"]
+    });
+    let reply = ask::<DocumentOutlinePrimitive>(&mut client, outline());
+    assert_eq!(reply.into_data().unwrap().nodes[0].title, "Changed");
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// The part of A-02 about the watcher.
+#[test]
+fn a_server_without_a_watcher_answers_and_stops() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    for mode in [StartupMode::Full, StartupMode::Inspect] {
+        let watcher = FakeWatcher::default();
+        watcher.refuse(Some("no more instances"));
+        let (log, messages) = Log::recording();
+        let host = Host {
+            watch: watcher.host(),
+            log,
+            ..prepared.host.clone()
+        };
+        let catalog = match mode {
+            StartupMode::Full => catalog(),
+            StartupMode::Inspect => build_catalog(mode).unwrap(),
+        };
+        let started = start_with(&host, &prepared.options(mode), catalog, build_services);
+        let (handle, mut client, _) = connect(started);
+        wait_for_scan(&mut client);
+        let mut expected = Vec::new();
+        if mode == StartupMode::Full {
+            assert!(ask::<DocumentOutlinePrimitive>(&mut client, outline()).is_ok());
+            expected.push(
+                "Warn: changes are not watched, the files are checked every 10 s instead: \
+                 no more instances",
+            );
+        }
+        client.close().unwrap();
+        handle.shutdown().unwrap();
+        // Inspection looks at the files once.
+        assert_eq!(watcher.starts(), expected.len());
+        assert_eq!(*messages.lock().unwrap(), expected);
+    }
+}
 
 /// The part of A-02 and A-14 that needs a whole server.
 #[test]

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use mdctrl_core::SeriesPolicy;
 use mdctrl_protocol::{DocumentPath, Timestamp};
 
 use super::HistoryInput;
@@ -20,6 +21,7 @@ struct State {
     touches: BTreeMap<DocumentPath, Timestamp>,
     is_replay: bool,
     reconciled: Option<u64>,
+    policy: Option<SeriesPolicy>,
     is_stopped: bool,
     /// The thread has ended because of a defect.
     is_closed: bool,
@@ -31,7 +33,8 @@ pub(super) struct Work {
     /// In the order in which they were made, at most [`BATCH`].
     pub inputs: Vec<HistoryInput>,
     pub omitted: Omitted,
-    /// More observations are waiting. Touches, a finished round and the end come after them.
+    /// More observations are waiting. Touches, a finished round, another policy and the end come
+    /// after them.
     pub has_more: bool,
     /// Documents that were seen again after their last observation.
     pub touches: BTreeMap<DocumentPath, Timestamp>,
@@ -39,6 +42,8 @@ pub(super) struct Work {
     pub is_replay: bool,
     /// Every observation of this round has been handed over.
     pub reconciled: Option<u64>,
+    /// Policy for the observations that follow.
+    pub policy: Option<SeriesPolicy>,
     /// Nothing follows.
     pub is_last: bool,
 }
@@ -84,6 +89,10 @@ impl HistoryQueue {
         self.change(|state| state.reconciled = Some(round));
     }
 
+    pub(super) fn set_policy(&self, policy: SeriesPolicy) {
+        self.change(|state| state.policy = Some(policy));
+    }
+
     /// Lets the thread end after everything that is in the queue.
     pub(super) fn stop(&self) {
         self.change(|state| state.is_stopped = true);
@@ -106,6 +115,7 @@ impl HistoryQueue {
                 && state.touches.is_empty()
                 && !state.is_replay
                 && state.reconciled.is_none()
+                && state.policy.is_none()
                 && !state.is_stopped
         });
         if !state.inputs.is_empty() {
@@ -124,6 +134,7 @@ impl HistoryQueue {
         if !work.has_more {
             work.touches = std::mem::take(&mut state.touches);
             work.reconciled = state.reconciled.take();
+            work.policy = state.policy.take();
             work.is_last = state.is_stopped;
         }
         work
@@ -155,7 +166,7 @@ impl HistoryQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::testing::present;
+    use crate::history::testing::{POLICY, present};
 
     fn at(millis: i64) -> Timestamp {
         Timestamp::from_unix_millis(millis).unwrap()
@@ -174,15 +185,18 @@ mod tests {
         }
         queue.touch(&path("b.md"), &at(3));
         queue.reconciled(1);
+        queue.set_policy(POLICY);
         queue.stop();
         let first = queue.take(None);
         assert_eq!((first.inputs.len(), first.has_more), (BATCH, true));
         assert!(first.touches.is_empty() && first.reconciled.is_none() && !first.is_last);
+        assert_eq!(first.policy, None);
         let second = queue.take(None);
         assert_eq!((second.inputs.len(), second.has_more), (1, false));
         // The observation of `a.md` is newer than its touch.
         assert_eq!(second.touches, BTreeMap::from([(path("b.md"), at(3))]));
         assert_eq!((second.reconciled, second.is_last), (Some(1), true));
+        assert_eq!(second.policy, Some(POLICY));
     }
 
     #[test]

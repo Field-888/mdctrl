@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mdctrl_core::workspace::HistorySeriesConfig;
 use mdctrl_core::{BusEvent, DocumentState, ErrorReport, EventTopic, ObservationSource};
 use mdctrl_protocol::domain::common::HistoryState;
 use mdctrl_protocol::domain::document::{DocumentChangedReason, topics};
@@ -20,7 +21,7 @@ use crate::assembly::StartupMode;
 use crate::dispatch::{Found, PathReady};
 use crate::history::{
     HistoryAck, HistoryDatabase, HistoryHandle, HistoryInput, HistoryResult, InputSeq, KnownPath,
-    Recorder,
+    Recorder, series_policy,
 };
 use crate::model::{
     Candidate, Change, Committing, ModelAnswer, ModelCache, ModelRequest, ParseDone, ParseJob,
@@ -189,6 +190,16 @@ impl Pipeline {
         self.catalog.existing().chain(coming).cloned().collect()
     }
 
+    /// Returns whether documents exist in a directory, as far as is known.
+    pub(crate) fn has_below(&self, directory: &DocumentPath) -> bool {
+        let is_below = |path: &DocumentPath| {
+            let rest = path.as_str().strip_prefix(directory.as_str());
+            rest.is_some_and(|rest| rest.starts_with('/'))
+        };
+        self.catalog.has_below(directory, is_below)
+            || (self.slots.iter()).any(|(path, slot)| slot.is_coming() && is_below(path))
+    }
+
     /// Documents of an earlier run about which nothing is known in this one.
     pub(crate) fn unresolved(&self) -> Vec<DocumentPath> {
         let unresolved = self.unresolved.iter();
@@ -302,6 +313,13 @@ impl Pipeline {
     pub(crate) fn replay_history(&mut self) {
         if let Some(history) = &mut self.history {
             history.replay();
+        }
+    }
+
+    /// Uses other limits for the next observations.
+    pub(crate) fn set_series(&mut self, series: &HistorySeriesConfig) {
+        if let Some(history) = &mut self.history {
+            history.set_policy(series_policy(series));
         }
     }
 

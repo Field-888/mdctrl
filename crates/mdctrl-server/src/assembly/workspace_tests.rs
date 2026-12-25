@@ -44,8 +44,9 @@ use crate::model::parse_document;
 use crate::util::testing::TempDir;
 use crate::util::{Clock, IdSource, ManualClock, to_timestamp};
 use crate::workspace::testing::{Access, Fs, HookedFs, RealFs, isolated};
+use crate::workspace::watch_testing::silent;
 use crate::workspace::{
-    Host, Reconcile, SharedState, WorkspaceLock, WorkspaceState, initialize, open,
+    Host, Reconcile, SharedState, WatchHost, WorkspaceLock, WorkspaceState, initialize, open,
 };
 use crate::{document, history, index, workspace};
 
@@ -153,12 +154,18 @@ impl Fixture {
     /// Starts with this file system and parser. The index is only looked at, so that nothing but
     /// the test asks for documents.
     pub(super) fn start_with(directory: TempDir, host: Host) -> Self {
-        Self::start_index(directory, host, IndexPlace::inspect)
+        Self::start_watched(directory, host, silent())
+    }
+
+    /// Starts with a watcher. The others never report a change.
+    pub(super) fn start_watched(directory: TempDir, host: Host, watch: WatchHost) -> Self {
+        Self::start_index(directory, Host { watch, ..host }, IndexPlace::inspect)
     }
 
     /// Starts with an index that is kept up to date.
     pub(super) fn start_indexed(directory: TempDir, host: Host) -> Self {
-        Self::start_index(directory, host, IndexPlace::open)
+        let watch = silent();
+        Self::start_index(directory, Host { watch, ..host }, IndexPlace::open)
     }
 
     fn start_index(
@@ -440,7 +447,7 @@ impl Fixture {
         value::<DocumentListPrimitive>(&reply)
     }
 
-    fn list(&mut self) -> DocumentListReply {
+    pub(super) fn list(&mut self) -> DocumentListReply {
         self.list_page(None, page(0, 1000))
     }
 
@@ -456,12 +463,12 @@ impl Fixture {
             .unwrap_or_else(|| panic!("{name} is not listed"))
     }
 
-    fn status(&mut self) -> WorkspaceStatus {
+    pub(super) fn status(&mut self) -> WorkspaceStatus {
         let reply = self.ask::<WorkspaceStatusPrimitive>(WorkspaceStatusRequest {});
         value::<WorkspaceStatusPrimitive>(&reply)
     }
 
-    fn scan_events(&self) -> Vec<WorkspaceScanUpdatedEvent> {
+    pub(super) fn scan_events(&self) -> Vec<WorkspaceScanUpdatedEvent> {
         let events = self.events.take().into_iter();
         let events = events.filter(|event| {
             event.topic != document_domain::topics::CHANGED

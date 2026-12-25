@@ -1,6 +1,4 @@
-//! Workspace discovery, locking, initialization, configuration and scanning.
-//!
-//! SV-14 adds the watcher, periodic scans and reloading of the configuration.
+//! Workspace discovery, locking, initialization, configuration, scanning and watching.
 
 mod anchor;
 #[cfg(test)]
@@ -18,6 +16,7 @@ mod meta;
 mod open;
 mod path;
 mod read;
+mod refresh;
 #[cfg(all(test, unix))]
 mod replacement_tests;
 mod resources;
@@ -33,6 +32,7 @@ mod state;
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
+mod watch;
 
 use crate::dispatch::CommandBody;
 
@@ -56,6 +56,8 @@ pub(crate) use service::{SharedState, handle, service, start};
 #[cfg(test)]
 pub(crate) use state::WorkspaceState;
 pub(crate) use state::{Demand, ScanCompleted};
+#[cfg(test)]
+pub(crate) use watch::{WatchHost, WatchSignal, testing as watch_testing};
 
 /// Compares the whole workspace with the published state again.
 pub(crate) struct Reconcile;

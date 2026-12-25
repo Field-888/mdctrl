@@ -323,6 +323,19 @@ impl Catalog {
             .map(|(path, _)| path)
     }
 
+    /// Returns whether a document exists for which `is_below` holds. Those follow the directory in
+    /// the order of the paths, except for names that continue its own.
+    pub(crate) fn has_below(
+        &self,
+        directory: &DocumentPath,
+        is_below: impl Fn(&DocumentPath) -> bool,
+    ) -> bool {
+        let following = self.documents.range(directory.clone()..);
+        let mut following =
+            following.take_while(|(path, _)| path.as_str().starts_with(directory.as_str()));
+        following.any(|(path, published)| is_visible(published) && is_below(path))
+    }
+
     /// Returns whether the listing no longer shows the current state.
     pub(crate) fn is_changed(&self) -> bool {
         self.is_changed

@@ -157,6 +157,12 @@ impl Worker {
         } else {
             self.touch_at = None;
         }
+        if let Some(policy) = work.policy {
+            if let Some(writer) = &mut self.writer {
+                writer.set_policy(policy.clone());
+            }
+            self.policy = policy;
+        }
         for ack in &acks {
             unanswered.remove(&ack.seq);
         }

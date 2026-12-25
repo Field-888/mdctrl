@@ -152,15 +152,15 @@ sequenceDiagram
   C->>D: 6 启动分派线程并移交 ServiceContext
   D->>D: 7 构造 Bus，注册服务，核对原语目录
   D->>B: 8 启动 history、index、io、parse、query 线程
-  D->>B: 9 建立监听，失败则登记轮询
-  D->>B: 10 启动初扫
+  D->>B: 9 启动监听线程
+  D->>B: 10 启动初扫，由它建立监听，失败则轮询
   D-->>C: 11 Ready
   C-->>C: 返回 EmbeddedClient（Handshaking）
 ```
 
 transport 在分派线程启动之前创建。此时分派队列为空，`attach_events` 不会因为工作线程先占满队列而失败，服务启动过程中产生的事件也不会漏掉。client 仍然在收到 `Ready` 之后才交给调用方。
 
-`start_embedded` 在第 11 步后返回，不等待初扫和索引。此时已经满足握手条件：根可服务、持久状态已恢复、处理器已注册、监听或轮询已经安排。
+`start_embedded` 在第 11 步后返回，不等待初扫和索引。此时已经满足握手条件：根可服务、持久状态已恢复、处理器已注册、监听或轮询已经安排。监听由扫描线程在初扫中[逐个目录建立](workspace.md#61-监听范围)，能否建立不影响启动。
 
 | 阶段 | 失败时的结果 |
 | --- | --- |
@@ -171,7 +171,7 @@ transport 在分派线程启动之前创建。此时分派队列为空，`attach
 | 4 索引库 | 任何失败都不影响启动，状态为 `Missing` 或 `Error`，随后自动重建 |
 | 5 transport | 返回其错误并回收全部资源 |
 | 6～8 分派、注册与工作线程 | 线程创建失败或目录不一致时返回 `internal` 并回收已启动的线程 |
-| 9 监听 | 改用轮询，不影响启动 |
+| 9 监听 | 线程创建失败时返回 `internal` 并回收资源。监听建立失败时改用轮询，不影响启动 |
 | 10～11 初扫与就绪通知 | 无法调度初扫或就绪通道断开时返回 `internal` 并回收资源。扫描中的枚举失败由 `ScanSummary` 报告 |
 
 ### 3.2 逆序回收
@@ -333,7 +333,12 @@ pub(crate) type Resume<T> =
 
 | 内部命令 | 发起时机 | 处理 |
 | --- | --- | --- |
-| `workspace.reconcile` | 监听溢出、轮询到期、忽略规则或配置变化 | 合并为一次待执行的对账 |
+| `workspace.reconcile` | 内部队列溢出、索引需要文档清单 | 合并为一次待执行的对账 |
+| `workspace.poll` | 距上次扫描[一个轮询或对账间隔](workspace.md#64-轮询) | 同上 |
+| `workspace.watch_hints` | 监听线程每 50 ms 一批 | 文档进入防抖，其余安排对账或重新加载配置 |
+| `workspace.read_hinted` | 防抖结束 | 读取提示涉及的文档 |
+| `workspace.rescan` | 目录或规则变化后的等待结束 | 合并为一次待执行的对账 |
+| `workspace.configure` | 配置文件变化 150 ms 后 | 由扫描线程读取配置，结果以 `workspace.config_read` 送回 |
 | `workspace.publish_late` | 历史 1 s 内没有答复 | 以 `lagged` 发布等待中的文档 |
 | `workspace.compare_history` | 历史线程要求[全量对账](history.md#51-恢复后的对账) | 比较一批路径，重新提交有差异的观察 |
 | `workspace.demand` | 请求等待尚未发布的文档或已淘汰的模型 | 提升该路径的读取与解析，必要时安排读取 |

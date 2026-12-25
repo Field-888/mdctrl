@@ -4,18 +4,21 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use mdctrl_core::{BusError, ConfigLayerKind, ConfigWarningKind, ErrorReport};
+use mdctrl_core::{BusError, ConfigWarningKind, ErrorReport};
 use mdctrl_protocol::Warning;
 use mdctrl_protocol::domain::history::warnings::LAGGED;
 use mdctrl_protocol::domain::workspace::{self as wire, WorkspaceStatus, WorkspaceStatusPrimitive};
 
 use super::Reconcile;
-use super::config::ActiveConfig;
+use super::config::{ConfigRead, ConfigStore};
 use super::open::wire_state;
+use super::refresh::{Configure, Poll, ReadHinted, Rescan};
 use super::scan::{ScanBatch, ScanConfirmed, ScanFinished};
 use super::state::{
     CompareHistory, Demand, PublishLate, ReadDone, RefreshListing, RetryReads, WorkspaceState,
+    wire_layer,
 };
+use super::watch::WatchHints;
 use crate::assembly::{RegistrationScope, ServiceContext, ServiceSpec};
 use crate::dispatch::{Answer, CommandBody, QueryOutput, redact_key_path};
 use crate::model::{ModelRequest, ParseDone};
@@ -30,7 +33,7 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
         schema_version: context.workspace.schema_version(),
         state: wire_state(context.workspace.state()),
         display_name: context.display_name.clone(),
-        config_summary: config_summary(context.config.active()),
+        config_summary: config_summary(&context.config),
         scan_summary: state.borrow().summary(),
         lock: Some(context.lock.clone()),
     };
@@ -41,6 +44,7 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
         scope.query::<WorkspaceStatusPrimitive>(move |_| {
             let status = WorkspaceStatus {
                 scan_summary: shared.borrow().summary(),
+                config_summary: config_summary(&config),
                 ..status.clone()
             };
             let mut warnings: Vec<_> = config.active().pinyin_warning().into_iter().collect();
@@ -57,6 +61,16 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
             }))
         })?;
         handle(scope, &state, |state, _: Reconcile| state.scan())?;
+        handle(scope, &state, |state, _: Poll| state.scan())?;
+        handle(scope, &state, |state, _: Rescan| state.scan())?;
+        handle(scope, &state, |state, _: ReadHinted| state.read_hinted())?;
+        handle(scope, &state, |state, _: Configure| state.configure())?;
+        handle(scope, &state, |state, hints: WatchHints| {
+            state.on_hints(hints);
+        })?;
+        handle(scope, &state, |state, read: ConfigRead| {
+            state.on_config(read);
+        })?;
         handle(scope, &state, |state, batch: ScanBatch| {
             state.on_batch(batch);
         })?;
@@ -109,17 +123,15 @@ pub(crate) fn handle<T: CommandBody>(
     })
 }
 
-fn config_summary(config: &ActiveConfig) -> wire::ConfigSummary {
+fn config_summary(store: &ConfigStore) -> wire::ConfigSummary {
+    let config = store.active();
     let layers = &config.effective.layers;
     let sections: BTreeSet<_> = layers
         .iter()
         .flat_map(|layer| layer.values.keys())
         .collect();
     let warnings = config.warnings.iter().map(|warning| wire::ConfigWarning {
-        layer: match warning.layer {
-            ConfigLayerKind::Shared => wire::ConfigLayerKind::Shared,
-            ConfigLayerKind::Local => wire::ConfigLayerKind::Local,
-        },
+        layer: wire_layer(warning.layer),
         // A key can be an absolute path by mistake, and the status is sent to every client.
         key_path: redact_key_path(&warning.key_path),
         kind: match warning.kind {
@@ -128,12 +140,18 @@ fn config_summary(config: &ActiveConfig) -> wire::ConfigSummary {
         },
         message: None,
     });
+    let failure = store.failure().map(|failure| wire::ConfigWarning {
+        layer: wire_layer(failure.layer),
+        key_path: failure.key_path,
+        kind: wire::ConfigWarningKind::ReloadFailed,
+        message: Some(failure.message),
+    });
     wire::ConfigSummary {
         sections: sections
             .into_iter()
             .map(|section| redact_key_path(section))
             .collect(),
-        warnings: warnings.collect(),
+        warnings: failure.into_iter().chain(warnings).collect(),
     }
 }
 

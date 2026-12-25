@@ -61,6 +61,14 @@ impl WorkspaceHandle {
         }
     }
 
+    /// Access to the same directory with other rules.
+    pub(super) fn with_rules(&self, rules: ScanRules) -> Self {
+        Self {
+            rules: Arc::new(rules),
+            ..self.clone()
+        }
+    }
+
     /// Checks a path from a request. Only a path of the document list passes.
     #[cfg_attr(
         not(test),

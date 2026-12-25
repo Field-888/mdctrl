@@ -10,22 +10,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mdctrl_core::{BusEvent, DocumentState, ErrorReport, EventTopic, ObservationSource};
-use mdctrl_protocol::domain::workspace::{ScanState, ScanSummary, topics};
-use mdctrl_protocol::{CoverageReason, DocumentPath, EventScope, Timestamp};
+use mdctrl_core::{
+    BusEvent, ConfigLayerKind, DocumentState, ErrorReport, EventTopic, ObservationSource,
+};
+use mdctrl_protocol::domain::workspace::{
+    self as wire, ScanState, ScanSummary, WorkspaceConfigChangedEvent, topics,
+};
+use mdctrl_protocol::{CoverageReason, DocumentPath, EventScope, Timestamp, Value};
 
 use super::catalog::{Listing, PublishedDocument, ScanProgress, WorkspaceSnapshot};
+use super::config::{AssembleConfig, ConfigRead, ConfigStore, ReloadFailure, changes};
 use super::path::WorkspaceHandle;
 use super::read::{ReadOutcome, UnreadableReason};
+use super::refresh::Refresh;
 use super::rules::ScanRules;
 use super::scan::{
     Absence, Coverage, FileStamp, ScanBatch, ScanConfirmed, ScanEntry, ScanFinished, ScanTask,
 };
+use super::watch::WatchHints;
 use crate::assembly::{
     DocumentChanged, Pipeline, Priority, PriorityPool, READ_THREADS, ServiceContext, ServiceLinks,
     StartupMode, WorkerPool, report_end,
 };
-use crate::dispatch::{CancelToken, CommandBody, Found};
+use crate::dispatch::{CancelToken, CommandBody, Found, redact_key_path, replace_paths};
 use crate::history::{HistoryAck, HistoryNotice, KnownPath, ReplayLagged};
 use crate::logging::Log;
 use crate::model::{Gap, MAX_DOCUMENT_BYTES, ModelCache, ModelRequest, Observed, ParseDone, Seen};
@@ -275,6 +282,9 @@ struct ActiveScan {
     read_meanwhile: BTreeSet<DocumentPath>,
     /// Documents counted without reading them.
     counted: u64,
+    /// Equal metadata proves nothing.
+    reads_all: bool,
+    started: Instant,
 }
 
 /// State of the workspace service.
@@ -300,6 +310,11 @@ pub(crate) struct WorkspaceState {
     /// Another scan that starts when the active one has ended.
     is_requested: bool,
     last_scan_id: u64,
+    /// A scan has ended since the start.
+    has_scanned: bool,
+    refresh: Refresh,
+    config: ConfigStore,
+    assemble_config: AssembleConfig,
     reconciliation: Option<Reconciliation>,
 }
 
@@ -319,6 +334,8 @@ impl WorkspaceState {
         let root = context.workspace.root().path();
         let rules = ScanRules::new(root, &context.config.active().effective)?;
         let workspace = WorkspaceHandle::new(Arc::clone(&host.fs), context.anchor.clone(), rules);
+        let workspace = Arc::new(workspace);
+        let refresh = Refresh::start(context, &workspace)?;
         let log = host.log.clone();
         let scanner = WorkerPool::start(
             &context.threads,
@@ -369,7 +386,7 @@ impl WorkspaceState {
             clock: Arc::clone(&host.clock),
             log: host.log.clone(),
             links: context.links.clone(),
-            workspace: Arc::new(workspace),
+            workspace,
             scanner,
             readers,
             reads: ReadQueue::default(),
@@ -382,6 +399,10 @@ impl WorkspaceState {
             active: None,
             is_requested: false,
             last_scan_id: 0,
+            has_scanned: false,
+            refresh,
+            config: context.config.clone(),
+            assemble_config: host.assemble_config,
             reconciliation: None,
         };
         state.scan();
@@ -433,13 +454,13 @@ impl WorkspaceState {
             return;
         }
         self.last_scan_id += 1;
-        let is_first = self.last_scan_id == 1;
+        let (watch, reads_all) = self.refresh.begin_scan();
         let scan = ActiveScan {
             id: self.last_scan_id,
-            source: if is_first {
-                ObservationSource::InitialScan
-            } else {
+            source: if self.has_scanned {
                 ObservationSource::Reconcile
+            } else {
+                ObservationSource::InitialScan
             },
             cancel: CancelToken::default(),
             seen: BTreeSet::new(),
@@ -450,13 +471,124 @@ impl WorkspaceState {
             awaited: BTreeSet::new(),
             read_meanwhile: BTreeSet::new(),
             counted: 0,
+            reads_all,
+            started: self.clock.instant(),
         };
         self.scanner.submit(ScanTask::Enumerate {
             scan_id: scan.id,
             workspace: Arc::clone(&self.workspace),
             cancel: scan.cancel.clone(),
+            // Inspection uses what the start has found.
+            config: (self.mode == StartupMode::Full).then_some(self.assemble_config),
+            watch,
         });
         self.active = Some(scan);
+    }
+
+    /// Starts over with other rules.
+    fn restart_scan(&mut self) {
+        if let Some(scan) = self.active.take() {
+            scan.cancel.cancel();
+            if scan.reads_all {
+                self.refresh.read_all();
+            }
+        }
+        // The new scan answers every request.
+        self.is_requested = false;
+        self.scan();
+    }
+
+    /// Follows the hints of the watcher.
+    pub(super) fn on_hints(&mut self, hints: WatchHints) {
+        let pipeline = &self.pipeline;
+        if self
+            .refresh
+            .on_hints(hints, |path| pipeline.has_below(path))
+        {
+            self.scan();
+        }
+    }
+
+    pub(super) fn read_hinted(&mut self) {
+        for path in self.refresh.take_due() {
+            self.read(&path);
+        }
+        self.settle();
+    }
+
+    pub(super) fn configure(&mut self) {
+        self.scanner.submit(ScanTask::Configure {
+            workspace: Arc::clone(&self.workspace),
+            config: self.assemble_config,
+        });
+    }
+
+    /// Puts the configuration into effect if it has changed. If it is not valid, the previous one
+    /// stays.
+    pub(super) fn on_config(&mut self, read: ConfigRead) {
+        self.scanner.pump();
+        let (active, rules) = match read.0 {
+            None => return,
+            Some(Ok(found)) => found,
+            Some(Err((layer, report))) => return self.reject_config(layer, &report),
+        };
+        let had_failed = self.config.failure().is_some();
+        let Some(old) = self.config.replace(active) else {
+            if had_failed {
+                self.log.info("the configuration files are valid again");
+            }
+            return;
+        };
+        let active = self.config.active();
+        let (old, new) = (&old.effective, &active.effective);
+        for change in changes(old, new) {
+            let redact = |paths: Vec<String>| {
+                let paths = paths.iter().map(|path| redact_key_path(path));
+                paths.collect()
+            };
+            let event = WorkspaceConfigChangedEvent {
+                layer: wire_layer(change.layer),
+                sections: redact(change.sections),
+                changed_paths: redact(change.key_paths),
+                effective_at: self.clock.now(),
+            };
+            let events = &self.links.events;
+            events.publish(topics::CONFIG_CHANGED, EventScope::Workspace, &event);
+        }
+        if old.logging != new.logging {
+            self.log.reload(&new.logging);
+        }
+        self.log.info("the configuration was reloaded");
+        if old.history.series != new.history.series {
+            self.pipeline.set_series(&new.history.series);
+        }
+        let changes_rules = old.workspace != new.workspace
+            || old.index.include_ignored != new.index.include_ignored;
+        if changes_rules {
+            self.workspace = Arc::new(self.workspace.with_rules(rules));
+            self.restart_scan();
+        }
+    }
+
+    fn reject_config(&mut self, layer: ConfigLayerKind, report: &ErrorReport) {
+        let details = report.primary().details();
+        let key_path = match &details {
+            Some(Value::Object(details)) => match details.get("key_path") {
+                Some(Value::String(path)) => redact_key_path(path),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        let failure = ReloadFailure {
+            layer,
+            key_path,
+            // Clients never see absolute paths.
+            message: replace_paths(&report.primary().to_string(), |_| "<path>".to_owned()),
+        };
+        // Every scan reads the files again.
+        if self.config.fail(failure) {
+            self.log.failed("reloading the configuration", report);
+        }
     }
 
     pub(super) fn on_batch(&mut self, batch: ScanBatch) {
@@ -475,7 +607,8 @@ impl WorkspaceState {
                 // A deleted document that is back counts as new.
                 None => true,
                 Some(published) => {
-                    published.document.state() != DocumentState::Present
+                    scan.reads_all
+                        || published.document.state() != DocumentState::Present
                         || published.stamp != Some(stamp)
                         // Another content was read since. These facts are about the older one.
                         || self.pipeline.is_coming(&path)
@@ -503,6 +636,8 @@ impl WorkspaceState {
         };
         let coverage = finished.coverage;
         scan.is_aborted |= coverage.is_aborted;
+        let is_first = scan.source == ObservationSource::InitialScan;
+        self.is_requested |= self.refresh.end_walk(finished.watch, is_first);
         if coverage.is_root_lost || scan.is_root_lost {
             scan.coverage = Some(coverage);
             self.lose_root();
@@ -594,6 +729,7 @@ impl WorkspaceState {
         self.reads.discard_all();
         self.unstable.clear();
         self.busy.clear();
+        self.refresh.forget_hinted();
         self.pipeline.abandon_all();
         let source = match &mut self.active {
             Some(scan) => {
@@ -680,6 +816,7 @@ impl WorkspaceState {
         self.reads.discard(path);
         self.unstable.remove(path);
         self.busy.remove(path);
+        self.refresh.take_hinted(path);
         self.pipeline.forget(path, found);
     }
 
@@ -831,6 +968,7 @@ impl WorkspaceState {
 
     fn observe(&mut self, path: &DocumentPath, outcome: ReadOutcome, read_at: Timestamp) {
         let busy_since = self.busy.remove(path);
+        let is_hinted = self.refresh.take_hinted(path);
         let gap = |gap| Observed::Gap(gap);
         let observed = match outcome {
             ReadOutcome::Readable(content) => Observed::Content(content),
@@ -869,6 +1007,7 @@ impl WorkspaceState {
             }
         };
         let source = match &self.active {
+            _ if is_hinted => ObservationSource::Watch,
             Some(scan) => scan.source,
             None => ObservationSource::Reconcile,
         };
@@ -938,8 +1077,14 @@ impl WorkspaceState {
                 failed_regions: coverage.failed_regions,
                 counted: (self.mode == StartupMode::Inspect).then_some(scan.counted),
             });
+            if state == ScanState::Error && scan.reads_all {
+                self.refresh.read_all();
+            }
+            self.log_scan(state, scan.started);
+            self.has_scanned = true;
             self.has_completed = true;
             self.refresh_listing();
+            self.refresh.end_scan();
             if std::mem::take(&mut self.is_requested) {
                 self.scan();
             }
@@ -954,6 +1099,18 @@ impl WorkspaceState {
         match self.pipeline.next_deadline() {
             Some(at) => self.links.timers.set(at, PublishLate),
             None => self.links.timers.clear::<PublishLate>(),
+        }
+    }
+
+    /// Only the first scan and those without a result are of interest to everybody.
+    fn log_scan(&self, state: ScanState, started: Instant) {
+        let documents = self.pipeline.catalog.existing().count();
+        let duration = self.clock.instant() - started;
+        let message = format!("a scan ended as {state:?} with {documents} documents");
+        if self.has_scanned {
+            self.log.debug(&message);
+        } else {
+            self.log.info_after(&message, duration);
         }
     }
 
@@ -1002,6 +1159,13 @@ impl WorkspaceState {
     #[cfg(test)]
     pub(crate) fn pipeline(&self) -> &Pipeline {
         &self.pipeline
+    }
+}
+
+pub(super) fn wire_layer(layer: ConfigLayerKind) -> wire::ConfigLayerKind {
+    match layer {
+        ConfigLayerKind::Shared => wire::ConfigLayerKind::Shared,
+        ConfigLayerKind::Local => wire::ConfigLayerKind::Local,
     }
 }
 

@@ -134,6 +134,10 @@ impl Writer {
         }
     }
 
+    pub(super) fn set_policy(&mut self, policy: SeriesPolicy) {
+        self.policy = policy;
+    }
+
     /// Records observations in one transaction, all of them or none.
     pub(super) fn write(&mut self, inputs: &[HistoryInput]) -> Outcome<Vec<HistoryAck>> {
         let result = self.try_write(inputs);

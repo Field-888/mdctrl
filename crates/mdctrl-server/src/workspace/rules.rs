@@ -17,6 +17,7 @@ use mdctrl_protocol::{CoverageReason, DocumentPath};
 use super::fs::{Fs, FsKind, RealFs, probe};
 use super::git_rules::{GitRules, GitScope, RuleCache};
 use super::root::{LOCAL_DIR, SHARED_CONFIG, is_internal_name};
+use super::watch::WatchScan;
 
 /// Rules of one configuration.
 #[derive(Clone, Debug)]
@@ -73,13 +74,16 @@ impl ScanRules {
     /// Creates the walk over the canonical `root`. With `only`, it visits nothing but these paths
     /// and the directories that lead to them.
     ///
+    /// Every directory that the walk enters is watched, if there is a `watch`.
+    ///
     /// The walk applies the Git rules, `exclude` for directories, internal directories, nested
     /// workspaces and links. The caller checks the files.
-    pub(crate) fn walk(
+    pub(super) fn walk(
         &self,
         root: &Path,
         only: Option<&BTreeSet<DocumentPath>>,
         refused: &RefusedEntries,
+        watch: Option<&Arc<WatchScan>>,
     ) -> Walk {
         let scope = self.scope(root);
         if scope.state() != GitRules::Usable {
@@ -99,6 +103,7 @@ impl ScanRules {
             scope: Mutex::new(scope),
             follow_symlinks: self.follow_symlinks,
             refused: Arc::clone(refused),
+            watch: watch.cloned(),
         };
         WalkBuilder::new(root)
             // The filter applies the Git rules, so the walk opens no rule file.
@@ -136,6 +141,23 @@ impl ScanRules {
         Ok(!scope.is_ignored(&file, false))
     }
 
+    /// Returns whether the rules let the walk enter a directory below the root.
+    pub(super) fn may_enter(&self, root: &Path, directory: &Path) -> bool {
+        let Ok(relative) = directory.strip_prefix(root) else {
+            return false;
+        };
+        let mut scope = self.scope(root);
+        let mut current = root.to_path_buf();
+        relative.iter().all(|segment| {
+            current.push(segment);
+            let is_left_out = self.exclude.matched(&current, true).is_ignore()
+                || scope.is_ignored(&current, true);
+            // A directory whose rules block it is a gap, which the scan has to report.
+            scope.enter(&current);
+            !is_left_out
+        })
+    }
+
     /// Returns whether Git ignores the workspace as a whole, so that it has no documents.
     pub(super) fn is_root_ignored(&self, root: &Path) -> bool {
         self.scope(root).is_root_ignored()
@@ -166,6 +188,7 @@ struct Filter {
     scope: Mutex<GitScope>,
     follow_symlinks: bool,
     refused: RefusedEntries,
+    watch: Option<Arc<WatchScan>>,
 }
 
 impl Filter {
@@ -200,12 +223,16 @@ impl Filter {
             return false;
         }
         let gap = match is_nested_root(&RealFs, path) {
-            Ok(true) => return false,
+            Ok(true) => {
+                // Its files become documents when the markers are gone.
+                self.enter(path);
+                return false;
+            }
             Ok(false) => match lock(&self.scope).enter(path) {
-                GitRules::Usable => return true,
+                GitRules::Usable => return self.enter(path),
                 GitRules::Unreadable => {
                     self.refuse(Refused::Rules(path.to_path_buf()));
-                    return true;
+                    return self.enter(path);
                 }
                 GitRules::Blocking => CoverageReason::RuleUnavailable,
             },
@@ -213,6 +240,14 @@ impl Filter {
         };
         self.refuse(Refused::Gap(path.to_path_buf(), gap));
         false
+    }
+
+    /// Watches a directory. Always `true`.
+    fn enter(&self, directory: &Path) -> bool {
+        if let Some(watch) = &self.watch {
+            watch.enter(directory);
+        }
+        true
     }
 
     fn refuse(&self, entry: Refused) {

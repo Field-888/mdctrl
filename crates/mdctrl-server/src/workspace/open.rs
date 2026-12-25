@@ -26,6 +26,7 @@ use super::root::{
     LOCAL_DIR, discover_root, display_name, read_markers, resolve_init_root, unchecked,
 };
 use super::server_file::{self, ServerFile, ServerState};
+use super::watch::WatchHost;
 use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::history::StepHook;
 use crate::index::IndexHook;
@@ -43,6 +44,7 @@ pub(crate) struct Host {
     pub clock: Arc<dyn Clock>,
     pub assemble_config: AssembleConfig,
     pub log: Log,
+    pub watch: WatchHost,
     pub parse: Parse,
     pub history_hook: StepHook,
     pub index_hook: IndexHook,
@@ -55,6 +57,7 @@ impl Default for Host {
             clock: Arc::new(SystemClock),
             assemble_config: mdctrl_core::assemble_config,
             log: Log::default(),
+            watch: WatchHost::default(),
             parse: Arc::new(parse_document),
             history_hook: Arc::new(|_| Ok(())),
             index_hook: Arc::new(|_| Ok(())),

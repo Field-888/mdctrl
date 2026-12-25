@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use mdctrl_core::{HistoryNodeKind, ObservationSource};
+use mdctrl_core::{HistoryNodeKind, ObservationSource, SeriesPolicy};
 use mdctrl_protocol::{DocumentFingerprint, HistoryNodeId};
 
 use super::*;
@@ -46,6 +46,8 @@ impl Recorder for TestHistory {
     fn replay(&mut self) {}
 
     fn reconciled(&mut self, _: u64) {}
+
+    fn set_policy(&mut self, _: SeriesPolicy) {}
 }
 
 /// Answers like a history that was empty at the start.

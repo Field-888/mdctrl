@@ -11,6 +11,7 @@ mdctrl-render = { workspace = true }
 mdctrl-protocol = { workspace = true }
 ignore = { workspace = true }
 libsimple = { workspace = true }
+notify = { workspace = true }
 nucleo-matcher = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

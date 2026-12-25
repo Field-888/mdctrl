@@ -61,7 +61,7 @@ fn following(directory: &TempDir) -> WorkspaceHandle {
 
 fn scan(workspace: &WorkspaceHandle) -> (Vec<String>, Coverage) {
     let mut found = Vec::new();
-    let coverage = enumerate(workspace, &Log::default(), &mut |batch| {
+    let coverage = enumerate(workspace, &Log::default(), None, &mut |batch| {
         found.extend(batch.into_iter().map(|entry| entry.path.to_string()));
         true
     });
@@ -546,13 +546,13 @@ fn batches_are_bounded_and_can_stop_the_walk() {
         names.extend(batch.into_iter().map(|entry| entry.path));
         true
     };
-    enumerate(&workspace, &Log::default(), &mut collect).unwrap();
+    enumerate(&workspace, &Log::default(), None, &mut collect).unwrap();
     assert!(sizes.iter().all(|size| *size <= 256), "{sizes:?}");
     assert_eq!(names.len(), 600);
     assert!(names.is_sorted());
 
     let mut calls = 0;
-    let stopped = enumerate(&workspace, &Log::default(), &mut |_| {
+    let stopped = enumerate(&workspace, &Log::default(), None, &mut |_| {
         calls += 1;
         false
     });
@@ -1074,7 +1074,7 @@ mod unix {
         fs::write(directory.path().join(invalid), "").unwrap();
         let (log, messages) = Log::recording();
         let mut found = Vec::new();
-        enumerate(&handle(&directory), &log, &mut |batch| {
+        enumerate(&handle(&directory), &log, None, &mut |batch| {
             found.extend(batch);
             true
         });

@@ -391,3 +391,36 @@ fn a_refused_document_does_not_condemn_the_database() {
     let names = bench.place.names();
     assert!(!names.iter().any(|name| name.contains("corrupt")));
 }
+
+#[test]
+fn another_policy_applies_to_the_next_observation() {
+    let mut bench = Bench::new();
+    let node = |bench: &mut Bench, seq, text: &str, policy| {
+        let report = bench.worker.process(Work {
+            inputs: vec![present(seq, "a.md", text, i64::try_from(seq).unwrap())],
+            policy,
+            ..Work::default()
+        });
+        match &report.acks[0].result {
+            HistoryResult::Committed(Some(recorded)) => recorded.node_id.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    node(&mut bench, 1, "A", None);
+    let single = SeriesPolicy {
+        max_changes: 1,
+        ..POLICY
+    };
+    let second = node(&mut bench, 2, "B", None);
+    // Still in the series, because the policy comes after it.
+    assert_eq!(node(&mut bench, 3, "C", Some(single)), second);
+    assert_ne!(node(&mut bench, 4, "D", None), second);
+    // The next connection uses it as well.
+    bench.fail(Step::Begin, rusqlite::ffi::SQLITE_IOERR);
+    bench.observe(vec![present(5, "b.md", "B", 5)]);
+    bench.repair();
+    bench.advance(60);
+    bench.replay();
+    let last = node(&mut bench, 6, "E", None);
+    assert_ne!(node(&mut bench, 7, "F", None), last);
+}
