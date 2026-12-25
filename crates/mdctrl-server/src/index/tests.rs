@@ -14,22 +14,10 @@ use super::gate::{Gate, failed};
 use super::open::{IndexAccess, IndexPlace, OpenedIndex};
 use super::rows;
 use super::schema::{meta, write_meta};
-use super::testing::Database;
+use super::testing::{Database, context, long};
 use super::{IndexSnapshot, PathTable};
-use crate::dispatch::{CancelToken, QueryContext};
+use crate::dispatch::QueryContext;
 use crate::util::{Clock, SystemClock};
-
-fn context(limit: Duration) -> QueryContext {
-    QueryContext {
-        clock: Arc::new(SystemClock),
-        deadline: Instant::now() + limit,
-        cancel: CancelToken::default(),
-    }
-}
-
-fn long() -> QueryContext {
-    context(Duration::from_secs(20))
-}
 
 fn code(report: &ErrorReport) -> String {
     report.primary().code().to_string()

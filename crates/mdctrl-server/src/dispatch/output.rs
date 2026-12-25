@@ -36,7 +36,6 @@ pub(crate) enum QueryOutput<T> {
     /// Answered from published state.
     Ready(Answer<T>),
     /// Runs on a query thread with captured immutable inputs.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by searches, SV-13"))]
     Run(QueryTask<T>),
     /// Parked until the document is stable and, if requested, its model is loaded.
     WaitForPath {

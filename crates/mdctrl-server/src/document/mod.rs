@@ -6,6 +6,5 @@ mod list;
 mod project;
 mod service;
 
-#[cfg(test)]
 pub(crate) use list::check_prefix;
 pub(crate) use service::service;

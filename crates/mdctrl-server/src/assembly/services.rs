@@ -15,6 +15,7 @@ pub(super) const IMPLEMENTED: &[&str] = &[
     "document.metadata",
     "document.outline",
     "document.view",
+    "search.query",
     "index.status",
 ];
 
@@ -26,6 +27,9 @@ pub(super) fn build_services(mut context: ServiceContext) -> Result<Vec<ServiceS
     if context.mode == StartupMode::Full {
         services.push(document::service(&context, &state, &LIMITS));
         services.push(history::service(&context, &state));
+        if let Some(handle) = index.handle.clone() {
+            services.push(index::search_service(&context, handle, LIMITS.max_results));
+        }
     }
     services.push(index::service(index));
     Ok(services)

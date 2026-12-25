@@ -12,7 +12,8 @@ use mdctrl_core::{
     ConfigAssembly, ConfigLayer, ConfigLayerKind, ConfigOverrides, ConfigWarning, EffectiveConfig,
     ErrorReport, WorkspaceError,
 };
-use mdctrl_protocol::{ConfigFingerprint, Value};
+use mdctrl_protocol::domain::index::warnings::PINYIN_UNSUPPORTED;
+use mdctrl_protocol::{ConfigFingerprint, Value, Warning};
 
 use super::fs::{Fs, probe, read_limited};
 use super::init::LOCAL_CONFIG;
@@ -41,6 +42,17 @@ pub(crate) struct ActiveConfig {
     pub shared: Option<ConfigFingerprint>,
     /// Fingerprint of the local file, or `None` when it does not exist.
     pub local: Option<ConfigFingerprint>,
+}
+
+impl ActiveConfig {
+    /// Goes with every reply that pinyin would have an influence on.
+    pub(crate) fn pinyin_warning(&self) -> Option<Warning> {
+        self.effective.index.pinyin.then(|| Warning {
+            code: PINYIN_UNSUPPORTED,
+            message: "pinyin is not supported, only the text itself is compared".to_owned(),
+            details: None,
+        })
+    }
 }
 
 impl ConfigStore {

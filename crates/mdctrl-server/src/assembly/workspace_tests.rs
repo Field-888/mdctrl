@@ -17,6 +17,7 @@ use mdctrl_protocol::domain::document::{
 };
 use mdctrl_protocol::domain::history::{self as history_domain, HistoryChangedEvent};
 use mdctrl_protocol::domain::index::{self as index_domain, IndexStatusPrimitive};
+use mdctrl_protocol::domain::search::SearchQueryPrimitive;
 use mdctrl_protocol::domain::workspace::{
     self as workspace_domain, ScanState, WorkspaceScanUpdatedEvent, WorkspaceStatus,
     WorkspaceStatusPrimitive, WorkspaceStatusRequest,
@@ -59,6 +60,14 @@ pub(super) fn init(directory: &TempDir) {
 
 /// Catalog without the service primitives that later tasks implement.
 pub(super) fn catalog() -> PrimitiveRegistry {
+    let mut catalog = catalog_without_index();
+    catalog
+        .register(SearchQueryPrimitive::descriptor().clone())
+        .unwrap();
+    catalog
+}
+
+fn catalog_without_index() -> PrimitiveRegistry {
     let mut catalog = PrimitiveRegistry::new();
     let finished = [
         WorkspaceStatusPrimitive::descriptor(),
@@ -158,7 +167,15 @@ impl Fixture {
             ..host
         };
         let (lock, opened) = open(&host, directory.path(), StartupMode::Full).unwrap();
-        let catalog = catalog();
+        let index = open_index(IndexPlace::new(
+            &host,
+            &opened.anchor,
+            &opened.config.active().effective.index,
+        ));
+        let catalog = match &index {
+            IndexAccess::Full(..) => catalog(),
+            IndexAccess::Inspect(_) => catalog_without_index(),
+        };
         let mut setup = TestCore::setup(StartupMode::Full, 1024);
         setup.catalog = catalog.clone();
         let (core, inbox) = ServerCore::new(setup);
@@ -173,11 +190,6 @@ impl Fixture {
         links.events.attach(Box::new(events.clone()));
         let place = HistoryPlace::new(&host, &opened.anchor, opened.workspace.id());
         let database = place.open().unwrap();
-        let index = open_index(IndexPlace::new(
-            &host,
-            &opened.anchor,
-            &opened.config.active().effective.index,
-        ));
         let mut context = ServiceContext {
             mode: StartupMode::Full,
             history: Some((place, database)),
@@ -196,12 +208,16 @@ impl Fixture {
         let state = workspace::start(&mut context).unwrap();
         let index = index::start(&mut context, &state).unwrap();
         let handle = index.handle.clone();
-        let services = vec![
+        let mut services = vec![
             workspace::service(&context, &state),
             document::service(&context, &state, &LIMITS),
             history::service(&context, &state),
             index::service(index),
         ];
+        if let Some(handle) = &handle {
+            let handle = handle.clone();
+            services.push(index::search_service(&context, handle, LIMITS.max_results));
+        }
         let mut bus = Bus::default();
         let routes = register_services(&mut bus, services, &catalog).unwrap();
         let queries =

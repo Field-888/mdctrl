@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08 与 SV-10 已实现。监听提示的防抖尚无调用方。下一项是 SV-11，实现中文全文检索 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10 与 SV-11 已实现。监听提示的防抖尚无调用方。下一项是 SV-12，实现文件名查找 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -42,10 +42,11 @@
 | SC-06、SC-07、SC-09 | `server/src/transport/embedded.rs`、`endpoint.rs` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs`、`cli/tests/public_contract.rs` |
 | SC-08、SX-04 | `server/src/policy/mod.rs` | 实现，已由会话调用 | 同文件，`server/src/assembly/session_tests.rs` |
 | SC-10 | `server/src/dispatch/error.rs` | 实现 | 同文件 |
-| SC-11 | `server/src/workspace/service.rs` | 实现，`history.lagged` 警告已加入，索引的警告随对应任务加入 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
+| SC-11 | `server/src/workspace/service.rs` | 实现，包括 `history.lagged` 与 `index.pinyin_unsupported` 警告 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
 | SC-12 | `server/src/document/` | 实现 | 同上 |
 | SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。没有索引时跨文档锚点不核验，见 SV-13 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
-| SC-14、SC-15 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
+| SC-14 | DTO 与描述符在 `protocol/src/domain/`，大纲在 `server/src/document/` | 大纲已实现，出链与反链只有协议类型，见 SV-13 | 协议往返测试，`server/src/assembly/workspace_tests.rs` |
+| SC-15 | `server/src/index/` 的 `search.rs`、`query.rs`、`snippet.rs` | `search.query` 已实现，`search.find` 只有协议类型，见 SV-12 | `server/src/index/search_tests.rs`、`server/src/assembly/search_tests.rs` |
 | SC-16 | `server/src/index/` | 部分，首次建库、失败重试与 `index.status` 已实现，增量与手动任务见 SV-15、SV-16 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`session_tests.rs` |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |

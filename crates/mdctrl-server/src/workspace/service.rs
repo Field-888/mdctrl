@@ -35,6 +35,7 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
         lock: Some(context.lock.clone()),
     };
     let state = Rc::clone(state);
+    let config = context.config.clone();
     ServiceSpec::new("workspace", move |scope| {
         let shared = Rc::clone(&state);
         scope.query::<WorkspaceStatusPrimitive>(move |_| {
@@ -42,7 +43,7 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
                 scan_summary: shared.borrow().summary(),
                 ..status.clone()
             };
-            let mut warnings = Vec::new();
+            let mut warnings: Vec<_> = config.active().pinyin_warning().into_iter().collect();
             if shared.borrow().is_history_behind() {
                 warnings.push(Warning {
                     code: LAGGED,

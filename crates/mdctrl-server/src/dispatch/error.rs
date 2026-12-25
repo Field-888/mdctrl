@@ -180,12 +180,22 @@ pub(crate) fn is_retryable(code: &ErrorCode) -> bool {
 }
 
 fn hint(code: &ErrorCode) -> Option<&'static str> {
-    [
-        workspace::errors::NOT_FOUND,
-        workspace::errors::NOT_INITIALIZED,
-    ]
-    .contains(code)
-    .then_some("run `mdctrl init` to create a workspace")
+    const HINTS: &[(ErrorCode, &str)] = &[
+        (
+            workspace::errors::NOT_FOUND,
+            "run `mdctrl init` to create a workspace",
+        ),
+        (
+            workspace::errors::NOT_INITIALIZED,
+            "run `mdctrl init` to create a workspace",
+        ),
+        (
+            index::errors::UNAVAILABLE,
+            "run `mdctrl open` and keep it open until the index is built",
+        ),
+    ];
+    let found = HINTS.iter().find(|(known, _)| known == code);
+    found.map(|(_, hint)| *hint)
 }
 
 /// Replaces absolute paths in the details of an error, on every level.

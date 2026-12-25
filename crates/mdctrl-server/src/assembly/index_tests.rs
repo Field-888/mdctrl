@@ -40,7 +40,7 @@ pub(super) fn indexed(directory: TempDir) -> Fixture {
     fixture
 }
 
-fn status(fixture: &mut Fixture) -> IndexStatus {
+pub(super) fn status(fixture: &mut Fixture) -> IndexStatus {
     let reply = fixture.ask::<IndexStatusPrimitive>(IndexStatusRequest {});
     value::<IndexStatusPrimitive>(&reply)
 }
@@ -102,10 +102,10 @@ fn hooked(hook: impl Fn(IndexStep) -> rusqlite::Result<()> + Send + Sync + 'stat
 
 /// Makes one step of the index fail until it is repaired.
 #[derive(Clone, Default)]
-struct Fault(Arc<Mutex<Option<IndexStep>>>);
+pub(super) struct Fault(Arc<Mutex<Option<IndexStep>>>);
 
 impl Fault {
-    fn at(step: IndexStep) -> Self {
+    pub(super) fn at(step: IndexStep) -> Self {
         Self(Arc::new(Mutex::new(Some(step))))
     }
 
@@ -113,7 +113,7 @@ impl Fault {
         *self.0.lock().unwrap() = None;
     }
 
-    fn host(&self) -> Host {
+    pub(super) fn host(&self) -> Host {
         let failing = Arc::clone(&self.0);
         hooked(move |step| {
             if *failing.lock().unwrap() == Some(step) {
@@ -127,13 +127,13 @@ impl Fault {
 
 /// Holds the index thread before the first document is written.
 #[derive(Clone, Default)]
-struct Pause {
+pub(super) struct Pause {
     gate: Arc<Gate>,
     is_reached: Arc<AtomicBool>,
 }
 
 impl Pause {
-    fn host(&self) -> Host {
+    pub(super) fn host(&self) -> Host {
         self.gate.set(Some("mdctrl-index"));
         let pause = self.clone();
         hooked(move |step| {
@@ -146,7 +146,7 @@ impl Pause {
     }
 
     /// Handles messages until the thread waits.
-    fn wait(&self, fixture: &mut Fixture) {
+    pub(super) fn wait(&self, fixture: &mut Fixture) {
         fixture.settle();
         while !self.is_reached.load(Ordering::SeqCst) {
             if let Ok(message) = fixture.inbox.recv_timeout(Duration::from_millis(5)) {
@@ -155,7 +155,7 @@ impl Pause {
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.gate.set(None);
     }
 }

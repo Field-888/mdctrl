@@ -8,13 +8,18 @@ mod extract;
 mod frontmatter;
 mod gate;
 mod open;
+mod query;
 mod rebuild;
 mod rows;
 mod schema;
+mod search;
+#[cfg(test)]
+mod search_tests;
 mod service;
+mod snippet;
 mod task;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -35,6 +40,7 @@ use crate::dispatch::{QueryContext, ServerError};
 #[cfg(test)]
 pub(crate) use open::IndexStep;
 pub(crate) use open::{IndexAccess, IndexHook, IndexPlace};
+pub(crate) use search::search_service;
 pub(crate) use service::{service, start};
 
 /// Way to the published index for every thread.
@@ -45,13 +51,12 @@ pub(crate) struct IndexHandle {
 }
 
 /// One version of the index during one read transaction.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by searches, SV-11"))]
 pub(crate) struct IndexSnapshot<'a> {
     pub transaction: Transaction<'a>,
     pub version: IndexVersion,
-    #[cfg_attr(test, expect(dead_code, reason = "used by searches, SV-11"))]
     pub weights: IndexWeights,
     /// Paths and titles of exactly this version.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by SV-12"))]
     pub paths: Arc<PathTable>,
 }
 
@@ -76,7 +81,6 @@ impl IndexHandle {
     ///
     /// Statements are interrupted when nobody waits for the result any more, and then the failure
     /// is a timeout or a cancellation, whatever `read` returned.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by searches, SV-11"))]
     pub(crate) fn read<T>(
         &self,
         context: &QueryContext,

@@ -116,10 +116,10 @@ frontmatter 不产生布局行。用旧索引中的位置打开文档时，正�
 pub(crate) struct MatchExpression(String);
 
 /// `None` when the query has no searchable text.
-pub(crate) fn build_match(query: &str) -> Option<MatchExpression>;
+pub(crate) fn build_match(query: &str, tokenizer: Tokenizer) -> Option<MatchExpression>;
 ```
 
-1. 按空白和控制字符切分，得到若干检索词。没有检索词时返回空页。
+1. 按空白、控制字符和[分隔符](#22-分隔与清理) `U+241E` 切分，得到若干检索词。没有检索词时返回空页。使用 `trigram` 分词器时，任一检索词少于 3 个标量也返回空页。
 2. 每个词中的 `"` 写成 `""`，再用双引号包裹，成为一个短语。
 3. 词的最后一个字符是 ASCII 字母或数字时，在引号后加 `*`，允许前缀匹配。
 4. 用 ` AND ` 连接。
@@ -151,30 +151,28 @@ LIMIT :limit + 1 OFFSET :offset;
 - 标题权重同时用于 `title` 和 `headings`，正文权重同时用于 `body` 和 `meta`，取值来自快照中的 `weights`。
 - `path` 先经过路径校验，越界或指向 `.mdctrl` 时返回 `path.rejected`。它是字符串前缀，`docs/` 与 `docs` 的含义不同，`%` 和 `_` 没有特殊作用。
 - 多取一条用来设置 `truncated`，不计算 `total`。
+- 权重过大导致得分溢出时，得分按 0 返回，保证回复能够编码。
 - `index_version` 变化后，client 应从第一页重新查询。
 
 ### 3.3 片段与高亮
 
 ```rust
-pub(crate) struct FieldHit {
-    pub field: IndexField,
-    pub ranges: Vec<Range<u32>>,    // byte ranges in the field text
-}
-
+/// `None` when the positions do not belong to this source.
 pub(crate) fn build_snippet(
     source: &str,                   // documents.source of the same row
-    text: &FieldText,
-    hit: &FieldHit,
-) -> Result<SearchSnippet, ErrorReport>;
+    field: &FieldText,
+    hits: &[Range<u32>],            // byte ranges in the field text
+    has_keys: bool,                 // the field is `meta`
+) -> Option<SearchSnippet>;
 ```
 
 `SearchSnippet.text` 是 `source_span` 对应源码的原样切片，这是 protocol 对该字段的约定。client 收不到源码文件，只有在文本与区间严格对应时，才能把 `highlights` 准确换算到片段中的位置。抽取后的纯文本去掉了标记并解码了实体，不满足这一点，所以只用来匹配，不用来显示。
 
-1. 只对当前页的命中调用 FTS5 的 `highlight()`，按 `body`、`headings`、`title`、`meta` 的顺序取第一个有命中的字段。
+1. 只对当前页的命中调用 FTS5 的 `highlight()`，用一条语句取回整页，避免每篇文档都重新展开前缀。按 `body`、`headings`、`title`、`meta` 的顺序取第一个有命中的字段。
 2. 去掉标记得到命中在字段文本中的字节区间，再用 `text_segments` 映射到源码。
-3. 从 `documents.source` 截取片段。范围从第一个命中的起始行到结束行，最多 120 个标量，命中之前最多保留 30 个。起点不早于该行第一个文本段，因此不含列表符号、标题井号等行首标记；`meta` 命中则从键名开始。末尾去掉空白。
+3. 从 `documents.source` 截取片段。范围从第一个命中的起始行到结束行，最多 120 个标量，命中之前最多保留 30 个。起点不早于该行第一个文本段，因此不含列表符号、标题井号等行首标记；`meta` 命中则从该行第一个非空白字符开始，通常就是键名；列表项等独占一行的值不含上一行的键名。末尾去掉空白。
 4. `source_span` 为这段切片的区间，`text` 为切片本身，不解码、不去除行内标记，也不添加省略号。截断位置落在标量边界上，省略号和字素簇的处理由 client 完成。源码中的控制字符同样原样保留，在协议层替换会破坏 `text` 与区间的对应，由 client 在[显示时处理](../clients/tui-rendering.md#44-不可信文本的显示)。
-5. `highlights` 列出片段内的全部命中，超出片段的部分按片段边界截去，保留起点。命中跨过强调标记等语法时，按源码连续部分拆成多个区间。落在 `linear = 0` 的段时，区间为整段。
+5. `highlights` 列出片段内的全部命中，超出片段的部分按片段边界截去，保留起点。命中跨过强调标记等语法时，按源码连续部分拆成多个区间。落在 `linear = 0` 的段时，区间为整段。紧邻的两处命中合并为一个区间，前缀匹配时高亮整个单词。
 
 例如源码 `见 **中文**检索 &amp; 排序` 中查询“中文检索”，片段 `text` 就是这一行原文，`highlights` 为“中文”与“检索”两个区间，中间的 `**` 不高亮。
 
@@ -182,8 +180,8 @@ pub(crate) fn build_snippet(
 | --- | --- | --- |
 | 正文或标题 | 命中附近的文本 | 命中文字 |
 | 只在 `meta` | 该键所在的原始行，例如 `owner: 张三` | 仅“张三” |
-| 只在 `path` | 第一个产生布局行的块，从其首个文本段到该行末尾 | 空数组 |
-| 只在 `path`，且文档没有布局行 | 空串，区间为 `1:1` 到 `1:1` | 空数组 |
+| 只在 `path` | 从标题与正文中最靠前的文本段到该行末尾 | 空数组 |
+| 只在 `path`，且标题与正文都没有文字，例如空文档或只有 HTML 注释 | 空串，区间为 `1:1` 到 `1:1` | 空数组 |
 
 client 打开命中时传入第一个 `highlights` 区间，没有高亮时不传位置，从头打开。
 
@@ -191,6 +189,7 @@ client 打开命中时传入第一个 `highlights` 区间，没有高亮时不�
 
 | 情形 | 行为 |
 | --- | --- |
+| 使用 `trigram` 分词器时少于三字的检索词 | 返回空页。默认分词器没有此限制 |
 | ASCII 词内子串，如用 `matter` 找 `frontmatter` | 不命中。只支持从词首开始的前缀 |
 | 空白差异 | 同块内汉字间的普通空格不阻断短语。其他 Unicode 空白在抽取时已替换为普通空格，见[第 2.2 节](#22-分隔与清理) |
 | 全角字母与数字、带重音字母的大小写 | 不归一，按原字符匹配 |
