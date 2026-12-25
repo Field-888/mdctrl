@@ -156,7 +156,7 @@ impl SourceMap {
 - 构造时检查源码长度可由 `u32` 表示，并扫描 LF 建立行起点；行起点记录每行首字节，末尾换行产生一个空末行，空源码也有一行。CRLF 以 LF 作为行结束标记，按一个换行处理；`\r\n` 与 `\n` 都属于行终止符，不计入行文本列。
 - 开头 UTF-8 BOM（`EF BB BF`）保留在原始 `Arc<str>` 中，`content_start` 为 3，否则为 0；`line_starts[0]` 等于 `content_start`。BOM 作为文件头，不属于可定位的 Markdown 内容：`position`/`offset`/`slice`/`line_range` 的可寻址字节范围是 `content_start..=len`，落在 BOM 区间的偏移返回 `SourceError::OutOfBounds`；`as_str` 仍返回包含 BOM 的完整源码。
 - 列按 Unicode 标量计数，1-based；CJK 与全角标点在源码列中各计 1 列；Tab 按 1 个源码列计。`position` 要求偏移位于 UTF-8 字符边界；行文本内的偏移映射为所在行与标量列，行终止符起点映射为该行末列（即行内容之后一列），下一行起点映射为下一行第 1 列。`offset` 要求行号在 `1..=line_count`，列号在 `1..=行标量数 + 1`；第 `行标量数 + 1` 列返回行内容结束偏移（即行终止符起点，空末行返回源码末尾）。
-- `position` 与 `offset` 通过行起点二分定位，避免整篇扫描；不满足范围、边界或位置约束时返回 `SourceError::OutOfBounds`、`NotCharBoundary` 或 `InvalidPosition`。
+- `position` 与 `offset` 通过行起点二分定位行，通过每 128 字节一项的字符计数表换算列，避免整篇扫描，也不从行首逐个数列，因此超长单行的布局耗时随长度线性增长；不满足范围、边界或位置约束时返回 `SourceError::OutOfBounds`、`NotCharBoundary` 或 `InvalidPosition`。
 - `line_range` 参数为 1-based 行号，返回该行不含行终止符（CRLF 同时排除 `\r\n`）的字节半开区间；空行返回位于行首的零宽区间；越界行返回 `None`。
 - `slice` 接受位于内容区域、范围有序且两端都在 UTF-8 字符边界的 `ByteSpan`，返回原始源码片段。
 - `SourceMap` 被 `ParseOutput` 与 `DocModel` 通过 `Arc` 共享，缓存命中或重新布局不复制源码。

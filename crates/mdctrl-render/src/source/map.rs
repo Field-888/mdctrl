@@ -8,6 +8,9 @@ use super::span::{ByteSpan, SourceError};
 
 const BOM: &str = "\u{feff}";
 
+/// Bytes between two entries of the character index.
+const CHAR_INDEX_STEP: usize = 128;
+
 /// Source text with a line index.
 ///
 /// A leading byte order mark stays in the text but is not addressable. Lines end at LF, and a
@@ -16,6 +19,9 @@ const BOM: &str = "\u{feff}";
 pub struct SourceMap {
     source: Arc<str>,
     line_starts: Vec<u32>,
+    /// Number of characters that start before each multiple of [`CHAR_INDEX_STEP`], so that columns
+    /// of long lines are not counted from the start of the line.
+    char_index: Vec<u32>,
     content_start: u32,
 }
 
@@ -32,9 +38,24 @@ impl SourceMap {
         let line_starts = std::iter::once(content_start)
             .chain(after_newlines)
             .collect();
+        let mut characters = 0;
+        let char_index = std::iter::once(0)
+            .chain(
+                source
+                    .as_bytes()
+                    .as_chunks::<CHAR_INDEX_STEP>()
+                    .0
+                    .iter()
+                    .map(|chunk| {
+                        characters += count_chars(chunk);
+                        characters
+                    }),
+            )
+            .collect();
         Ok(Self {
             source,
             line_starts,
+            char_index,
             content_start,
         })
     }
@@ -60,10 +81,8 @@ impl SourceMap {
             .max(1);
         let start = self.line_starts[line - 1] as usize;
         let end = self.line_end(line - 1).min(index);
-        let column = self.source[start..end].chars().count() + 1;
-        let out_of_bounds = |_| SourceError::OutOfBounds { offset };
-        let line = u32::try_from(line).map_err(out_of_bounds)?;
-        let column = u32::try_from(column).map_err(out_of_bounds)?;
+        let column = self.chars_before(end) - self.chars_before(start) + 1;
+        let line = u32::try_from(line).map_err(|_| SourceError::OutOfBounds { offset })?;
         SourcePosition::new(line, column).map_err(|_| SourceError::OutOfBounds { offset })
     }
 
@@ -74,16 +93,22 @@ impl SourceMap {
             column: position.column(),
         };
         let range = self.line_range(position.line()).ok_or_else(invalid)?;
-        let text = self.slice(range)?;
-        let skipped = position.column() as usize - 1;
-        let length = text
-            .char_indices()
-            .map(|(index, _)| index)
-            .chain([text.len()])
-            .nth(skipped)
-            .and_then(|index| u32::try_from(index).ok())
+        let (start, end) = (range.start() as usize, range.end() as usize);
+        let target = self
+            .chars_before(start)
+            .checked_add(position.column() - 1)
+            .filter(|target| *target <= self.chars_before(end))
             .ok_or_else(invalid)?;
-        Ok(range.start() + length)
+        // The last entry that is not after the target. The first entry is zero.
+        let entry = self.char_index.partition_point(|count| *count <= target) - 1;
+        let mut remaining = target - self.char_index[entry];
+        let mut index = entry * CHAR_INDEX_STEP;
+        let bytes = self.source.as_bytes();
+        while index < end && (remaining > 0 || !starts_char(bytes[index])) {
+            remaining -= u32::from(starts_char(bytes[index]));
+            index += 1;
+        }
+        u32::try_from(index).map_err(|_| invalid())
     }
 
     /// Returns the range of a one-based line without its line ending.
@@ -98,6 +123,13 @@ impl SourceMap {
     pub fn line_count(&self) -> u32 {
         // One line start exists per `\n` byte plus one, and the length fits into 32 bits.
         u32::try_from(self.line_starts.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Number of characters that start before a byte offset.
+    fn chars_before(&self, offset: usize) -> u32 {
+        let entry = offset / CHAR_INDEX_STEP;
+        let start = entry * CHAR_INDEX_STEP;
+        self.char_index[entry] + count_chars(&self.source.as_bytes()[start..offset])
     }
 
     fn line_end(&self, index: usize) -> usize {
@@ -118,4 +150,12 @@ impl SourceMap {
         }
         Ok(index)
     }
+}
+
+fn starts_char(byte: u8) -> bool {
+    byte & 0xC0 != 0x80
+}
+
+fn count_chars(bytes: &[u8]) -> u32 {
+    bytes.iter().map(|byte| u32::from(starts_char(*byte))).sum()
 }

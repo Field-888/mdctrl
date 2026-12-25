@@ -127,6 +127,7 @@ render 测试验证纯函数解析、语义模型、布局、视口投影与缓�
 | 源码位置与文本 helper | BOM、CRLF、LF、段落中的孤立 CR、Tab、空行、越界、非字符边界、实体/转义 | `SourceMap` 转换正确；helper 按类型处理文本并保留源码映射；非法区间返回 `SourceError` | [render.md](render.md#3-源码位置与文本模型) |
 | parse 语法覆盖 | CommonMark/GFM、表格、任务列表、脚注、callout、frontmatter、HTML、公式、Mermaid、图片、wiki 链接 | 节点 kind/属性/ByteSpan 正确；扩展关闭时降级并产生诊断 | [render.md](render.md#4-parse-解析前端) |
 | 解析硬限制与错误 | 超源大小、超节点、超过硬深度 `max_depth`、非法 sourcepos、parser 失败 | 返回对应 fatal `ParseError`，不生成半成品 AST | [render.md](render.md#4-parse-解析前端) |
+| 超长源码行 | 十万字符以上的单行文字与代码 | 布局耗时随长度线性增长；内容与末列位置正确 | [render.md](render.md#3-源码位置与文本模型) |
 | 解析警告与诊断 | 超长行（内部 64 KiB）、嵌套深度超过警告阈值 64 但不超过 `max_depth`、未支持语法或非法扩展 | 保留 AST 与可用节点，并产生对应 `parse.*` 诊断 | [render.md](render.md#4-parse-解析前端) |
 | frontmatter 与元数据 | YAML/TOML、非法格式、根非对象、超 64 KiB、标题优先级、标签与生命周期非法 | 元数据字段正确；非法/超限产生诊断并继续正文；标题回退到首个标题 | [render.md](render.md#5-docmodel-语义模型) |
 | 块树与行内模型 | 嵌套列表/引用/callout、表格、代码、脚注、HTML、图片段落折叠、ID 分配 | `DocBlock`/`InlineItem`、`BlockId`/`MediaId`/`LinkId` 顺序与内容符合规则 | [render.md](render.md#5-docmodel-语义模型) |
