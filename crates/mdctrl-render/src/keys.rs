@@ -7,7 +7,7 @@ use mdctrl_protocol::DocumentFingerprint;
 pub struct ParserVersion(pub &'static str);
 
 /// Current parser version. Changes whenever the same source could produce another AST.
-pub const PARSER_VERSION: ParserVersion = ParserVersion("0");
+pub const PARSER_VERSION: ParserVersion = ParserVersion("1");
 
 /// Hash of the parse options, computed by the server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

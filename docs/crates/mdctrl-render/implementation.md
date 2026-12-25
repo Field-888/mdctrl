@@ -428,6 +428,12 @@ pub struct NodeAttributes {
 - 使用 `comrak` 但不启用默认 features；关闭 CLI、语法高亮与无关扩展。`comrak` 通过扩展配置原生支持的 CommonMark、GFM 与项目扩展（表格、任务列表、删除线、自动链接、脚注、frontmatter、数学等）按 `ExtensionSet` 逐个启用；不把 `comrak` 配置结构带出 adapter。
 - 对 `comrak` 不直接提供的项目扩展（如 callout 与 wiki 链接），adapter 在 `comrak` AST 与源码区间上按确定性规则识别并生成对应 `NodeKind` 与属性区间；识别失败或越界的语法降级为普通文本节点并追加 `parse.*` 诊断，不中断整篇解析。
 - `comrak` sourcepos（1-based 行/列，结束端为包含式）由 adapter 的单一转换 helper 转为 `ByteSpan`：按锁定 `comrak` 版本的列语义定位行内字节偏移（`comrak` 的列以 UTF-8 字节计数时直接换算并校验字符边界），结束位置前进一个完整 Unicode 标量得到开后字节端；对外 `SourceMap` 坐标仍按 Unicode 标量列解释，因此自动兼容 CJK、CRLF 与 BOM；BOM 存在时第一行第 1 列映射到 `content_start`。sourcepos 越界、落在非字符边界或转换失败属于 parser 内部失败，返回 `ParseError::ParserFailure`，不生成半成品。
+- 锁定版本的 `comrak` 在下列合法输入上给出的 sourcepos 不准确，由 adapter 修正，不当作内部失败：
+  - 块级节点的结束位置超出所在行时收到行尾，例如列表中用 Tab 缩进的 HTML 块；表格行缺少的单元格使用行尾的零宽区间。
+  - wiki 链接不跨行。`comrak` 接受跨行的 `[[…]]`，但会算错它与段落余下部分的位置，因此按普通文本处理，并追加 `parse.invalid_wikilink` 诊断。
+  - 容器内段落的续行以 Tab 缩进，而容器只用掉 Tab 的一部分列时，`comrak` 会把其余列计入列号。
+  - 后两种情况与引用定义一样，先在等长的副本中替换相关字节，再重新解析；字节偏移不变，文本仍取自原始源码。续行减少缩进后可能成为其他块时（例如以 `# ` 或 `1.` 开头）不替换。
+- fenced 代码块是否闭合以 `comrak` 的结果为准，闭合围栏所在行就是节点的最后一行，不限制它前面的缩进，因为缩进可能属于外层容器。
 - `comrak` 节点映射到 `NodeKind`；未覆盖节点降级为 `Text` 节点并追加 `parse.unsupported_syntax` 诊断。adapter 从源码区间计算代码块、公式、frontmatter 等内容区间，不复制 `comrak` 的 literal 正文。
 - 适配过程中迭代遍历 `comrak` AST，统计节点数与嵌套深度：`max_nodes` 限制 arena 节点总数（含根节点），`max_depth` 限制根到叶子的最大边数（根深度为 0）；超过限制返回 fatal `ParseError::NodeLimitExceeded`/`DepthLimitExceeded`，携带触发限制节点的 `span`，不生成半成品 `ParseOutput`。
 - 转换完成后立即释放 `comrak` AST；只复制位置、属性区间与必要的枚举值。
