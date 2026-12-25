@@ -338,6 +338,7 @@ pub(crate) type Resume<T> =
 | `workspace.watch_hints` | 监听线程每 50 ms 一批 | 文档进入防抖，其余安排对账或重新加载配置 |
 | `workspace.read_hinted` | 防抖结束 | 读取提示涉及的文档 |
 | `workspace.rescan` | 目录或规则变化后的等待结束 | 合并为一次待执行的对账 |
+| `workspace.read_all` | 短时间内再次溢出，等待结束 | 执行一次读取全部文档的对账 |
 | `workspace.configure` | 配置文件变化 150 ms 后 | 由扫描线程读取配置，结果以 `workspace.config_read` 送回 |
 | `workspace.publish_late` | 历史 1 s 内没有答复 | 以 `lagged` 发布等待中的文档 |
 | `workspace.compare_history` | 历史线程要求[全量对账](history.md#51-恢复后的对账) | 比较一批路径，重新提交有差异的观察 |

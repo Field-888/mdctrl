@@ -112,8 +112,9 @@ pub(crate) fn supports_shared_memory(root: &Path) -> bool {
 
 /// Looks up the file system of a directory in the list of mounts.
 fn is_remote(mounts: &str, directory: &Path) -> bool {
-    const REMOTE: [&str; 9] = [
-        "9p", "afs", "ceph", "cifs", "drvfs", "ncpfs", "smb3", "smbfs", "virtiofs",
+    const REMOTE: [&str; 12] = [
+        "9p", "afs", "ceph", "cifs", "drvfs", "ncpfs", "prl_fs", "smb3", "smbfs", "vboxsf",
+        "virtiofs", "vmhgfs",
     ];
     let mounted = mounts.lines().filter_map(|line| {
         let mut fields = line.split(' ').skip(1);
@@ -145,6 +146,7 @@ none /mnt/wsl tmpfs rw 0 0
 sshfs /ssh fuse.sshfs rw 0 0
 /dev/sde /over ext4 rw 0 0
 //s/x /over cifs rw 0 0
+share /media/sf_x vboxsf rw 0 0
 ";
         for (path, expected) in [
             ("/home/x", false),
@@ -155,6 +157,7 @@ sshfs /ssh fuse.sshfs rw 0 0
             ("/net/my files/x", true),
             ("/ssh/x", true),
             ("/over/x", true),
+            ("/media/sf_x/a", true),
         ] {
             assert_eq!(is_remote(mounts, Path::new(path)), expected, "{path}");
         }

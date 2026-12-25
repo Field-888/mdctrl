@@ -15,6 +15,8 @@ const MAX_INPUT: usize = 64 * 1024;
 const OUTSIDE: &str = "<outside-workspace>";
 const SECRET: &str = "<secret>";
 const EMAIL: &str = "<email>";
+/// Everything from here on is a key.
+const KEY_BLOCK: &str = "-----BEGIN";
 
 /// Beginnings of well-known kinds of keys.
 const PREFIXES: &[&str] = &[
@@ -166,12 +168,13 @@ fn hide_secrets(text: &str) -> String {
             }
             continue;
         }
-        if rest.starts_with("-----BEGIN") {
+        if rest.starts_with(KEY_BLOCK) {
             // The end of a key block may be missing.
             output.push_str(SECRET);
             return output;
         }
         let word = &rest[..rest.find(is_delimiter).unwrap_or(rest.len())];
+        let word = &word[..word.find(KEY_BLOCK).unwrap_or(word.len())];
         rest = &rest[word.len()..];
         if hides_next {
             let is_part = matches!(word, ":" | "=") || is_scheme(word);
@@ -195,11 +198,19 @@ fn hide_secrets(text: &str) -> String {
 /// Adds a word without what is secret in it. Returns whether the next word is secret.
 fn hide_word(word: &str, output: &mut String) -> bool {
     if let Some((scheme, address)) = word.split_once("://") {
-        let end = address.find('/').unwrap_or(address.len());
-        if let Some(at) = address[..end].rfind('@') {
-            output.push_str(&format!("{scheme}://{SECRET}{}", &address[at..]));
+        let mut segments = address.split('/');
+        let host = segments.next().unwrap_or_default();
+        output.push_str(scheme);
+        output.push_str("://");
+        if let Some(at) = host.rfind('@') {
+            output.push_str(SECRET);
+            output.push_str(&host[at..]);
         } else {
-            output.push_str(word);
+            output.push_str(host);
+        }
+        for segment in segments {
+            output.push('/');
+            hide_word(segment, output);
         }
         return false;
     }
@@ -212,12 +223,22 @@ fn hide_word(word: &str, output: &mut String) -> bool {
             }
             return value.is_empty();
         }
-        output.push_str(hide_value(name));
+        hide_values(name, output);
         output.push_str(&word[split..=split]);
         return hide_word(value, output);
     }
-    output.push_str(hide_value(word));
+    hide_values(word, output);
     false
+}
+
+/// Checks every segment, because a path can contain a key as well.
+fn hide_values(word: &str, output: &mut String) {
+    for (index, segment) in word.split('/').enumerate() {
+        if index > 0 {
+            output.push('/');
+        }
+        output.push_str(hide_value(segment));
+    }
 }
 
 fn hide_value(word: &str) -> &str {
@@ -325,6 +346,9 @@ mod tests {
                 format!("rejected {secret}"),
                 format!("rejected `{secret}`, again"),
                 format!("url=https://host/a?x={secret}&b=1"),
+                format!("get https://host/api/{secret}/info failed"),
+                format!("get https://user:pw@host/api/{secret}"),
+                format!("in api/{secret}/info"),
                 format!("password={secret}"),
                 format!("authorization: Bearer {secret}"),
                 format!("Bearer {secret}"),
@@ -350,6 +374,19 @@ mod tests {
             ("from name@example.org.", "from <email>"),
             ("<name@example.org>", "<<email>>"),
             ("key -----BEGIN PRIVATE KEY-----\nabc", "key <secret>"),
+            ("key:-----BEGIN PRIVATE KEY-----\nabc", "key:<secret>"),
+            (
+                "private_key=-----BEGIN PRIVATE KEY-----\nabc",
+                "private_key=<secret>",
+            ),
+            (
+                "x=\"private_key=-----BEGIN PRIVATE KEY-----\nabc",
+                "x=\"private_key=<secret>",
+            ),
+            (
+                "get https://host:80/a/token=abc/b failed",
+                "get https://host:80/a/token=<secret>/b failed",
+            ),
             // Nothing secret.
             ("index.tokenizer: trigram", "index.tokenizer: trigram"),
             ("a token is missing", "a token is missing"),

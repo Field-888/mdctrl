@@ -501,12 +501,19 @@ impl WorkspaceState {
     /// Follows the hints of the watcher.
     pub(super) fn on_hints(&mut self, hints: WatchHints) {
         let pipeline = &self.pipeline;
+        let is_scanning = self.active.is_some();
         if self
             .refresh
-            .on_hints(hints, |path| pipeline.has_below(path))
+            .on_hints(hints, is_scanning, |path| pipeline.has_below(path))
         {
             self.scan();
         }
+    }
+
+    /// Reads every document again.
+    pub(super) fn read_all(&mut self) {
+        self.refresh.read_all();
+        self.scan();
     }
 
     pub(super) fn read_hinted(&mut self) {
@@ -575,6 +582,14 @@ impl WorkspaceState {
             || old.index.include_ignored != new.index.include_ignored;
         if changes_rules {
             self.workspace = Arc::new(self.workspace.with_rules(rules));
+            // The old rules have let these files be read. Another read replaces the result.
+            let running = self.reads.running.values();
+            let running: Vec<_> = running
+                .map(|read| (read.path.clone(), read.space))
+                .collect();
+            for (path, size) in running {
+                schedule(&mut self.reads, &mut self.pipeline, &path, size);
+            }
             self.restart_scan();
         }
     }

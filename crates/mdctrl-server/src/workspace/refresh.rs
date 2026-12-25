@@ -43,6 +43,13 @@ impl CommandBody for Rescan {
     const NAME: &'static str = "workspace.rescan";
 }
 
+/// Timer: a scan that reads every document, because hints were missing again.
+pub(super) struct ReadAll;
+
+impl CommandBody for ReadAll {
+    const NAME: &'static str = "workspace.read_all";
+}
+
 /// Timer: reads the documents that hints were about.
 pub(super) struct ReadHinted;
 
@@ -75,6 +82,8 @@ pub(super) struct Refresh {
     hinted: BTreeSet<DocumentPath>,
     /// Hints are missing, so equal metadata proves nothing.
     must_read_all: bool,
+    /// Directories have changed since the running scan began.
+    must_rescan: bool,
     /// When hints were missing last.
     last_loss: Option<Instant>,
     walk_started: Instant,
@@ -110,6 +119,7 @@ impl Refresh {
             documents: PathDebouncer::default(),
             hinted: BTreeSet::new(),
             must_read_all: false,
+            must_rescan: false,
             last_loss: None,
             walk_started: now,
             last_walk: Duration::ZERO,
@@ -123,6 +133,10 @@ impl Refresh {
         let timers = &self.links.timers;
         timers.clear::<Poll>();
         timers.clear::<Rescan>();
+        self.must_rescan = false;
+        if self.must_read_all {
+            timers.clear::<ReadAll>();
+        }
         self.walk_started = self.clock.instant();
         let may_start = self.retry_at.is_none_or(|at| self.walk_started >= at);
         let access = self.tree.as_ref().map(|tree| tree.for_scan(may_start));
@@ -135,7 +149,7 @@ impl Refresh {
     }
 
     /// Notes what a walk has found out about the watcher. Returns whether another scan has to
-    /// follow. `is_first` tells that this one reads every document in any case.
+    /// follow at once. `is_first` tells that this one reads every document in any case.
     pub(super) fn end_walk(&mut self, report: Option<WatchReport>, is_first: bool) -> bool {
         self.last_walk = self.clock.instant() - self.walk_started;
         let Some(report) = report else {
@@ -155,7 +169,9 @@ impl Refresh {
         self.is_watching = report.is_active;
         let is_recovered = report.is_new && !is_first;
         self.must_read_all |= is_recovered;
-        is_recovered || report.must_repeat
+        self.must_rescan |= report.must_repeat;
+        // Nobody waits for the end of the first scan because of earlier ones.
+        is_recovered || (is_first && report.must_repeat)
     }
 
     /// Plans the next periodic scan.
@@ -163,6 +179,18 @@ impl Refresh {
         self.last_end = self.clock.instant();
         if self.tree.is_some() {
             self.links.timers.set(self.last_end + self.pause(), Poll);
+        }
+        if std::mem::take(&mut self.must_rescan) {
+            self.plan_rescan();
+        }
+    }
+
+    /// Scans again soon. Directories that never rest take at most half of the time.
+    fn plan_rescan(&self) {
+        let timers = &self.links.timers;
+        if !timers.is_set::<Rescan>() {
+            let at = (self.clock.instant() + QUIET).max(self.last_end + self.last_walk);
+            timers.set(at, Rescan);
         }
     }
 
@@ -186,11 +214,13 @@ impl Refresh {
         }
     }
 
-    /// Sorts hints into timers. `has_below` tells whether there are documents in a directory.
-    /// Returns whether a scan has to start at once.
+    /// Sorts hints into timers. `has_below` tells whether there are documents in a directory. While
+    /// a scan is running, the next one is planned at its end. Returns whether a scan has to start at
+    /// once.
     pub(super) fn on_hints(
         &mut self,
         hints: WatchHints,
+        is_scanning: bool,
         has_below: impl Fn(&DocumentPath) -> bool,
     ) -> bool {
         let now = self.clock.instant();
@@ -201,23 +231,24 @@ impl Refresh {
         if hints.must_reload {
             self.plan_configure();
         }
-        let timers = &self.links.timers;
-        let must_scan = hints.must_scan || hints.gone.iter().any(has_below);
-        if must_scan && !timers.is_set::<Rescan>() {
-            // Directories that never rest take at most half of the time.
-            let at = (now + QUIET).max(self.last_end + self.last_walk);
-            timers.set(at, Rescan);
+        if hints.must_scan || hints.gone.iter().any(has_below) {
+            if is_scanning {
+                self.must_rescan = true;
+            } else {
+                self.plan_rescan();
+            }
         }
         if hints.is_overflow {
-            self.must_read_all = true;
             let pause = POLL_PAUSE.max(self.last_walk * POLL_FACTOR);
             let earliest = self.last_loss.replace(now).map_or(now, |last| last + pause);
             if earliest > now {
                 // Reading everything causes events as well and must not lead to itself.
-                if !timers.is_set::<Rescan>() {
-                    timers.set(earliest, Rescan);
+                let timers = &self.links.timers;
+                if !timers.is_set::<ReadAll>() {
+                    timers.set(earliest, ReadAll);
                 }
             } else {
+                self.must_read_all = true;
                 self.log
                     .warn("too many files have changed at once, every document is read again");
             }

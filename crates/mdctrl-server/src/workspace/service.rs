@@ -12,7 +12,7 @@ use mdctrl_protocol::domain::workspace::{self as wire, WorkspaceStatus, Workspac
 use super::Reconcile;
 use super::config::{ConfigRead, ConfigStore};
 use super::open::wire_state;
-use super::refresh::{Configure, Poll, ReadHinted, Rescan};
+use super::refresh::{Configure, Poll, ReadAll, ReadHinted, Rescan};
 use super::scan::{ScanBatch, ScanConfirmed, ScanFinished};
 use super::state::{
     CompareHistory, Demand, PublishLate, ReadDone, RefreshListing, RetryReads, WorkspaceState,
@@ -63,6 +63,7 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
         handle(scope, &state, |state, _: Reconcile| state.scan())?;
         handle(scope, &state, |state, _: Poll| state.scan())?;
         handle(scope, &state, |state, _: Rescan| state.scan())?;
+        handle(scope, &state, |state, _: ReadAll| state.read_all())?;
         handle(scope, &state, |state, _: ReadHinted| state.read_hinted())?;
         handle(scope, &state, |state, _: Configure| state.configure())?;
         handle(scope, &state, |state, hints: WatchHints| {

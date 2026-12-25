@@ -221,7 +221,16 @@ impl Outlet {
     /// Waits for lines, at most until the given time.
     fn take(&self, until: Option<Instant>) -> Work {
         let mut state = self.state();
-        while state.lines.is_empty() && state.dropped == 0 && state.phase == Phase::Open {
+        loop {
+            let is_waiting = match state.phase {
+                // The thread can be here before the log is open.
+                Phase::Buffering => true,
+                Phase::Open => state.lines.is_empty() && state.dropped == 0,
+                Phase::Stopping | Phase::Closed => false,
+            };
+            if !is_waiting {
+                break;
+            }
             let Some(until) = until else {
                 let waited = self.changed.wait(state);
                 state = waited.unwrap_or_else(PoisonError::into_inner);
@@ -400,4 +409,31 @@ impl<'a> Writer<'a> {
 
 fn count(lines: &[Line]) -> u64 {
     u64::try_from(lines.len()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::SystemClock;
+
+    /// The thread can be faster than the one that has started it.
+    #[test]
+    fn the_thread_waits_until_the_log_is_open() {
+        let outlet = Outlet::new(Arc::new(SystemClock), Limits::default());
+        outlet.push(Record {
+            at: outlet.now(),
+            level: Level::Info,
+            target: "test".to_owned(),
+            message: "early".to_owned(),
+            fields: Fields::default(),
+        });
+        std::thread::scope(|scope| {
+            let work = scope.spawn(|| outlet.take(None));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!work.is_finished());
+            outlet.open(Path::new("/w"), "1".to_owned());
+            let work = work.join().unwrap();
+            assert_eq!((work.lines.len(), work.is_last), (1, false));
+        });
+    }
 }

@@ -14,6 +14,7 @@ use mdctrl_protocol::domain::workspace::{
 use mdctrl_protocol::{EventScope, codec};
 
 use super::workspace_tests::{Fixture, init, is_command, path, run_until};
+use crate::dispatch::CoreMessage;
 use crate::util::testing::TempDir;
 use crate::workspace::watch_testing::FakeWatcher;
 use crate::workspace::{Host, WatchHost, WatchSignal};
@@ -40,6 +41,20 @@ fn follow(fixture: &mut Fixture, mut is_reached: impl FnMut(&mut Fixture) -> boo
             }
         }
     }
+}
+
+/// Handles messages until so many of the given kind have arrived, which are left to the caller.
+fn hold(fixture: &mut Fixture, name: &str, count: usize) -> Vec<CoreMessage> {
+    let mut held = Vec::new();
+    while held.len() < count {
+        let message = fixture.inbox.recv_timeout(Duration::from_secs(20)).unwrap();
+        if is_command(&message, name) {
+            held.push(message);
+        } else {
+            fixture.handle(message);
+        }
+    }
+    held
 }
 
 /// Waits until every hint about changes up to now has arrived and was followed.
@@ -381,10 +396,15 @@ impl Watched {
         self.send(WatchSignal::Changed(path));
     }
 
-    /// Lets the time pass and does what is due then.
-    fn pass(&mut self, time: Duration) {
+    /// Lets the time pass and starts what is due then.
+    fn pass_unsettled(&mut self, time: Duration) {
         self.fixture.clock.advance(time);
         self.fixture.advance();
+    }
+
+    /// Lets the time pass and does what is due then.
+    fn pass(&mut self, time: Duration) {
+        self.pass_unsettled(time);
         self.fixture.settle();
     }
 
@@ -468,14 +488,7 @@ fn a_replaced_scan_still_tells_about_a_new_watcher() {
     watched.watcher.refuse(None);
     watched.fixture.clock.advance(Duration::from_secs(60));
     watched.fixture.advance();
-    let finished = loop {
-        let message = watched.fixture.inbox.recv_timeout(Duration::from_secs(20));
-        let message = message.unwrap();
-        if is_command(&message, "workspace.scan_finished") {
-            break message;
-        }
-        watched.fixture.handle(message);
-    };
+    let finished = hold(&mut watched.fixture, "workspace.scan_finished", 1);
     let exclude = "[workspace]\nexclude = [\"b.md\"]\n";
     watched.fixture.directory.write("mdctrl.toml", exclude);
     let path = watched.fixture.path("mdctrl.toml");
@@ -486,7 +499,9 @@ fn a_replaced_scan_still_tells_about_a_new_watcher() {
     watched.fixture.advance();
     run_until(&mut watched.fixture, "workspace.config_read");
     assert_eq!(watched.scans(), scans + 1);
-    watched.fixture.handle(finished);
+    for message in finished {
+        watched.fixture.handle(message);
+    }
     watched.fixture.settle();
     assert_eq!(watched.fixture.names(), ["a.md"]);
     assert_eq!(watched.title("a.md").as_deref(), Some("Z"));
@@ -591,6 +606,53 @@ fn events_may_be_lost_while_everything_is_read() {
     watched.pass(Duration::from_secs(1));
     assert_eq!(watched.scans(), scans + 2);
     assert_eq!(watched.title("a.md").as_deref(), Some("Z"));
+}
+
+/// Reading everything has to wait then, but looking at the directories does not.
+#[test]
+fn directories_are_found_while_reading_everything_has_to_wait() {
+    let mut watched = Watched::with(&[("a.md", "# A")]);
+    watched.send(WatchSignal::Lost);
+    watched.fixture.settle();
+    watched.replace_unnoticed("a.md", "# Z");
+    watched.send(WatchSignal::Lost);
+    watched.fixture.directory.write("new/b.md", "");
+    watched.hint("new");
+    watched.pass(WINDOW);
+    assert_eq!(watched.fixture.names(), ["a.md", "new/b.md"]);
+    assert_eq!(watched.title("a.md").as_deref(), Some("A"));
+    watched.pass(POLL);
+    assert_eq!(watched.title("a.md").as_deref(), Some("Z"));
+}
+
+/// Scans take at most half of the time, however often the directories change.
+#[test]
+fn a_change_during_a_long_walk_waits_as_long_as_the_walk() {
+    let walk = Duration::from_secs(5);
+    let mut watched = Watched::with(&[("a.md", "")]);
+    // Old directories need no second look, which would be a scan as well.
+    fs::create_dir(watched.fixture.path("x")).unwrap();
+    age(&watched.fixture.path("x"));
+    watched.hint("x");
+    watched.fixture.clock.advance(WINDOW);
+    watched.fixture.advance();
+    let scans = watched.scans();
+    let finished = hold(&mut watched.fixture, "workspace.scan_finished", 1);
+    watched.fixture.clock.advance(walk);
+    fs::create_dir(watched.fixture.path("y")).unwrap();
+    age(&watched.fixture.path("y"));
+    let path = watched.fixture.path("y");
+    watched.watcher.send(WatchSignal::Changed(path));
+    run_until(&mut watched.fixture, "workspace.watch_hints");
+    watched.pass_unsettled(WINDOW);
+    for message in finished {
+        watched.fixture.handle(message);
+    }
+    watched.fixture.settle();
+    watched.pass(walk - Duration::from_secs(1));
+    assert_eq!(watched.scans(), scans);
+    watched.pass(Duration::from_secs(2));
+    assert_eq!(watched.scans(), scans + 1);
 }
 
 #[test]
@@ -725,6 +787,34 @@ fn a_configuration_takes_effect_only_if_it_is_valid() {
     assert_eq!(events[0].sections, ["history", "workspace"]);
     // Leaving a document out is not a deletion.
     assert_eq!(watched.fixture.changes(), Vec::<String>::new());
+}
+
+/// A file that is being read when it is excluded is no document.
+#[test]
+fn a_read_with_older_rules_does_not_count() {
+    let directory = workspace_with(&[("a.md", ""), ("b.md", "")]);
+    let watcher = FakeWatcher::default();
+    let mut fixture = Fixture::start_watched(directory, Host::default(), watcher.host());
+    let reads = hold(&mut fixture, "workspace.read_done", 2);
+    let exclude = "[workspace]\nexclude = [\"b.md\"]\n";
+    fixture.directory.write("mdctrl.toml", exclude);
+    watcher.send(WatchSignal::Changed(fixture.path("mdctrl.toml")));
+    run_until(&mut fixture, "workspace.watch_hints");
+    let scans = fixture.state.borrow().last_scan_id();
+    fixture.clock.advance(WINDOW);
+    fixture.advance();
+    while fixture.state.borrow().last_scan_id() == scans {
+        let message = fixture.inbox.recv_timeout(Duration::from_secs(20));
+        fixture.handle(message.unwrap());
+    }
+    run_until(&mut fixture, "workspace.scan_finished");
+    for message in reads {
+        fixture.handle(message);
+    }
+    fixture.settle();
+    fixture.clock.advance(WINDOW);
+    fixture.advance();
+    assert_eq!(fixture.names(), ["a.md"]);
 }
 
 /// The rules change while the first scan is running.
