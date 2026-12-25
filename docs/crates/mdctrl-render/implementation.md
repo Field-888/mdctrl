@@ -156,7 +156,7 @@ impl SourceMap {
 - 构造时检查源码长度可由 `u32` 表示，并扫描 LF 建立行起点；行起点记录每行首字节，末尾换行产生一个空末行，空源码也有一行。CRLF 以 LF 作为行结束标记，按一个换行处理；`\r\n` 与 `\n` 都属于行终止符，不计入行文本列。
 - 开头 UTF-8 BOM（`EF BB BF`）保留在原始 `Arc<str>` 中，`content_start` 为 3，否则为 0；`line_starts[0]` 等于 `content_start`。BOM 作为文件头，不属于可定位的 Markdown 内容：`position`/`offset`/`slice`/`line_range` 的可寻址字节范围是 `content_start..=len`，落在 BOM 区间的偏移返回 `SourceError::OutOfBounds`；`as_str` 仍返回包含 BOM 的完整源码。
 - 列按 Unicode 标量计数，1-based；CJK 与全角标点在源码列中各计 1 列；Tab 按 1 个源码列计。`position` 要求偏移位于 UTF-8 字符边界；行文本内的偏移映射为所在行与标量列，行终止符起点映射为该行末列（即行内容之后一列），下一行起点映射为下一行第 1 列。`offset` 要求行号在 `1..=line_count`，列号在 `1..=行标量数 + 1`；第 `行标量数 + 1` 列返回行内容结束偏移（即行终止符起点，空末行返回源码末尾）。
-- `position` 与 `offset` 通过行起点二分定位，避免整篇扫描；不满足范围、边界或位置约束时返回 `SourceError::OutOfBounds`、`NotCharBoundary` 或 `InvalidPosition`。
+- `position` 与 `offset` 通过行起点二分定位行，通过每 128 字节一项的字符计数表换算列，避免整篇扫描，也不从行首逐个数列，因此超长单行的布局耗时随长度线性增长；不满足范围、边界或位置约束时返回 `SourceError::OutOfBounds`、`NotCharBoundary` 或 `InvalidPosition`。
 - `line_range` 参数为 1-based 行号，返回该行不含行终止符（CRLF 同时排除 `\r\n`）的字节半开区间；空行返回位于行首的零宽区间；越界行返回 `None`。
 - `slice` 接受位于内容区域、范围有序且两端都在 UTF-8 字符边界的 `ByteSpan`，返回原始源码片段。
 - `SourceMap` 被 `ParseOutput` 与 `DocModel` 通过 `Arc` 共享，缓存命中或重新布局不复制源码。
@@ -428,6 +428,12 @@ pub struct NodeAttributes {
 - 使用 `comrak` 但不启用默认 features；关闭 CLI、语法高亮与无关扩展。`comrak` 通过扩展配置原生支持的 CommonMark、GFM 与项目扩展（表格、任务列表、删除线、自动链接、脚注、frontmatter、数学等）按 `ExtensionSet` 逐个启用；不把 `comrak` 配置结构带出 adapter。
 - 对 `comrak` 不直接提供的项目扩展（如 callout 与 wiki 链接），adapter 在 `comrak` AST 与源码区间上按确定性规则识别并生成对应 `NodeKind` 与属性区间；识别失败或越界的语法降级为普通文本节点并追加 `parse.*` 诊断，不中断整篇解析。
 - `comrak` sourcepos（1-based 行/列，结束端为包含式）由 adapter 的单一转换 helper 转为 `ByteSpan`：按锁定 `comrak` 版本的列语义定位行内字节偏移（`comrak` 的列以 UTF-8 字节计数时直接换算并校验字符边界），结束位置前进一个完整 Unicode 标量得到开后字节端；对外 `SourceMap` 坐标仍按 Unicode 标量列解释，因此自动兼容 CJK、CRLF 与 BOM；BOM 存在时第一行第 1 列映射到 `content_start`。sourcepos 越界、落在非字符边界或转换失败属于 parser 内部失败，返回 `ParseError::ParserFailure`，不生成半成品。
+- 锁定版本的 `comrak` 在下列合法输入上给出的 sourcepos 不准确，由 adapter 修正，不当作内部失败：
+  - 块级节点的结束位置超出所在行时收到行尾，例如列表中用 Tab 缩进的 HTML 块；表格行缺少的单元格使用行尾的零宽区间。
+  - wiki 链接不跨行。`comrak` 接受跨行的 `[[…]]`，但会算错它与段落余下部分的位置，因此按普通文本处理，并追加 `parse.invalid_wikilink` 诊断。
+  - 容器内段落的续行以 Tab 缩进，而容器只用掉 Tab 的一部分列时，`comrak` 会把其余列计入列号。
+  - 后两种情况与引用定义一样，先在等长的副本中替换相关字节，再重新解析；字节偏移不变，文本仍取自原始源码。续行减少缩进后可能成为其他块时（例如以 `# ` 或 `1.` 开头）不替换。
+- fenced 代码块是否闭合以 `comrak` 的结果为准，闭合围栏所在行就是节点的最后一行，不限制它前面的缩进，因为缩进可能属于外层容器。
 - `comrak` 节点映射到 `NodeKind`；未覆盖节点降级为 `Text` 节点并追加 `parse.unsupported_syntax` 诊断。adapter 从源码区间计算代码块、公式、frontmatter 等内容区间，不复制 `comrak` 的 literal 正文。
 - 适配过程中迭代遍历 `comrak` AST，统计节点数与嵌套深度：`max_nodes` 限制 arena 节点总数（含根节点），`max_depth` 限制根到叶子的最大边数（根深度为 0）；超过限制返回 fatal `ParseError::NodeLimitExceeded`/`DepthLimitExceeded`，携带触发限制节点的 `span`，不生成半成品 `ParseOutput`。
 - 转换完成后立即释放 `comrak` AST；只复制位置、属性区间与必要的枚举值。

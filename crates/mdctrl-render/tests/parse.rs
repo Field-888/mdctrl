@@ -752,3 +752,187 @@ fn output_types_are_shareable() {
     assert_shareable::<ParseOptions>();
     assert_shareable::<ParseLimits>();
 }
+
+#[test]
+fn closing_fences_may_be_indented_by_their_containers() {
+    for (source, content) in [
+        ("10. a\n\n    ```rs\n    x\n    ```\n", "    x\n"),
+        (
+            "- a\n  - b\n    - c\n\n      ~~~rs\n      x\n      ~~~  \n",
+            "      x\n",
+        ),
+        ("-\t```rs\n\tx\n\t```\n", "\tx\n"),
+        ("> 10. a\n>\n>     ```rs\n>     x\n>     ```\n", ">     x\n"),
+        ("10. ```rs\r\n    中文\r\n    ```\r\n", "    中文\r\n"),
+        // Without a container this much indentation is content.
+        ("```rs\nx\n    ```\n```\n", "x\n    ```\n"),
+        ("10. ```rs\n    ```\n", ""),
+    ] {
+        let output = parse_ok(source, &options());
+        let blocks = find(&output, NodeKind::CodeBlock);
+        assert_eq!(blocks.len(), 1, "{source:?}");
+        let code = blocks[0].attributes.code.as_ref().unwrap();
+        assert_eq!(raw(&output, code.content), content, "{source:?}");
+        assert_eq!(raw(&output, code.info.unwrap()), "rs", "{source:?}");
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    }
+}
+
+#[test]
+fn wiki_links_across_lines_are_text() {
+    let source = "前 [[甲\n乙]] *丙* [[丁|戊]]\n己 ![[a|b\r\nc]] `d`\n\n[[庚]]\n";
+    let output = parse_ok(source, &options());
+    let spans = |kind| -> Vec<&str> {
+        let nodes = find(&output, kind);
+        nodes.iter().map(|node| raw(&output, node.span)).collect()
+    };
+    assert_eq!(spans(NodeKind::WikiLink), ["[[丁|戊]]", "[[庚]]"]);
+    assert_eq!(spans(NodeKind::Emphasis), ["*丙*"]);
+    assert_eq!(spans(NodeKind::Code), ["`d`"]);
+    assert_eq!(
+        spans(NodeKind::Text).concat(),
+        "前 [[甲乙]] 丙 戊己 ![[a|bc]] 庚"
+    );
+    assert_eq!(codes(&output), ["parse.invalid_wikilink"; 2]);
+
+    for source in [
+        "[[\n]]",
+        "> [[ab\n> cd]] *y*",
+        "# a\n[[a\nb]]\n===\n",
+        "[a]: /url\n[[a\nb]] [a]",
+        "~~\u{3000}> \u{1}> [!tip]- 题\n$$\n]]---\n| a | b |\n| - | - |\n]]\u{feff}<b>é\u{1}![+++\n\u{feff}<b>",
+    ] {
+        parse_ok(source, &options());
+    }
+}
+
+/// The text around the wiki link keeps its meaning.
+#[test]
+fn wiki_links_across_lines_leave_other_syntax_alone() {
+    let output = parse_ok(
+        "[[a\nb]] [t [[c\nd]] u](x) `[[e\nf]]` \\[[g\nh]]\n",
+        &options(),
+    );
+    let links = find(&output, NodeKind::Link);
+    assert_eq!(links.len(), 1);
+    assert_eq!(raw(&output, links[0].span), "[t [[c\nd]] u](x)");
+    let code = find(&output, NodeKind::Code);
+    assert_eq!(raw(&output, code[0].span), "`[[e\nf]]`");
+}
+
+#[test]
+fn labels_with_brackets_do_not_define_references() {
+    for source in ["[[é]: b", "[[a|b]: c", "[[|é]:<b>"] {
+        let output = parse_ok(source, &options());
+        assert!(find(&output, NodeKind::LinkReferenceDefinition).is_empty());
+        assert_eq!(raw(&output, output.ast.nodes[1].span), source);
+    }
+    let escaped = parse_ok("[\\[a]: b", &options());
+    assert_eq!(find(&escaped, NodeKind::LinkReferenceDefinition).len(), 1);
+}
+
+#[test]
+fn definitions_at_the_start_of_footnotes_are_found() {
+    for (source, link) in [
+        ("[^1]: [a]: /url\n\n    [a] 中[^1]\n", "[a]"),
+        ("> [^1]:[a]:。\n> )[^1] [a]\\", "[a]"),
+    ] {
+        let output = parse_ok(source, &options());
+        let definitions = find(&output, NodeKind::LinkReferenceDefinition);
+        assert_eq!(definitions.len(), 1, "{source:?}");
+        let links = find(&output, NodeKind::Link);
+        assert_eq!(links.len(), 1, "{source:?}");
+        assert_eq!(raw(&output, links[0].span), link, "{source:?}");
+    }
+}
+
+#[test]
+fn short_table_rows_end_at_the_end_of_the_line() {
+    for end in ["", "\n", "\r\n", "\n\n后"] {
+        let source = format!("| a | b | c |\n|---|---|---|\n| 中{end}");
+        let output = parse_ok(&source, &options());
+        let cells: Vec<&str> = find(&output, NodeKind::TableCell)
+            .iter()
+            .map(|cell| raw(&output, cell.span))
+            .collect();
+        assert_eq!(cells, [" a ", " b ", " c ", " 中", "", ""], "{source:?}");
+    }
+}
+
+#[test]
+fn definitions_with_angle_brackets_leave_nothing_behind() {
+    for definition in [
+        "[a]: <https://example.com/中>",
+        "[a]:<u>  ",
+        "[a]: <u> \"t\"",
+    ] {
+        let output = parse_ok(&format!("{definition}\n\n[a]\n"), &options());
+        let definitions = find(&output, NodeKind::LinkReferenceDefinition);
+        assert_eq!(raw(&output, definitions[0].span), definition.trim_end());
+        let kinds: Vec<NodeKind> = output.ast.nodes.iter().map(|node| node.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                NodeKind::Document,
+                NodeKind::Paragraph,
+                NodeKind::Link,
+                NodeKind::Text,
+                NodeKind::LinkReferenceDefinition
+            ],
+            "{definition:?}"
+        );
+    }
+}
+
+#[test]
+fn html_blocks_indented_with_tabs_end_at_the_end_of_the_line() {
+    for end in ["", "\n", "\r\n", "\n\n后\n"] {
+        let source = format!("- a\n\n\t<div>\n\t中</div>{end}");
+        let output = parse_ok(&source, &options());
+        let html = find(&output, NodeKind::HtmlBlock);
+        assert_eq!(
+            raw(&output, html[0].span),
+            "<div>\n\t中</div>",
+            "{source:?}"
+        );
+        let item = find(&output, NodeKind::ListItem);
+        assert_eq!(raw(&output, item[0].span), "- a\n\n\t<div>\n\t中</div>");
+    }
+}
+
+#[test]
+fn definitions_before_an_underlined_heading_are_found() {
+    let output = parse_ok("[a]: /url\n标题 [a]\n===\n", &options());
+    let headings = find(&output, NodeKind::Heading);
+    assert_eq!(raw(&output, headings[0].span), "标题 [a]\n===");
+    let texts = find(&output, NodeKind::Text);
+    assert_eq!(raw(&output, texts[0].span), "标题 ");
+    assert_eq!(find(&output, NodeKind::LinkReferenceDefinition).len(), 1);
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+}
+
+#[test]
+fn lines_after_a_partly_used_tab_keep_their_position() {
+    for (source, texts) in [
+        ("- a\n\t- b\n\t中文\n", vec!["a", "b", "中文"]),
+        ("1. a\n\t- b\n\t*中* c\n", vec!["a", "b", "中", " c"]),
+        ("- a\n\t> b\n\t中文", vec!["a", "b", "中文"]),
+        ("- a\n\t- b\n\t[^1] c\n\n[^1]: d", vec!["a", "b", " c", "d"]),
+        ("- [^1]: a\r\n\t中 `b`\r\n", vec!["a", "中 "]),
+        (
+            "- a\n\t- b\n\t[[中\n\t文]]\n",
+            vec!["a", "b", "[[中", "文]]"],
+        ),
+        // Less indentation would make these lines a heading, a list or an underline.
+        ("> b\n\t# c\n", vec!["b", "# c"]),
+        ("> b\n\t- c\n", vec!["b", "- c"]),
+        ("- b\n\t\t===\n", vec!["b", "==="]),
+    ] {
+        let output = parse_ok(source, &options());
+        let found: Vec<&str> = find(&output, NodeKind::Text)
+            .iter()
+            .map(|text| raw(&output, text.span))
+            .collect();
+        assert_eq!(found, texts, "{source:?}");
+    }
+}

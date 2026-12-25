@@ -198,7 +198,7 @@ AST 使用 arena 与 `AstNodeId` 组织，根节点固定为 `Document`，节点
 | 项目扩展 | frontmatter（YAML/TOML）、callout、数学公式、Mermaid 代码块、wiki 链接 |
 | 引用与定义 | `LinkReferenceDefinition`、`FootnoteDefinition` 与对应引用的目标、标签和属性区间 |
 
-parse 只实现一个 parser：`comrak`。`parse::adapter` 是唯一引用 `comrak` 的模块，关闭默认 features，把 CommonMark/GFM/扩展配置转换为 `NodeKind`、`ByteSpan` 与属性区间；`comrak` sourcepos 经单一转换 helper 转为原始字节区间，并处理 CJK、CRLF、BOM 与字符边界。`comrak` 把不与 LF 相连的 CR 也当作行结束符，而 `SourceMap` 只按 LF 分行，因此 helper 按 `comrak` 的分行规则维护自己的行起点表，换算出字节偏移后再交给 `SourceMap`，不直接使用 `comrak` 的行号。callout、wiki 链接等 `comrak` 不直接提供的扩展由 adapter 在 AST 与源码区间上按确定性规则识别，识别失败时降级为普通文本节点并追加 `parse.*` 诊断。适配过程使用显式栈统计节点数与嵌套深度，超过 `max_nodes`、`max_depth` 或源大小限制返回 fatal `ParseError`；`comrak` AST 在转换完成后释放，只保留 render 自己的 AST。
+parse 只实现一个 parser：`comrak`。`parse::adapter` 是唯一引用 `comrak` 的模块，关闭默认 features，把 CommonMark/GFM/扩展配置转换为 `NodeKind`、`ByteSpan` 与属性区间；`comrak` sourcepos 经单一转换 helper 转为原始字节区间，并处理 CJK、CRLF、BOM 与字符边界。`comrak` 把不与 LF 相连的 CR 也当作行结束符，而 `SourceMap` 只按 LF 分行，因此 helper 按 `comrak` 的分行规则维护自己的行起点表，换算出字节偏移后再交给 `SourceMap`，不直接使用 `comrak` 的行号。`comrak` 在少数合法输入上给出不准确的位置，由 adapter 修正，规则见 [implementation.md](../../../crates/mdctrl-render/implementation.md)。callout、wiki 链接等 `comrak` 不直接提供的扩展由 adapter 在 AST 与源码区间上按确定性规则识别，识别失败时降级为普通文本节点并追加 `parse.*` 诊断。适配过程使用显式栈统计节点数与嵌套深度，超过 `max_nodes`、`max_depth` 或源大小限制返回 fatal `ParseError`；`comrak` AST 在转换完成后释放，只保留 render 自己的 AST。
 
 不可恢复错误由 `ParseError` 表达：
 

@@ -231,6 +231,28 @@ fn sourcepos_span(
     span(start, end, "source range does not fit into a byte span")
 }
 
+/// Converts the position of a block, which cannot pass the end of its last line.
+///
+/// `comrak` counts the columns of an expanded tab in front of HTML blocks, and places the cells that
+/// a short table row lacks after the end of the line.
+fn block_sourcepos_span(
+    source: &str,
+    content_start: usize,
+    lines: &LineIndex,
+    mut sourcepos: Sourcepos,
+) -> Result<ByteSpan, ParseError> {
+    let Sourcepos { start, end } = sourcepos;
+    let line = end.line.saturating_sub(1);
+    if let (Some(line_start), Some(line_end)) = (lines.start(line), lines.content_end(line)) {
+        let length = line_end - line_start;
+        if start.line == end.line && start.column > length {
+            return span(line_end, line_end, "block does not fit into a byte span");
+        }
+        sourcepos.end.column = end.column.min(length);
+    }
+    sourcepos_span(source, content_start, lines, sourcepos)
+}
+
 fn trim_range(value: &str, start: usize, end: usize) -> (usize, usize) {
     let bytes = value.as_bytes();
     let mut start = start;
@@ -563,28 +585,15 @@ fn code_block_layout(
     };
     let content_start = lines.next_start(first_line)?;
     if block.closed {
+        // A closed block ends with its closing fence. The indentation in front of the fence belongs
+        // to the containers and may be of any width.
         let last_offset = node_span.end().saturating_sub(1) as usize;
-        let mut closing_index = lines.index_at(last_offset)?;
-        let mut closing_start = None;
-        while closing_index > first_line {
-            let line_start = lines.start(closing_index)?;
-            let line_end = lines.content_end(closing_index)?;
-            if line_start >= content_start
-                && looks_like_closing_fence(
-                    bytes,
-                    line_start,
-                    line_end,
-                    block.fence_char,
-                    block.fence_length,
-                )
-            {
-                closing_start = Some(line_start);
-                break;
-            }
-            closing_index -= 1;
-        }
-        let content_end = closing_start?;
-        if content_end < content_start {
+        let closing_index = lines
+            .index_at(last_offset)
+            .filter(|index| *index > first_line)?;
+        let content_end = lines.start(closing_index)?;
+        let closing_line = bytes.get(content_end..lines.content_end(closing_index)?)?;
+        if !ends_with_fence(closing_line, block.fence_char, block.fence_length) {
             return None;
         }
         let content = span_opt(content_start, content_end)?;
@@ -596,47 +605,13 @@ fn code_block_layout(
     }
 }
 
-fn looks_like_closing_fence(
-    bytes: &[u8],
-    line_start: usize,
-    line_end: usize,
-    fence_char: u8,
-    fence_length: usize,
-) -> bool {
-    let mut index = line_start;
-    loop {
-        let mut spaces = 0;
-        while index < line_end && bytes.get(index) == Some(&b' ') && spaces < 4 {
-            index += 1;
-            spaces += 1;
-        }
-        if index < line_end && bytes.get(index) == Some(&b'>') {
-            index += 1;
-            if index < line_end && bytes.get(index) == Some(&b' ') {
-                index += 1;
-            }
-            continue;
-        }
-        if spaces > 3 {
-            return false;
-        }
-        break;
-    }
-    let mut run = 0;
-    while index < line_end && bytes.get(index) == Some(&fence_char) {
-        index += 1;
-        run += 1;
-    }
-    if run < fence_length {
-        return false;
-    }
-    while index < line_end {
-        if !matches!(bytes.get(index), Some(b' ' | b'\t')) {
-            return false;
-        }
-        index += 1;
-    }
-    true
+fn ends_with_fence(line: &[u8], fence_char: u8, fence_length: usize) -> bool {
+    line.iter()
+        .rev()
+        .skip_while(|byte| matches!(byte, b' ' | b'\t'))
+        .take_while(|byte| **byte == fence_char)
+        .count()
+        >= fence_length
 }
 
 fn frontmatter_layout(
@@ -951,8 +926,12 @@ impl<'a> Converter<'a> {
 
     fn map_node<'b>(&mut self, node: &'b ComrakNode<'b>) -> Result<Mapped, ParseError> {
         let data = node.data();
-        let base_span = self.span(data.sourcepos)?;
         let value = &data.value;
+        let base_span = if value.block() {
+            block_sourcepos_span(self.source, self.content_start, &self.lines, data.sourcepos)?
+        } else {
+            self.span(data.sourcepos)?
+        };
         match value {
             NodeValue::Document => Ok(Mapped::new(
                 NodeKind::Document,
@@ -1374,6 +1353,7 @@ fn parse_definition_line(
     while index < line_end {
         match bytes.get(index) {
             Some(b'\\') => index += 2,
+            Some(b'[') => return None,
             Some(b']') => break,
             Some(_) => index += 1,
             None => break,
@@ -1439,12 +1419,12 @@ fn parse_definition_line(
             return None;
         }
     }
+    let mut definition_end = index;
     while index < line_end && matches!(bytes.get(index), Some(b' ' | b'\t')) {
         index += 1;
     }
     let mut title = None;
     let mut title_continuation = false;
-    let mut definition_end = target_end;
     if let Some(opener) = (index < line_end)
         .then(|| bytes.get(index).copied())
         .flatten()
@@ -1557,7 +1537,7 @@ fn strip_content_markers(source: &str, mut start: usize, line_end: usize) -> usi
         }
         if cursor < line_end && bytes.get(cursor) == Some(&b'>') {
             cursor += 1;
-            if cursor < line_end && bytes.get(cursor) == Some(&b' ') {
+            if cursor < line_end && matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
                 cursor += 1;
             }
             start = cursor;
@@ -1595,6 +1575,28 @@ fn strip_content_markers(source: &str, mut start: usize, line_end: usize) -> usi
     start
 }
 
+/// Returns the start of the content if a footnote definition starts at `start`.
+fn footnote_content_start(
+    source: &str,
+    footnote_spans: &[ByteSpan],
+    start: usize,
+    line_end: usize,
+) -> Option<usize> {
+    let line = source.get(start..line_end)?;
+    let marker = line.trim_start_matches(' ');
+    if !marker.starts_with("[^") {
+        return None;
+    }
+    let marker_start = start + line.len() - marker.len();
+    let footnote = footnote_spans
+        .iter()
+        .find(|span| span.start() as usize == marker_start)?;
+    let label = footnote_label_span(source, *footnote)?;
+    let content = source.get(label.end() as usize..line_end)?;
+    let content = content.strip_prefix("]:")?.trim_start_matches([' ', '\t']);
+    Some(line_end - content.len())
+}
+
 fn scan_link_definitions<'b>(
     source: &str,
     lines: &LineIndex,
@@ -1607,19 +1609,25 @@ fn scan_link_definitions<'b>(
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let data = node.data();
-        let is_paragraph = matches!(&data.value, NodeValue::Paragraph);
+        // A setext heading is a paragraph until its underline, and can follow definitions too.
+        let is_paragraph = match &data.value {
+            NodeValue::Paragraph => true,
+            NodeValue::Heading(heading) => heading.setext,
+            _ => false,
+        };
         let is_footnote = matches!(&data.value, NodeValue::FootnoteDefinition(_));
-        let is_hard_blocker = matches!(
-            &data.value,
-            NodeValue::CodeBlock(_)
-                | NodeValue::HtmlBlock(_)
-                | NodeValue::FrontMatter(_)
-                | NodeValue::Heading(_)
-                | NodeValue::Table(_)
-                | NodeValue::ThematicBreak
-        );
+        let is_hard_blocker = !is_paragraph
+            && matches!(
+                &data.value,
+                NodeValue::CodeBlock(_)
+                    | NodeValue::HtmlBlock(_)
+                    | NodeValue::FrontMatter(_)
+                    | NodeValue::Heading(_)
+                    | NodeValue::Table(_)
+                    | NodeValue::ThematicBreak
+            );
         if is_paragraph || is_hard_blocker || is_footnote {
-            let node_span = sourcepos_span(source, content_start, lines, data.sourcepos)?;
+            let node_span = block_sourcepos_span(source, content_start, lines, data.sourcepos)?;
             if is_paragraph {
                 paragraphs.push(node_span);
             } else if is_footnote {
@@ -1645,7 +1653,12 @@ fn scan_link_definitions<'b>(
             continue;
         };
         let line_start = raw_start.max(content_start);
-        let candidate = strip_content_markers(source, line_start, line_end);
+        let mut candidate = strip_content_markers(source, line_start, line_end);
+        while let Some(content) =
+            footnote_content_start(source, &footnote_spans, candidate, line_end)
+        {
+            candidate = strip_content_markers(source, content, line_end);
+        }
         let mut parsed = parse_definition_line(source, candidate, line_end)
             .map(|definition| (definition, candidate));
         if parsed.is_none()
@@ -1834,6 +1847,161 @@ fn blank_definitions(source: &str, definitions: &[ParsedDefinition]) -> Result<S
         }
     }
     String::from_utf8(bytes).map_err(|_| failure("failed to blank reference definitions", None))
+}
+
+/// A byte that is replaced before the source is parsed again. All offsets stay the same.
+#[derive(Clone, Copy, Debug)]
+struct Mask {
+    offset: usize,
+    replacement: u8,
+}
+
+/// Finds the bytes of paragraphs for which `comrak` reports wrong positions.
+fn position_masks<'b>(
+    source: &str,
+    lines: &LineIndex,
+    content_start: usize,
+    root: &'b ComrakNode<'b>,
+) -> Vec<Mask> {
+    let mut masks = Vec::new();
+    for node in root.descendants() {
+        let data = node.data();
+        let is_paragraph = matches!(&data.value, NodeValue::Paragraph);
+        if !is_paragraph && !matches!(&data.value, NodeValue::Heading(_)) {
+            continue;
+        }
+        let Ok(block) = block_sourcepos_span(source, content_start, lines, data.sourcepos) else {
+            continue;
+        };
+        let in_container = node
+            .parent()
+            .is_some_and(|parent| !matches!(&parent.data().value, NodeValue::Document));
+        if is_paragraph && in_container {
+            mask_continuation_tabs(source, lines, block, &mut masks);
+        }
+        if node
+            .descendants()
+            .any(|child| matches!(&child.data().value, NodeValue::WikiLink(_)))
+        {
+            mask_multiline_wikilinks(source, block, &mut masks);
+        }
+    }
+    masks
+}
+
+/// Masks tabs in front of the second and later lines of a paragraph.
+///
+/// A container may use up only some columns of a tab. `comrak` then counts the other columns as
+/// bytes of the line. The indentation of these lines has no meaning, unless less of it would let the
+/// line start another block.
+fn mask_continuation_tabs(
+    source: &str,
+    lines: &LineIndex,
+    paragraph: ByteSpan,
+    masks: &mut Vec<Mask>,
+) {
+    let Some(first_line) = lines.index_at(paragraph.start() as usize) else {
+        return;
+    };
+    for index in first_line + 1..lines.line_count() {
+        let (Some(start), Some(end)) = (lines.start(index), lines.content_end(index)) else {
+            return;
+        };
+        if start >= paragraph.end() as usize {
+            return;
+        }
+        let line = &source[start..end];
+        let text = line.trim_start_matches([' ', '\t', '>']);
+        if may_start_block(text) {
+            continue;
+        }
+        let indentation = line[..line.len() - text.len()].bytes().enumerate().rev();
+        masks.extend(
+            indentation
+                .take_while(|(_, byte)| *byte != b'>')
+                .filter(|(_, byte)| *byte == b'\t')
+                .map(|(offset, _)| Mask {
+                    offset: start + offset,
+                    replacement: b' ',
+                }),
+        );
+    }
+}
+
+/// Whether a line could be more than the text of a paragraph. May be true for plain text.
+fn may_start_block(text: &str) -> bool {
+    let only = |allowed: &[u8]| {
+        text.bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t') || allowed.contains(&byte))
+    };
+    let ends_marker = |rest: &str| rest.is_empty() || rest.starts_with([' ', '\t']);
+    let digits = text.trim_start_matches(|character: char| character.is_ascii_digit());
+    text.starts_with(['#', '<'])
+        || text.starts_with("```")
+        || text.starts_with("~~~")
+        || (text.starts_with("[^") && text.contains("]:"))
+        || text.strip_prefix(['-', '+', '*']).is_some_and(ends_marker)
+        || (digits.len() < text.len() && digits.starts_with(['.', ')']))
+        || only(b"*")
+        || only(b"_")
+        || only(b"=")
+        || only(b"-:|")
+}
+
+/// Masks the outer brackets of wiki links that span lines.
+///
+/// A wiki link has to end on its line. `comrak` accepts line breaks in it, but then reports wrong
+/// positions for the link and for the rest of the paragraph.
+fn mask_multiline_wikilinks(source: &str, block: ByteSpan, masks: &mut Vec<Mask>) {
+    let bytes = &source.as_bytes()[..block.end() as usize];
+    let mut index = block.start() as usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 1,
+            b'[' if bytes.get(index + 1) == Some(&b'[') => {
+                if let Some(end) = multiline_wikilink_end(bytes, index + 2) {
+                    // A comma is punctuation like the brackets, but has no meaning.
+                    masks.extend([index, end].map(|offset| Mask {
+                        offset,
+                        replacement: b',',
+                    }));
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+/// Returns the offset of the last bracket if the wiki link contains a line break.
+fn multiline_wikilink_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    let mut multiline = false;
+    let mut label = false;
+    loop {
+        match *bytes.get(index)? {
+            b'\\' if bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) => index += 1,
+            b'\r' | b'\n' => multiline = true,
+            b'|' if !label => label = true,
+            b'[' | b'|' => return None,
+            b']' => return (multiline && bytes.get(index + 1) == Some(&b']')).then_some(index + 1),
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+fn apply_masks(source: String, masks: &[Mask]) -> Result<String, ParseError> {
+    let mut bytes = source.into_bytes();
+    for mask in masks {
+        // Blanked definitions stay blank.
+        if let Some(byte) = bytes.get_mut(mask.offset)
+            && *byte != b' '
+        {
+            *byte = mask.replacement;
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| failure("failed to mask the source", None))
 }
 
 fn definition_parent(ast: &Ast, definition_span: ByteSpan) -> (AstNodeId, usize) {
@@ -2533,7 +2701,10 @@ struct Converted {
 
 enum FirstPass {
     Ready(Converted),
-    Definitions(Vec<ParsedDefinition>),
+    Rewrite {
+        definitions: Vec<ParsedDefinition>,
+        masks: Vec<Mask>,
+    },
 }
 
 fn convert_parsed<'b>(
@@ -2570,10 +2741,11 @@ pub(super) fn parse(
         let arena = Arena::new();
         let root = parse_document(&arena, &source, &first_comrak_options);
         let definitions = scan_link_definitions(&source, &lines, content_start, root)?;
-        if definitions.is_empty() {
+        let masks = position_masks(&source, &lines, content_start, root);
+        if definitions.is_empty() && masks.is_empty() {
             FirstPass::Ready(convert_parsed(&source, options, root)?)
         } else {
-            FirstPass::Definitions(definitions)
+            FirstPass::Rewrite { definitions, masks }
         }
     };
 
@@ -2587,16 +2759,16 @@ pub(super) fn parse(
                 converted.footnote_text_spans,
                 Vec::new(),
             ),
-            FirstPass::Definitions(definitions) => {
+            FirstPass::Rewrite { definitions, masks } => {
                 let callback_map =
                     build_reference_callback_map(&source, &source_map, &definitions)?;
-                let blanked = blank_definitions(&source, &definitions)?;
-                let mut second_options = comrak_options(&blanked, content_start, options);
+                let rewritten = apply_masks(blank_definitions(&source, &definitions)?, &masks)?;
+                let mut second_options = comrak_options(&rewritten, content_start, options);
                 install_reference_callback(&mut second_options, callback_map);
                 let converted = {
                     let arena = Arena::new();
-                    let root = parse_document(&arena, &blanked, &second_options);
-                    convert_parsed(&blanked, options, root)?
+                    let root = parse_document(&arena, &rewritten, &second_options);
+                    convert_parsed(&rewritten, options, root)?
                 };
                 (
                     converted.ast,
