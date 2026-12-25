@@ -13,7 +13,7 @@ use mdctrl_protocol::domain::workspace::{
 };
 use mdctrl_protocol::{EventScope, codec};
 
-use super::workspace_tests::{Fixture, init, path};
+use super::workspace_tests::{Fixture, init, is_command, path, run_until};
 use crate::util::testing::TempDir;
 use crate::workspace::watch_testing::FakeWatcher;
 use crate::workspace::{Host, WatchHost, WatchSignal};
@@ -455,6 +455,43 @@ fn without_a_watcher_the_files_are_polled() {
     assert_eq!(watched.scans(), scans + 1);
 }
 
+/// The first scan with a new watcher tells that earlier hints are missing, also when other rules end
+/// it before its result is looked at.
+#[test]
+fn a_replaced_scan_still_tells_about_a_new_watcher() {
+    let directory = workspace_with(&[("a.md", "# A"), ("b.md", "")]);
+    age(&directory.path().join("a.md"));
+    let watcher = FakeWatcher::default();
+    watcher.refuse(Some("no more instances"));
+    let mut watched = Watched::start(directory, watcher);
+    watched.replace_unnoticed("a.md", "# Z");
+    watched.watcher.refuse(None);
+    watched.fixture.clock.advance(Duration::from_secs(60));
+    watched.fixture.advance();
+    let finished = loop {
+        let message = watched.fixture.inbox.recv_timeout(Duration::from_secs(20));
+        let message = message.unwrap();
+        if is_command(&message, "workspace.scan_finished") {
+            break message;
+        }
+        watched.fixture.handle(message);
+    };
+    let exclude = "[workspace]\nexclude = [\"b.md\"]\n";
+    watched.fixture.directory.write("mdctrl.toml", exclude);
+    let path = watched.fixture.path("mdctrl.toml");
+    watched.watcher.send(WatchSignal::Changed(path));
+    run_until(&mut watched.fixture, "workspace.watch_hints");
+    let scans = watched.scans();
+    watched.fixture.clock.advance(WINDOW);
+    watched.fixture.advance();
+    run_until(&mut watched.fixture, "workspace.config_read");
+    assert_eq!(watched.scans(), scans + 1);
+    watched.fixture.handle(finished);
+    watched.fixture.settle();
+    assert_eq!(watched.fixture.names(), ["a.md"]);
+    assert_eq!(watched.title("a.md").as_deref(), Some("Z"));
+}
+
 /// W-16, the watcher ends while the server runs.
 #[test]
 fn a_watcher_that_ends_is_replaced() {
@@ -525,6 +562,18 @@ fn lost_events_lead_to_reading_everything() {
     watched.fixture.settle();
     assert_eq!(watched.title("b.md").as_deref(), Some("Z"));
     assert_eq!(watched.fixture.changes(), ["b.md Modified"]);
+}
+
+/// The lost events may have told that a directory is another one now, which has no watch yet.
+#[test]
+fn after_a_loss_no_watch_is_certain() {
+    let mut watched = Watched::with(&[("a/b.md", "")]);
+    let scans = watched.scans();
+    watched.fixture.directory.write("a/c.md", "");
+    watched.send(WatchSignal::Lost);
+    watched.fixture.settle();
+    assert_eq!(watched.fixture.names(), ["a/b.md", "a/c.md"]);
+    assert_eq!(watched.scans(), scans + 2);
 }
 
 #[test]
@@ -666,6 +715,11 @@ fn a_configuration_takes_effect_only_if_it_is_valid() {
     // Without a hint, the next scan finds it.
     fs::remove_file(watched.fixture.path("mdctrl.toml")).unwrap();
     watched.pass(CHECK);
+    // It may be about to come back.
+    assert!(watched.config_events().is_empty());
+    assert_eq!(watched.fixture.names(), ["a.md"]);
+    watched.fixture.clock.advance(WINDOW);
+    rest(&mut watched.fixture);
     assert_eq!(watched.fixture.names(), ["a.md", "b.md"]);
     let events = watched.config_events();
     assert_eq!(events[0].sections, ["history", "workspace"]);

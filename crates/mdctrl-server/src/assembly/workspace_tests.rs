@@ -1407,15 +1407,15 @@ fn a_file_that_stays_locked_becomes_unreadable() {
 
 // Failures while a scan runs.
 
-/// Handles messages until the given command was handled.
-fn is_command(message: &CoreMessage, name: &str) -> bool {
+pub(super) fn is_command(message: &CoreMessage, name: &str) -> bool {
     matches!(
         message,
         CoreMessage::Worker(WorkerMessage::Command(command)) if command.name() == name
     )
 }
 
-fn run_until(fixture: &mut Fixture, name: &str) {
+/// Handles messages until the given command was handled.
+pub(super) fn run_until(fixture: &mut Fixture, name: &str) {
     loop {
         let message = fixture.inbox.recv_timeout(Duration::from_secs(20)).unwrap();
         let is_last = is_command(&message, name);

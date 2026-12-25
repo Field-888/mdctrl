@@ -144,7 +144,7 @@ impl Outlet {
 
     /// Accepts a record, or counts it when there is no space.
     pub(super) fn push(&self, record: Record) {
-        let Some(identity) = self.identity.get() else {
+        if self.identity.get().is_none() {
             let mut state = self.state();
             if state.phase == Phase::Buffering {
                 if state.buffered.len() < self.limits.buffered {
@@ -152,7 +152,11 @@ impl Outlet {
                 } else {
                     state.dropped += 1;
                 }
+                return;
             }
+        }
+        // The log may have been opened since the first look. Without an identity it is closed.
+        let Some(identity) = self.identity.get() else {
             return;
         };
         // Cleaning takes time, so it happens before the state is locked.

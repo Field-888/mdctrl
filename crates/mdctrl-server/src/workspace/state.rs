@@ -527,10 +527,19 @@ impl WorkspaceState {
     /// stays.
     pub(super) fn on_config(&mut self, read: ConfigRead) {
         self.scanner.pump();
-        let (active, rules) = match read.0 {
-            None => return,
-            Some(Ok(found)) => found,
-            Some(Err((layer, report))) => return self.reject_config(layer, &report),
+        let Some(found) = read.found else {
+            return;
+        };
+        if read.is_glance {
+            let is_current = matches!(&found, Ok((active, _)) if self.config.is_current(active));
+            if !is_current {
+                self.refresh.plan_configure();
+            }
+            return;
+        }
+        let (active, rules) = match found {
+            Ok(found) => found,
+            Err((layer, report)) => return self.reject_config(layer, &report),
         };
         let had_failed = self.config.failure().is_some();
         let Some(old) = self.config.replace(active) else {
@@ -632,6 +641,13 @@ impl WorkspaceState {
             .as_mut()
             .filter(|scan| scan.id == finished.scan_id)
         else {
+            let is_new = finished.watch.is_some_and(|report| report.is_new);
+            if is_new && self.has_scanned && self.active.is_some() {
+                // Only this scan could tell that hints are missing. The active one may have
+                // trusted equal metadata.
+                self.refresh.read_all();
+                self.is_requested = true;
+            }
             return;
         };
         let coverage = finished.coverage;

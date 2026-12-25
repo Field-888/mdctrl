@@ -59,19 +59,28 @@ pub(super) struct LayerChange {
     pub key_paths: Vec<String>,
 }
 
-/// Both files as the scan thread has found them. `None` when nothing is known, because the root is
-/// not available.
+type Found = Result<(ActiveConfig, ScanRules), (ConfigLayerKind, ErrorReport)>;
+
+/// Both files as the scan thread has found them.
 #[derive(Default)]
-pub(super) struct ConfigRead(
-    pub Option<Result<(ActiveConfig, ScanRules), (ConfigLayerKind, ErrorReport)>>,
-);
+pub(super) struct ConfigRead {
+    /// `None` when nothing is known, because the root is not available.
+    pub found: Option<Found>,
+    /// Read in passing. Somebody may be writing the files right now, so another read has to confirm
+    /// a change.
+    pub is_glance: bool,
+}
 
 impl CommandBody for ConfigRead {
     const NAME: &'static str = "workspace.config_read";
 }
 
 impl ConfigRead {
-    pub(super) fn of(workspace: &WorkspaceHandle, assemble: AssembleConfig) -> Self {
+    pub(super) fn of(
+        workspace: &WorkspaceHandle,
+        assemble: AssembleConfig,
+        is_glance: bool,
+    ) -> Self {
         let (fs, root) = (workspace.fs.as_ref(), workspace.root.as_path());
         let found = match read_layers(fs, root) {
             Ok(layers) => {
@@ -84,7 +93,10 @@ impl ConfigRead {
             Err(report) => Err((layer_of(&report, &[]), report)),
         };
         // Without the root, both files would seem to be deleted.
-        Self(workspace.is_root_available().then_some(found))
+        Self {
+            found: workspace.is_root_available().then_some(found),
+            is_glance,
+        }
     }
 }
 
@@ -100,6 +112,11 @@ pub(crate) struct ActiveConfig {
 }
 
 impl ActiveConfig {
+    /// Returns whether both come from the same files.
+    fn is_same(&self, other: &Self) -> bool {
+        (&self.shared, &self.local) == (&other.shared, &other.local)
+    }
+
     fn of(layers: &[ConfigLayer], assemble: AssembleConfig) -> Result<Self, ErrorReport> {
         let find = |kind| {
             let layer = layers.iter().find(|layer| layer.kind == kind);
@@ -148,12 +165,17 @@ impl ConfigStore {
         self.current().failure.clone()
     }
 
+    /// Returns whether a read has found nothing but what is in effect.
+    pub(super) fn is_current(&self, active: &ActiveConfig) -> bool {
+        let current = self.current();
+        current.failure.is_none() && current.active.is_same(active)
+    }
+
     /// Puts another configuration into effect. Returns the previous one if a file has changed.
     pub(super) fn replace(&self, active: ActiveConfig) -> Option<Arc<ActiveConfig>> {
         let mut current = self.current();
         current.failure = None;
-        let is_same =
-            (&current.active.shared, &current.active.local) == (&active.shared, &active.local);
+        let is_same = current.active.is_same(&active);
         (!is_same).then(|| std::mem::replace(&mut current.active, Arc::new(active)))
     }
 

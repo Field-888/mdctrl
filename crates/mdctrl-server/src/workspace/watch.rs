@@ -97,8 +97,17 @@ impl Default for WatchHost {
 }
 
 struct SystemWatcher {
-    watcher: notify::RecommendedWatcher,
+    /// Taken only at the end.
+    watcher: Option<notify::RecommendedWatcher>,
     mode: RecursiveMode,
+}
+
+impl Drop for SystemWatcher {
+    fn drop(&mut self) {
+        // Panics when the thread of the backend has ended.
+        let watcher = self.watcher.take();
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(watcher)));
+    }
 }
 
 impl SystemWatcher {
@@ -130,7 +139,7 @@ impl SystemWatcher {
             Err(error) => sink(WatchSignal::Failed(describe(&error))),
         });
         Ok(Self {
-            watcher: watcher.map_err(|error| WatchError::Failed(describe(&error)))?,
+            watcher: Some(watcher.map_err(|error| WatchError::Failed(describe(&error)))?),
             mode: if is_recursive {
                 RecursiveMode::Recursive
             } else {
@@ -144,11 +153,11 @@ impl WatchBackend for SystemWatcher {
     fn watch(&mut self, directory: &Path) -> Result<(), WatchError> {
         use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
 
+        let ended = || WatchError::Failed("the backend has ended".to_owned());
+        let watcher = self.watcher.as_mut().ok_or_else(ended)?;
         // Panics when the thread of the backend has ended.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            self.watcher.watch(directory, self.mode)
-        }));
-        let result = result.map_err(|_| WatchError::Failed("the backend has ended".to_owned()))?;
+        let result = catch_unwind(AssertUnwindSafe(|| watcher.watch(directory, self.mode)));
+        let result = result.map_err(|_| ended())?;
         result.map_err(|error| match &error.kind {
             notify::ErrorKind::PathNotFound => WatchError::Skipped,
             notify::ErrorKind::Io(cause)
@@ -161,8 +170,10 @@ impl WatchBackend for SystemWatcher {
     }
 
     fn unwatch(&mut self, directory: &Path) {
-        // Fails when the directory is gone, and with it the watch.
-        let _ = self.watcher.unwatch(directory);
+        if let Some(watcher) = &mut self.watcher {
+            // Fails when the directory is gone, and with it the watch.
+            let _ = catch_unwind(AssertUnwindSafe(|| watcher.unwatch(directory)));
+        }
     }
 }
 
@@ -569,6 +580,10 @@ impl Shared {
             }
         }
         let workspace = Arc::clone(&lock(&self.workspace));
+        if pending.is_overflow {
+            // Any directory may have been moved or replaced.
+            self.doubt_watch(&workspace.root);
+        }
         for path in pending.paths {
             let was_watched = self.doubt_watch(&path);
             match look_at(&workspace, &path, was_watched) {

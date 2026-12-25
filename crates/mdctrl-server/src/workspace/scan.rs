@@ -172,7 +172,7 @@ impl ScanTask {
                     });
                     let scan = watch.as_ref().map(|access| access.begin(&workspace));
                     if let Some(assemble) = config {
-                        let read = ConfigRead::of(&workspace, assemble);
+                        let read = ConfigRead::of(&workspace, assemble, true);
                         inbox.send(WorkerMessage::Command(Box::new(read)));
                     }
                     let coverage = enumerate(&workspace, log, scan.as_ref(), &mut send)?;
@@ -224,7 +224,7 @@ impl ScanTask {
                 report_end(inbox, log, work, failed);
             }
             Self::Configure { workspace, config } => {
-                let work = || Some(ConfigRead::of(&workspace, config));
+                let work = || Some(ConfigRead::of(&workspace, config, false));
                 report_end(inbox, log, work, ConfigRead::default);
             }
         }

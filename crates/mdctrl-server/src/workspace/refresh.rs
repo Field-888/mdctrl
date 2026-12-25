@@ -198,10 +198,10 @@ impl Refresh {
             self.documents.hint(path, now);
         }
         self.plan_reads();
-        let timers = &self.links.timers;
         if hints.must_reload {
-            timers.set(now + QUIET, Configure);
+            self.plan_configure();
         }
+        let timers = &self.links.timers;
         let must_scan = hints.must_scan || hints.gone.iter().any(has_below);
         if must_scan && !timers.is_set::<Rescan>() {
             // Directories that never rest take at most half of the time.
@@ -230,6 +230,12 @@ impl Refresh {
             self.lose_watcher(reason);
         }
         is_lost
+    }
+
+    /// Reads the configuration when nobody has changed it for a moment.
+    pub(super) fn plan_configure(&self) {
+        let at = self.clock.instant() + QUIET;
+        self.links.timers.set(at, Configure);
     }
 
     fn plan_reads(&self) {
