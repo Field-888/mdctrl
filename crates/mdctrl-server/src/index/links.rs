@@ -16,8 +16,8 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, ffi, named_params, pa
 
 use super::IndexSnapshot;
 use super::gate::failed;
+use super::job::Halt;
 use super::rows;
-use crate::dispatch::CancelToken;
 use crate::workspace::{
     LinkSource, Resources, TargetEvidence, TargetPath, WorkspaceHandle, resolve_link,
     resolve_target, shown_target,
@@ -82,7 +82,7 @@ pub(super) fn insert(
 /// transaction, because it remembers which files exist.
 pub(super) struct Resolver<'a> {
     evidence: Evidence<'a>,
-    cancel: &'a CancelToken,
+    halt: &'a Halt,
 }
 
 struct Evidence<'a> {
@@ -159,7 +159,7 @@ impl<'a> Resolver<'a> {
     pub(super) fn new(
         connection: &'a Connection,
         workspace: Arc<WorkspaceHandle>,
-        cancel: &'a CancelToken,
+        halt: &'a Halt,
     ) -> Self {
         Self {
             evidence: Evidence {
@@ -167,7 +167,7 @@ impl<'a> Resolver<'a> {
                 resources: Resources::new(workspace),
                 failure: RefCell::default(),
             },
-            cancel,
+            halt,
         }
     }
 
@@ -202,7 +202,7 @@ impl<'a> Resolver<'a> {
         )?;
         for Stored { id, source, link } in links {
             // Looking for a file can take long.
-            if self.cancel.is_cancelled() {
+            if self.halt.is_cancelled() {
                 let error = ffi::Error::new(ffi::SQLITE_INTERRUPT);
                 return Err(rusqlite::Error::SqliteFailure(error, None));
             }
@@ -216,6 +216,31 @@ impl<'a> Resolver<'a> {
         }
         Ok(())
     }
+}
+
+/// Files that links lead to and that are no documents, each with whether all links and whether any
+/// link says that it exists. With `below`, only this path and those below it.
+pub(super) fn files(
+    connection: &Connection,
+    below: Option<&DocumentPath>,
+) -> rusqlite::Result<Vec<(DocumentPath, bool, bool)>> {
+    // The character after `/` ends the paths below a directory.
+    let condition = match below {
+        Some(_) => {
+            "(l.target_path = ?1 OR (l.target_path > ?1 || '/' AND l.target_path < ?1 || '0'))"
+        }
+        None => "l.target_path IS NOT NULL AND ?1 IS NULL",
+    };
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT l.target_path, min(l.kind = 'Resource'), max(l.kind = 'Resource')
+         FROM links AS l WHERE {condition}
+           AND NOT EXISTS (SELECT 1 FROM documents AS d WHERE d.path = l.target_path)
+         GROUP BY l.target_path"
+    ))?;
+    let found = statement.query_map([below.map(DocumentPath::as_str)], |row| {
+        Ok((rows::path(row, 0)?, row.get(1)?, row.get(2)?))
+    })?;
+    found.collect()
 }
 
 /// Returns whether the index knows a document, also when it has no content of it.

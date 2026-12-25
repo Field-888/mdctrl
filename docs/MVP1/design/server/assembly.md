@@ -346,7 +346,11 @@ pub(crate) type Resume<T> =
 | `history.observe_view` | `document.view` 成功 | 更新最近观察，按路径合并 |
 | `history.report` | 历史线程处理完一批观察 | 发布等待中的文档，发布 `history.changed` |
 | `history.replay_lagged` | 历史库不可用、补记队列非空或需要对账时，按[重试规则](history.md#5-滞后与补记)定时触发 | 请求历史线程补记 |
-| `index.enqueue` | 文档发布、扫描结束、配置变化 | 把路径并入脏集合 |
+| `index.start_update` | 第一条变化后 [200 ms 到 1 s](index.md#42-批次) | 通知索引线程开始写入 |
+| `index.retry_update`、`index.retry_build` | 更新或建库失败后的等待结束 | 通知索引线程继续，或登记新的建库任务 |
+| `index.report` | 索引线程提交、失败或发现损坏 | 发布 `index.updated` 或 `index.failed`，安排重试 |
+
+文档发布、扫描结束与配置变化通过内部事件 `workspace.news` 送到 index，由它直接写入索引线程的队列。
 
 观察不经过 `FollowUpQueue`：队列溢出时会丢弃命令，而观察不能丢失。流水线在发布前直接调用历史端的 `observe`。
 
@@ -435,7 +439,7 @@ Job 命令在执行前检查截止时间：已经到期就返回 `runtime.timeou
 | `workspace` | workspace | `workspace.status` | `workspace.reconcile`、`workspace.demand` | `workspace.config_changed`、`workspace.scan_updated` |
 | `document` | document | `document.list`、`document.metadata`、`document.outline`、`document.view`、`document.links`、`document.backlinks` | — | `document.changed` |
 | `history` | history | — | `history.observe_view`、`history.report`、`history.replay_lagged` | `history.changed` |
-| `index` | index | `index.status` | `index.update`、`index.rebuild`、`index.enqueue` | `index.updated`、`index.failed` |
+| `index` | index | `index.status` | `index.update`、`index.rebuild` | `index.updated`、`index.failed` |
 | `search` | index | `search.query`、`search.find` | — | — |
 
 `search` 服务与 `index` 服务持有同一个 `IndexHandle`，读取同一份已发布快照。

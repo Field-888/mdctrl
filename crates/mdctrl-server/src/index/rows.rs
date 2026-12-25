@@ -1,5 +1,7 @@
 //! Rows of the index.
 
+use std::collections::BTreeMap;
+
 use mdctrl_protocol::domain::index::IndexCoverage;
 use mdctrl_protocol::domain::workspace::ScanFailedRegion;
 use mdctrl_protocol::{
@@ -7,11 +9,12 @@ use mdctrl_protocol::{
     SourceSpan, Timestamp,
 };
 use rusqlite::types::Type;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::extract::ExtractedDocument;
 use super::links;
 use super::schema::{parse_reason, reason_name};
+use super::target::DocumentRow;
 use super::text::FieldText;
 use super::{PathEntry, PathTable};
 
@@ -106,10 +109,11 @@ pub(super) fn update_document(
     insert_parts(connection, id, path, texts)
 }
 
-/// Notes that the content of a document is out of date.
-pub(super) fn mark_stale(connection: &Connection, id: i64) -> rusqlite::Result<()> {
-    let sql = "UPDATE documents SET stale = 1 WHERE doc_id = ?1";
-    connection.prepare_cached(sql)?.execute([id])?;
+/// Notes whether the content of a document is out of date.
+pub(super) fn mark(connection: &Connection, id: i64, is_stale: bool) -> rusqlite::Result<()> {
+    let sql = "UPDATE documents SET stale = ?2 WHERE doc_id = ?1";
+    let mut update = connection.prepare_cached(sql)?;
+    update.execute(params![id, is_stale])?;
     Ok(())
 }
 
@@ -219,6 +223,96 @@ pub(super) fn insert_gap(
     Ok(())
 }
 
+/// Notes why a document is not indexed, whatever was known before.
+pub(super) fn set_gap(
+    connection: &Connection,
+    path: &DocumentPath,
+    reason: CoverageReason,
+    now: i64,
+) -> rusqlite::Result<()> {
+    remove_gap(connection, path)?;
+    insert_gap(connection, path, reason, now)
+}
+
+pub(super) fn remove_gap(connection: &Connection, path: &DocumentPath) -> rusqlite::Result<()> {
+    let sql = "DELETE FROM coverage_gaps WHERE path = ?1";
+    connection.prepare_cached(sql)?.execute([path.as_str()])?;
+    Ok(())
+}
+
+/// Replaces the regions that are no documents.
+pub(super) fn replace_regions(
+    connection: &Connection,
+    regions: &BTreeMap<DocumentPath, CoverageReason>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "DELETE FROM coverage_gaps WHERE path NOT IN (SELECT path FROM documents)",
+        [],
+    )?;
+    for (path, reason) in regions {
+        insert_gap(connection, path, *reason, now)?;
+    }
+    Ok(())
+}
+
+const ROW: &str = "SELECT path, fingerprint, stale FROM documents";
+
+fn document_row(row: &Row<'_>) -> rusqlite::Result<DocumentRow> {
+    let fingerprint: Option<String> = row.get(1)?;
+    Ok(DocumentRow {
+        // One that cannot be read equals no other.
+        fingerprint: fingerprint.and_then(|text| DocumentFingerprint::new(text).ok()),
+        is_stale: row.get(2)?,
+    })
+}
+
+/// Reads what [`judge`](super::target::judge) needs to know about a path.
+pub(super) fn state(
+    connection: &Connection,
+    path: &DocumentPath,
+) -> rusqlite::Result<(Option<DocumentRow>, Option<CoverageReason>)> {
+    let mut statement = connection.prepare_cached(&format!("{ROW} WHERE path = ?1"))?;
+    let row = statement.query_row([path.as_str()], document_row);
+    let sql = "SELECT reason FROM coverage_gaps WHERE path = ?1";
+    let mut statement = connection.prepare_cached(sql)?;
+    let gap = statement.query_row([path.as_str()], |row| row.get::<_, String>(0));
+    let gap = gap.optional()?.and_then(|reason| parse_reason(&reason));
+    Ok((row.optional()?, gap))
+}
+
+/// Same for every document. A path that is not valid belongs to nobody.
+pub(super) fn documents(
+    connection: &Connection,
+) -> rusqlite::Result<BTreeMap<DocumentPath, DocumentRow>> {
+    let mut statement = connection.prepare(ROW)?;
+    let mut rows = statement.query([])?;
+    let mut found = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        if let Ok(path) = DocumentPath::new(row.get::<_, String>(0)?) {
+            found.insert(path, document_row(row)?);
+        }
+    }
+    Ok(found)
+}
+
+/// Reads every region and document that is not indexed.
+pub(super) fn gaps(
+    connection: &Connection,
+) -> rusqlite::Result<BTreeMap<DocumentPath, CoverageReason>> {
+    let mut statement =
+        connection.prepare("SELECT path, reason FROM coverage_gaps ORDER BY path")?;
+    let mut rows = statement.query([])?;
+    let mut found = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let (path, reason): (String, String) = row.try_into()?;
+        if let (Ok(path), Some(reason)) = (DocumentPath::new(path), parse_reason(&reason)) {
+            found.insert(path, reason);
+        }
+    }
+    Ok(found)
+}
+
 pub(super) fn count(connection: &Connection) -> rusqlite::Result<u64> {
     let count: i64 =
         connection.query_row("SELECT count(*) FROM documents", [], |row| row.get(0))?;
@@ -231,20 +325,14 @@ pub(super) fn coverage(
     is_covered: bool,
     updated_at: Timestamp,
 ) -> rusqlite::Result<IndexCoverage> {
-    let mut statement =
-        connection.prepare("SELECT path, reason FROM coverage_gaps ORDER BY path")?;
-    let mut rows = statement.query([])?;
-    let mut failed_regions = Vec::new();
-    let mut is_empty = true;
-    while let Some(row) = rows.next()? {
-        is_empty = false;
-        let (path, reason): (String, String) = row.try_into()?;
-        if let (Ok(path), Some(reason)) = (DocumentPath::new(path), parse_reason(&reason)) {
-            failed_regions.push(ScanFailedRegion { path, reason });
-        }
-    }
+    let regions = gaps(connection)?.into_iter();
+    let failed_regions: Vec<_> = regions
+        .map(|(path, reason)| ScanFailedRegion { path, reason })
+        .collect();
+    let sql = "SELECT EXISTS (SELECT 1 FROM coverage_gaps)";
+    let has_gap: bool = connection.query_row(sql, [], |row| row.get(0))?;
     Ok(IndexCoverage {
-        complete: is_covered && is_empty,
+        complete: is_covered && !has_gap,
         failed_regions,
         updated_at,
     })

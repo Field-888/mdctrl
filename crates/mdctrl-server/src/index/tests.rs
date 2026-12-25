@@ -241,6 +241,44 @@ fn closing_waits_for_readers_and_lets_nobody_in() {
     assert_eq!(database.names(), ["index.db", "tmp"]);
 }
 
+#[test]
+fn a_writer_can_keep_the_readers_out() {
+    let database = Database::new(&["a.md"]);
+    let (gate, _writer) = opened(&database);
+    let (started, is_done) = (Barrier::new(2), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let read = gate.read(&long(), |_| {
+                started.wait();
+                std::thread::sleep(Duration::from_millis(50));
+                is_done.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            read.unwrap();
+        });
+        started.wait();
+        let held = gate.hold(Duration::from_secs(20));
+        assert!(is_done.load(Ordering::SeqCst));
+        assert!(gate.try_read(&long(), count).is_none());
+        let late = gate.read(&context(Duration::from_millis(50)), count);
+        assert_eq!(
+            late.unwrap_err().primary().code().as_ref(),
+            "runtime.timeout"
+        );
+        let waiting = scope.spawn(|| gate.read(&long(), count).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiting.is_finished());
+        drop(held);
+        assert_eq!(waiting.join().unwrap(), Some(1));
+        // It does not wait for ever.
+        gate.read(&long(), |_| {
+            drop(gate.hold(Duration::from_millis(10)));
+            Ok(())
+        })
+        .unwrap();
+    });
+}
+
 /// A database that was used on a local disk is opened where shared memory does not work, and the
 /// other way round.
 #[cfg(unix)]

@@ -22,8 +22,8 @@ use mdctrl_protocol::domain::workspace::{
     WorkspaceStatusPrimitive, WorkspaceStatusRequest,
 };
 use mdctrl_protocol::runtime::{
-    CatalogPrimitive, CatalogRequest, ClientInfo, ColorDepth, Hello, ImageProtocol, JobState,
-    TerminalProfile, ThemeMode, Welcome, topics,
+    Accepted, CatalogPrimitive, CatalogRequest, ClientInfo, ColorDepth, Hello, ImageProtocol,
+    JobInfo, JobState, ResyncRequired, RuntimeLimits, TerminalProfile, ThemeMode, Welcome, topics,
 };
 use mdctrl_protocol::{
     ByteSize, ClientKind, DocumentPath, DurationMs, EventScope, EventTopic, PageRequest, Primitive,
@@ -35,7 +35,7 @@ use super::catalog::{ServiceSpec, build_catalog, service_primitives};
 use super::options::{ServerOptions, StartupMode};
 use super::services::build_services;
 use super::shutdown::ServerHandle;
-use super::start::{ServiceContext, start_with};
+use super::start::{LIMITS, ServiceContext, start_limited, start_with};
 use super::tests::{Probe, Server, Started, all_services, empty_list, error_code};
 use super::workspace_tests::{Gate, Prepared, catalog, contents, gated, names, wait_until};
 use crate::dispatch::{CommandBody, InternalCommand, WorkerMessage, report_to_error_info};
@@ -1135,6 +1135,325 @@ fn a_closed_client_does_not_stop_the_index() {
         client.close().unwrap();
         handle.shutdown().unwrap();
     }
+}
+
+fn index_status(client: &mut EmbeddedClient) -> IndexStatus {
+    let reply = ask::<IndexStatusPrimitive>(client, IndexStatusRequest {});
+    reply.into_data().unwrap()
+}
+
+fn wait_for_index(client: &mut EmbeddedClient) -> IndexStatus {
+    let mut found = None;
+    wait_until(|| {
+        let status = index_status(client);
+        let is_ready = status.state == IndexState::Ready && status.task.is_none();
+        found = Some(status);
+        is_ready
+    });
+    found.unwrap()
+}
+
+fn search(client: &mut EmbeddedClient, query: &str) -> SearchQueryReply {
+    let request = SearchQueryRequest {
+        query: query.to_owned(),
+        path: None,
+        page: page(0, 100),
+    };
+    let reply = ask::<SearchQueryPrimitive>(client, request);
+    reply.into_data().unwrap()
+}
+
+fn update(client: &mut EmbeddedClient, key: Option<&str>) -> Reply<Accepted> {
+    let meta = RequestMeta {
+        idempotency_key: key.map(str::to_owned),
+        ..RequestMeta::default()
+    };
+    let request = IndexUpdateRequest::default();
+    client
+        .request_wait::<IndexUpdatePrimitive>(request, meta, LIMIT)
+        .unwrap()
+}
+
+fn job_error(result: Result<JobInfo, ClientError>) -> String {
+    match result {
+        Err(ClientError::Protocol(error)) => error.code.to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Workspace whose index holds the thread at a step when the gate is closed.
+fn prepare_index(step: IndexStep) -> (Prepared, Arc<Gate>) {
+    let gate = Arc::new(Gate::default());
+    let mut prepared = Prepared::new(Arc::new(RealFs));
+    let shared = Arc::clone(&gate);
+    prepared.host.index_hook = Arc::new(move |found| {
+        if found == step {
+            shared.pass();
+        }
+        Ok(())
+    });
+    (prepared, gate)
+}
+
+fn start_indexed(prepared: &Prepared) -> (ServerHandle, EmbeddedClient, Welcome) {
+    let options = prepared.options(StartupMode::Full);
+    connect(start_with(
+        &prepared.host,
+        &options,
+        catalog(),
+        build_services,
+    ))
+}
+
+const INDEX_THREAD: &str = "mdctrl-index";
+
+/// I-22 and the part of E-13 about updates: only the task of a client is a job of its session.
+#[test]
+fn a_client_controls_only_its_own_tasks() {
+    let (prepared, gate) = prepare_index(IndexStep::Commit);
+    let (handle, mut client, _) = start_indexed(&prepared);
+    wait_for_index(&mut client);
+    client
+        .subscribe(vec![EventScope::Session, EventScope::Workspace], None)
+        .unwrap();
+    gate.set(Some(INDEX_THREAD));
+    prepared.directory.write("a.md", "# 自动");
+    let mut task = None;
+    wait_until(|| {
+        task = index_status(&mut client).task;
+        task.is_some()
+    });
+    let task = task.unwrap();
+    assert_eq!(task.kind, IndexTaskKind::Updating);
+    let automatic = task.job_id;
+    client
+        .subscribe(vec![EventScope::Job(automatic.clone())], None)
+        .unwrap();
+    for _ in 0..2 {
+        let status = client.job_status(automatic.clone());
+        assert_eq!(job_error(status), "runtime.job_not_found");
+        let cancelled = client.job_cancel(automatic.clone());
+        assert_eq!(job_error(cancelled), "runtime.job_not_found");
+    }
+    assert_eq!(code(&update(&mut client, None)), "index.busy");
+    gate.set(None);
+    let after = wait_for_index(&mut client);
+    assert_eq!(after.index_version.0, 2);
+    while let Some(message) = client.poll(Duration::from_millis(20)).unwrap() {
+        let ServerMessage::Event(event) = message else {
+            panic!("{message:?}");
+        };
+        assert!(
+            !event.topic.as_ref().starts_with("runtime.job."),
+            "{event:?}"
+        );
+    }
+
+    let manual = update(&mut client, None).into_data().unwrap().job_id;
+    assert_ne!(manual, automatic);
+    wait_until(|| client.job_status(manual.clone()).unwrap().state == JobState::Succeeded);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// The part of I-07 with an idempotency key.
+#[test]
+fn a_repeated_request_leads_to_one_task() {
+    let (prepared, gate) = prepare_index(IndexStep::Examine);
+    let (handle, mut client, _) = start_indexed(&prepared);
+    wait_for_index(&mut client);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+    // The thread does nothing before it has read the whole file.
+    gate.set(Some(INDEX_THREAD));
+    let (handle, mut client, _) = start_indexed(&prepared);
+    let first = update(&mut client, Some("key")).into_data().unwrap();
+    let again = update(&mut client, Some("key")).into_data().unwrap();
+    assert_eq!(first, again);
+    assert_eq!(index_status(&mut client).task.unwrap().job_id, first.job_id);
+    assert_eq!(code(&update(&mut client, Some("other"))), "index.busy");
+    gate.set(None);
+    let is_done = |client: &mut EmbeddedClient| {
+        client.job_status(first.job_id.clone()).unwrap().state == JobState::Succeeded
+    };
+    wait_until(|| is_done(&mut client));
+    let done = update(&mut client, Some("key")).into_data().unwrap();
+    assert_eq!(first, done);
+    assert_eq!(wait_for_index(&mut client).index_version.0, 1);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// E-03 with real tasks: before the reply is read, before the subscription, and after it.
+#[test]
+fn a_client_learns_the_end_of_its_job_whenever_it_looks() {
+    for order in 0..3 {
+        let (prepared, gate) = prepare_index(IndexStep::Examine);
+        let (handle, mut client, _) = start_indexed(&prepared);
+        wait_for_index(&mut client);
+        client.close().unwrap();
+        handle.shutdown().unwrap();
+        prepared.directory.write("a.md", "# 变了");
+        gate.set(Some(INDEX_THREAD));
+        let (mut handle, mut client, _) = start_indexed(&prepared);
+        let request = IndexUpdateRequest::default();
+        client
+            .request::<IndexUpdatePrimitive>(request, RequestMeta::default())
+            .unwrap();
+        if order == 0 {
+            gate.set(None);
+            // Nobody has read the reply when the new version is there.
+            let database = prepared.directory.path().join(".mdctrl/cache/index.db");
+            let connection = rusqlite::Connection::open(database).unwrap();
+            wait_until(|| {
+                let sql = "SELECT value = '2' FROM index_meta WHERE key = 'index_version'";
+                let is_done: Result<bool, _> = connection.query_row(sql, [], |row| row.get(0));
+                is_done.unwrap_or(false)
+            });
+        }
+        // It comes before everything about the job.
+        let response = next_response(&mut client);
+        let accepted: Accepted = codec::decode_value(response.reply.data().unwrap()).unwrap();
+        let job = accepted.job_id;
+        if order == 1 {
+            gate.set(None);
+            wait_until(|| client.job_status(job.clone()).unwrap().state == JobState::Succeeded);
+        }
+        client
+            .subscribe(vec![EventScope::Job(job.clone())], None)
+            .unwrap();
+        if order == 2 {
+            gate.set(None);
+        }
+        wait_until(|| client.job_status(job.clone()).unwrap().state == JobState::Succeeded);
+        let info = client.job_status(job.clone()).unwrap();
+        let result: IndexJobResult = codec::decode_value(info.result.as_ref().unwrap()).unwrap();
+        assert_eq!((result.updated, result.skipped, result.errors), (1, 1, 0));
+        assert_eq!(
+            (result.state, result.index_version.0),
+            (IndexState::Ready, 2)
+        );
+        let mut ends = 0;
+        while let Some(message) = client.poll(Duration::from_millis(20)).unwrap() {
+            let ServerMessage::Event(event) = message else {
+                panic!("{message:?}");
+            };
+            assert_eq!(event.scope, EventScope::Job(job.clone()));
+            assert_eq!(ends, 0, "{event:?}");
+            ends += usize::from(event.topic == topics::JOB_COMPLETED);
+        }
+        assert!(ends == 1 || order < 2, "{order}");
+        assert!(handle.running_mut().is_some());
+        client.close().unwrap();
+        handle.shutdown().unwrap();
+    }
+}
+
+/// The second part of E-15: a client that has missed events finds out what is true.
+#[test]
+fn a_client_that_missed_events_recovers() {
+    let (prepared, gate) = prepare_index(IndexStep::Commit);
+    let names: Vec<_> = (0..10).map(|number| format!("d{number}.md")).collect();
+    for name in &names {
+        prepared.directory.write(name, "# 从前");
+    }
+    let (handle, mut client, _) = start_indexed(&prepared);
+    wait_for_index(&mut client);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+    prepared.directory.write("b.md", "# 任务");
+
+    gate.set(Some(INDEX_THREAD));
+    let limits = RuntimeLimits {
+        max_event_queue: 8,
+        ..LIMITS
+    };
+    let options = prepared.options(StartupMode::Full);
+    let started = start_limited(&prepared.host, &options, limits, catalog(), build_services);
+    let (handle, mut client, _) = connect(started);
+    let job = update(&mut client, None).into_data().unwrap().job_id;
+    let document = |name: &String| EventScope::Document(DocumentPath::new(name.clone()).unwrap());
+    let mut scopes = vec![
+        EventScope::Job(job.clone()),
+        EventScope::Session,
+        EventScope::Workspace,
+    ];
+    scopes.extend(names.iter().map(document));
+    client.subscribe(scopes, None).unwrap();
+    wait_for_scan(&mut client);
+    while client.poll(Duration::from_millis(100)).unwrap().is_some() {}
+
+    gate.set(None);
+    wait_until(|| client.job_status(job.clone()).unwrap().state == JobState::Succeeded);
+    for name in &names {
+        prepared.directory.write(name, "# 现在");
+        let request = DocumentOutlineRequest {
+            path: DocumentPath::new(name.clone()).unwrap(),
+        };
+        wait_until(|| {
+            let reply = ask::<DocumentOutlinePrimitive>(&mut client, request.clone());
+            reply.into_data().unwrap().nodes[0].title == "现在"
+        });
+    }
+
+    let event = next_event(&mut client);
+    assert_eq!(event.topic, topics::RESYNC_REQUIRED);
+    let missed: ResyncRequired = codec::decode_value(&event.payload).unwrap();
+    assert!(missed.scopes.contains(&EventScope::Job(job.clone())));
+    let mut rest = Vec::new();
+    while let Some(message) = client.poll(Duration::from_millis(700)).unwrap() {
+        let ServerMessage::Event(event) = message else {
+            panic!("{message:?}");
+        };
+        assert_ne!(event.topic, topics::RESYNC_REQUIRED);
+        rest.push(event.scope);
+    }
+    // Whatever was not missed has arrived.
+    for name in &names {
+        let scope = document(name);
+        assert!(missed.scopes.contains(&scope) || rest.contains(&scope));
+    }
+    assert_eq!(client.job_status(job).unwrap().state, JobState::Succeeded);
+
+    let status = wait_for_index(&mut client);
+    assert_eq!(status.documents, 12);
+    let reply = ask::<DocumentListPrimitive>(&mut client, list(None, page(0, 100)));
+    let documents = reply.into_data().unwrap().documents;
+    assert_eq!(documents.len(), 12);
+    let current = documents
+        .iter()
+        .filter(|document| document.title.as_deref() == Some("现在"));
+    assert_eq!(current.count(), 10);
+    let found = search(&mut client, "现在");
+    assert_eq!(
+        (found.hits.len(), found.index_version),
+        (10, status.index_version)
+    );
+    assert!(search(&mut client, "从前").hits.is_empty());
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
+/// The part of E-17 with a real change between the search and the question about the state.
+#[test]
+fn a_client_finds_out_that_its_hits_are_not_the_latest() {
+    let (prepared, gate) = prepare_index(IndexStep::Commit);
+    prepared.directory.write("a.md", "检索");
+    let (handle, mut client, _) = start_indexed(&prepared);
+    wait_for_index(&mut client);
+    gate.set(Some(INDEX_THREAD));
+    prepared.directory.write("b.md", "检索");
+    wait_until(|| index_status(&mut client).state == IndexState::Stale);
+    let old = search(&mut client, "检索");
+    assert_eq!(old.hits.len(), 1);
+    gate.set(None);
+    let ready = wait_for_index(&mut client);
+    assert!(ready.index_version > old.index_version);
+    let new = search(&mut client, "检索");
+    assert!(new.index_version >= ready.index_version);
+    assert_eq!(new.hits.len(), 2);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
 }
 
 /// A-17 and the first half of A-18.

@@ -20,6 +20,7 @@ pub(super) const IMPLEMENTED: &[&str] = &[
     "search.query",
     "search.find",
     "index.status",
+    "index.update",
 ];
 
 /// Builds the services in registration order.

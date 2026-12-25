@@ -117,8 +117,8 @@ pub(crate) fn handle<T: CommandBody>(
         for changed in state.take_changed() {
             publisher.publish(changed);
         }
-        if let Some(completed) = state.take_completed() {
-            publisher.publish(completed);
+        if let Some(news) = state.take_news() {
+            publisher.publish(news);
         }
         Ok(())
     })

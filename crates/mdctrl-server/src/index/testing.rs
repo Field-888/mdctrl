@@ -136,7 +136,7 @@ pub(super) fn long() -> QueryContext {
 }
 
 /// Xorshift, so that a failure can be repeated.
-pub(super) struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Default for Rng {
     fn default() -> Self {
@@ -145,7 +145,7 @@ impl Default for Rng {
 }
 
 impl Rng {
-    pub(super) fn below(&mut self, limit: usize) -> usize {
+    pub(crate) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;

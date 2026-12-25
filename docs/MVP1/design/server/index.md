@@ -26,15 +26,19 @@
 
 ```text
 src/index/
-  mod.rs          IndexHandle、IndexSnapshot、IndexCommand
-  service.rs      index 服务
+  mod.rs          IndexHandle、IndexSnapshot
+  service.rs      index 服务，变化编号、定时与任务登记
   search.rs       search 服务，复用 IndexHandle
   schema.rs       建表、user_version
   rows.rs         文档行、源码映射、覆盖缺口与路径表的读写
   open.rs         打开、核验、中断恢复
   gate.rs         读者登记与换库闸门
-  writer.rs       写入线程、脏集合、批次
-  task.rs         任务互斥、进度、取消
+  writer.rs       写入线程与它的消息
+  target.rs       索引目标与完成判定
+  backlog.rs      脏集合、清单对账与目录级缺口
+  update.rs       增量更新：判定、抽取、提交
+  job.rs          任务、会话 Job 与停止检查
+  task.rs         已发布的状态、任务互斥与进度
   rebuild.rs      候选库构建与核验
   switch.rs       切换记录与文件替换
   extract.rs      从 DocModel 抽取各字段
@@ -149,7 +153,6 @@ impl IndexHandle {
     ) -> Option<Result<T, ErrorReport>>;
 
     pub(crate) fn status(&self) -> IndexStatus;
-    pub(crate) fn submit(&self, command: IndexCommand) -> Result<(), SubmitError>;
 }
 
 pub(crate) struct IndexSnapshot<'a> {
@@ -177,18 +180,32 @@ pub(crate) struct IndexSnapshot<'a> {
 ### 4.1 输入
 
 ```rust
-pub(crate) enum IndexCommand {
-    Changed { seq: u64, path: DocumentPath, target: IndexTarget },
-    /// Full comparison against a published snapshot.
-    Reconcile { through: u64, snapshot: Arc<WorkspaceSnapshot> },
-    ResourceHint(BTreeSet<String>),
-    Update { paths: Option<Vec<DocumentPath>>, through: u64, snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
-    Rebuild { through: u64, snapshot: Arc<WorkspaceSnapshot>, ticket: JobTicket },
-    Configure(IndexSettings),
+pub(super) enum IndexMessage {
+    Changed { number: u64, path: DocumentPath, target: IndexTarget },
+    /// Files that are no documents may have appeared or disappeared, at or below these paths.
+    Files(BTreeSet<DocumentPath>),
+    /// A scan has ended. The index has to match this list.
+    Reconcile(Cut),
+    ScanFailed,
+    /// The changes so far can be written.
+    Start { is_retry: bool },
+    /// Build or update that is registered on the status board.
+    Task(Box<Task>),
+    Weights(IndexWeights),
+    /// The database is damaged. Close and remove it.
+    Discard,
+    Model { request: u64, answer: ModelAnswer },
     Stop,
 }
 
-pub(crate) enum IndexTarget {
+/// The workspace at one moment. Changes up to `through` are contained.
+pub(super) struct Cut {
+    pub through: u64,
+    pub snapshot: WorkspaceSnapshot,
+    pub workspace: Arc<WorkspaceHandle>,
+}
+
+pub(super) enum IndexTarget {
     Readable(DocumentFingerprint),
     /// Keep the old row and mark it stale.
     Unavailable(CoverageReason),
@@ -196,11 +213,13 @@ pub(crate) enum IndexTarget {
 }
 ```
 
-`document.changed` 产生 `Changed`。扫描完成产生 `Reconcile`，把清单中的每个路径和库中的每一行换算为目标，按[第 4.4 节](#44-路径的完成判定)判定，尚未落实的进入脏集合。启动后第一次对账完成前，已有索引的状态为 `stale`，但可以立即查询。
+分派线程订阅工作区的内部事件 `workspace.news`：文档发布了新观察时发送 `Changed`，[非文档文件的提示](workspace.md#62-先监听再扫描)产生 `Files`，权重变化产生 `Weights`。扫描完成产生 `Reconcile`，把清单中的每个路径和库中的每一行换算为目标，按[第 4.4 节](#44-路径的完成判定)判定，尚未落实的进入脏集合。启动后第一次对账完成前，已有索引的状态为 `stale`，但可以立即查询。
 
-分派线程按工作区状态发布次序分配内部序号。单条 `Changed` 带上对应的 `seq`，取得完整快照时同时记录其已包含的最大序号 `through`。序号只在本次运行内有效，与索引提交版本、分页时间戳无关。自动建库、重建和无库时的手动更新也在冻结快照时记录截点。
+分派线程按工作区状态发布次序分配内部序号。单条 `Changed` 带上对应的 `number`，取得完整快照时同时记录其已包含的最大序号 `through`。序号只在本次运行内有效，与索引提交版本、分页时间戳无关。自动建库、重建和无库时的手动更新也在冻结快照时记录截点。
 
-待发区和索引线程都按路径保留序号最大的变化。索引线程在路径处理完毕后仍保留其序号，拒绝重复或迟到的变化，直到完整快照覆盖该序号。只接收截点更新的完整快照，忽略 `seq <= through` 的变化。对账时先从快照生成目标，再用截点之后的变化覆盖同一路径，最后才按第 4.4 节判断是否还需要写入。限定路径的手动更新不推进全局截点。
+索引线程按路径保留序号最大的变化。索引线程在路径处理完毕后仍保留其序号，拒绝重复或迟到的变化，直到完整快照覆盖该序号。只接收截点更新的完整快照，忽略 `number <= through` 的变化。对账时先从快照生成目标，再用截点之后的变化覆盖同一路径，最后才按第 4.4 节判断是否还需要写入。手动更新同样携带完整清单并先对账，限定路径时只处理指定的文档，其余变化留给之后的自动增量。
+
+分派线程为变化编号的同时在状态中登记该序号，索引线程只有处理到这个序号才能发布 `ready`。因此变化一旦发布，就不会再读到比它旧的 `ready`。
 
 有可读库时，server 每次启动都会自动追平：扫描完成后的 `Reconcile` 找出与当前文件不同的文档，按批更新，全部完成后 `state` 从 `stale` 变为 `ready`。能否追平取决于进程运行多久：
 
@@ -225,11 +244,16 @@ flowchart TB
   W -->|"失败"| K["回滚，路径留在脏集合"]
 ```
 
-1. 第一条变化到达后等待 200 ms，没有新变化就开始，连续变化时最迟 1 s 开始。文档变化本身已经过防抖，这里只合并多文件改动。
-2. 通过 `ModelRequester` 请求指定指纹的模型。分派线程先查缓存，没有时以后台优先级读取和解析。文件内容已经不同，则返回 `Superseded`，该路径等待新的 `Changed`。索引线程最多同时等待 8 个模型，等待期间可以响应停止。
+1. 第一条变化到达后等待 200 ms，没有新变化就开始，连续变化时最迟 1 s 开始。文档变化本身已经过防抖，这里只合并多文件改动。扫描完成引起的对账和手动更新不等待。
+2. 通过 `ModelRequester` 请求指定指纹的模型。分派线程先查缓存，没有时以后台优先级读取和解析。文件内容已经不同，则返回 `Superseded`，该路径搁置，等待新的 `Changed`，没有等到时按[第 8 节](#8-异常与恢复)的间隔重试。索引线程最多同时等待 8 个模型，等待期间可以响应停止。
 3. 提交前处理命令队列，复核每条路径的目标和序号。目标已被新变化或新快照替换时丢弃旧材料，不能凭指纹相同清除后到的任务。
 4. 在同一事务中按[链接重解析规则](search-links.md#52-写入与重解析)登记新路径、更新文档与 FTS 行、替换抽取材料并重算受影响的边。已有路径更新时沿用原 `doc_id`。
-5. 提交成功后替换 `PathTable`，发布 `index.updated`。队列非空时 `state` 为 `stale`。
+5. 提交成功后替换 `PathTable`，发布 `index.updated`。队列非空时 `state` 为 `stale`。对账后没有需要写入的内容时版本不变，`state` 从 `stale` 变为 `ready` 时同样发布一次。
+6. 工作区所在的磁盘不支持共享内存时，读者与写事务互斥。提交前先阻止新读者并等待已有读者，最多 1 s，提交后放行。
+
+写完之后仍不符合目标的路径说明程序有缺陷，记录日志并搁置，不会反复提交。
+
+对账时还要复查全部链接指向的文件。复查耗时与链接数量有关，所以两次复查的间隔不小于上次耗时的 20 倍，提前到来的复查推迟到间隔之后的下一次更新。手动更新总是立即复查。
 
 `history_state = lagged` 的文档照常处理。
 
@@ -274,7 +298,7 @@ pub(crate) fn judge(
 
 - 只有 `Settled` 才能把路径移出脏集合。`MarkOnly` 在小事务中更新标记与覆盖，不请求模型，提交后同样按一批计算版本。
 - 文档行、FTS 行和相关的边始终在同一事务内更新，所以判定不必单独检查 FTS 与链接。
-- 解析失败的可读文档按 `Unavailable(ReadFailed)` 判定，否则指纹永远对不上，路径会一直留在脏集合。索引线程记住失败内容的指纹，内容变化后才重新尝试。
+- 解析失败的可读文档按 `Unavailable(ReadFailed)` 判定，否则指纹永远对不上，路径会一直留在脏集合。索引线程记住失败内容的指纹，内容变化或重新启动后才重新尝试。
 - 目录级缺口只由 `Reconcile` 依据 `failed_regions` 更新，单个路径的判定不清除它。
 
 抽取规则改变时，旧行的指纹不能再作为依据。打开时发现 `extract_key` 不同，先在一个事务中把全部 `documents.fingerprint` 置空、`stale` 置 1，并写入新的 `extract_key`。原有文本仍可检索，之后重新抽取的行才带有指纹，进程中途退出也不会重复处理或漏掉旧行。
@@ -329,7 +353,7 @@ pub(crate) fn judge(
 - 任意时刻最多一个任务。
 - 已有任务时，包括自动建库和自动增量，新的手动请求都返回 `index.busy`，`details` 携带当前 `kind` 与 `job_id`。该错误可以重试，自动增量通常很快结束。
 - 自动增量只在处理批次时算作任务，脏集合为空即结束，不会长期占用。
-- 自动任务遇到正在运行的手动任务时不另起任务，变化留在脏集合，由手动任务或之后的自动增量处理。
+- 自动任务遇到正在运行的手动任务时不另起任务，变化留在脏集合。手动更新只处理开始时已知的变化，之后到达的由自动增量处理，因此连续编辑时手动更新也能结束。
 - 手动请求重复到达时，带有相同幂等键的由 transport 返回第一次的回复，不会到达 index；没有幂等键的按上述规则返回 `index.busy`。两种情况都不会并行执行两个任务。请求返回 `runtime.timeout` 时任务一定没有启动，见[截止时间](assembly.md#54-servercore)。
 
 ### 5.3 会话与关闭
@@ -341,13 +365,13 @@ pub(crate) fn judge(
 | 会话关闭 | 继续 | 取消 |
 | server 关闭 | 在安全点停止 | 同左 |
 
-安全点位于两个批次之间、两篇文档的抽取之间、等待模型时，以及写入切换记录之前。切换记录写入后不再响应取消，直到切换完成或回退。增量任务取消后，已提交的批次保留，未处理的路径留在脏集合。重建取消后删除候选库。
+安全点位于两个批次之间、两篇文档的抽取之间、等待模型时，以及写入切换记录之前。切换记录写入后不再响应取消，直到切换完成或回退。增量任务取消后，已提交的批次保留，未处理的路径留在脏集合，由自动增量继续处理。取消只结束这个 Job，不会让索引停在旧版本。重建取消后删除候选库。
 
 ### 5.4 进度与结果
 
 `progress.done` 与 `total` 以文档数计，`phase` 依次为 `scanning`、`extracting`、`verifying`、`switching`。首次建库要等扫描结束才能确定清单，在此之前 `phase` 为 `scanning` 且没有 `total`。
 
-`IndexJobResult` 的 `updated` 为写入的文档数，`skipped` 为指纹相同的文档数，`errors` 为无法索引的文档数。个别文档失败不影响任务成功。`index.update` 指定的路径不在清单和索引中时计入 `errors`，路径不合法时整个请求返回 `path.rejected`。
+`IndexJobResult` 的 `updated` 为写入的文档数，`skipped` 为指纹相同的文档数，`errors` 为无法索引的文档数，移除的文档不计数。个别文档失败不影响任务成功。`index.update` 指定的路径不在清单和索引中时计入 `errors`，路径不合法时整个请求返回 `path.rejected`。
 
 没有可读库时由 server 自动构建。构建失败后按 1、5、15 min 的间隔重试，之后保持 15 min，期间可以手动重建。重试期间 `state` 保持 `error` 并带有新的 `task`。扫描以 `error` 结束时不建库，按构建失败处理，重试前先重新扫描，以免用空清单建出“没有文档”的索引。索引线程因缺陷退出后，本次运行不再重试。
 
@@ -363,7 +387,7 @@ pub(crate) fn judge(
 | --- | --- |
 | `Changed` | 只保留当前截点之后、每条路径最新的变化。即使候选库已满足该目标，也保留到合并完成 |
 | `Reconcile` | 保留截点最新的完整快照及其 `failed_regions`，丢弃它已经覆盖的变化，保留截点之后的变化。此时不与活动库或候选库比较 |
-| `ResourceHint` | 合并保留，切换后重新解析指向这些路径的边 |
+| `Files` | 合并保留，切换后重新解析指向这些路径的边 |
 | 权重变化 | 立即在活动库上提交并发布新版本 |
 | 分词器变化 | 候选库作废，在下一个安全点丢弃，用新分词器从第 1 步重新构建，任务标识不变。恢复为原值时不需要重来。写入切换记录之后到达的，在切换完成后另起一次重建 |
 
@@ -378,7 +402,7 @@ pub(crate) fn judge(
 切换成功后以新库为准，失败或取消时仍以原活动库为准。有可读库时先保持 `stale`，按以下顺序追平。无可读库则沿用第 5 节的建库失败处理。
 
 1. 从冻结快照与重建期间收到的完整快照中选出截点最新的一份。遍历快照、库内文档、缺口和待处理路径的并集，按第 4.3 节得出每条路径的目标，包括删除、规则排除和无法枚举的区域。
-2. 用 `seq > through` 的最新变化覆盖对应路径的目标。合并完成前不得因库中内容相同而移除变化。目录级缺口仍取自所选快照。
+2. 用 `number > through` 的最新变化覆盖对应路径的目标。合并完成前不得因库中内容相同而移除变化。目录级缺口仍取自所选快照。
 3. 对最终目标调用一次 [`judge`](#44-路径的完成判定)。只清除本次核对的 `Settled` 项，`MarkOnly` 和 `Apply` 在事务成功且目标未被替换后清除。追平期间的新命令继续按第 4 节处理。
 4. 处理资源提示，复核链接与覆盖。没有待处理的变化、对账或重建要求时才发布 `ready`。
 

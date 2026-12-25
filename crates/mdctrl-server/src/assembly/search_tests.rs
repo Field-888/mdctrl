@@ -413,7 +413,8 @@ fn a_client_notices_that_a_position_is_out_of_date() {
         ),
     ];
     let files: Vec<_> = cases.iter().map(|case| (case.0, case.1)).collect();
-    let mut fixture = indexed(workspace(&files));
+    let pause = Pause::default();
+    let mut fixture = pause.indexed(workspace(&files));
     let mut found = Vec::new();
     for (name, _, changed, query, _) in &cases {
         let hits = search(&mut fixture, query).hits;
@@ -428,6 +429,7 @@ fn a_client_notices_that_a_position_is_out_of_date() {
         let view = view(&mut fixture, name, snippet.highlights.first().copied());
         assert_eq!(compare(&view, snippet), *expected, "{name}: {changed}");
     }
+    pause.release();
     fixture.stop();
 }
 

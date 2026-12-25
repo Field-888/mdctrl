@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mdctrl_core::EffectiveConfig;
+use mdctrl_protocol::CoverageReason::ReadFailed;
 use mdctrl_protocol::domain::common::LinkKind;
 use mdctrl_protocol::{AnchorId, DocumentPath, IndexVersion, PageRequest};
 use rusqlite::Connection;
 
 use super::batch::{Change, apply};
 use super::extract::extract;
+use super::job::Halt;
 use super::links::Resolver;
 use super::testing::{LINKED, Rng, content, model};
 use super::{IndexSnapshot, PathTable, rows, schema};
@@ -54,14 +56,14 @@ impl Graph {
             let content = content(source);
             rows::insert_document(&self.connection, &path(name), Some(&content), 1).unwrap();
         }
-        let cancel = CancelToken::default();
-        let resolver = self.resolver(&cancel);
+        let halt = Halt::new(&CancelToken::default(), None);
+        let resolver = self.resolver(&halt);
         resolver.resolve_all().unwrap();
     }
 
-    fn resolver<'a>(&'a self, cancel: &'a CancelToken) -> Resolver<'a> {
+    fn resolver<'a>(&'a self, halt: &'a Halt) -> Resolver<'a> {
         let workspace = workspace_of(self.directory.path(), Arc::new(RealFs));
-        Resolver::new(&self.connection, workspace, cancel)
+        Resolver::new(&self.connection, workspace, halt)
     }
 
     fn apply(&mut self, changes: Vec<(&str, Change)>, files: &[&str]) {
@@ -72,8 +74,8 @@ impl Graph {
         let files: Vec<_> = files.iter().map(|name| path(name)).collect();
         let workspace = workspace_of(self.directory.path(), Arc::new(RealFs));
         let transaction = self.connection.transaction().unwrap();
-        let cancel = CancelToken::default();
-        let resolver = Resolver::new(&transaction, workspace, &cancel);
+        let halt = Halt::new(&CancelToken::default(), None);
+        let resolver = Resolver::new(&transaction, workspace, &halt);
         apply(&transaction, &resolver, &changes, &files, 2).unwrap();
         drop(resolver);
         transaction.commit().unwrap();
@@ -358,7 +360,7 @@ fn new_documents_of_one_batch_can_refer_to_each_other() {
     let mut graph = Graph::new();
     let changes = vec![
         ("a.md", write("[b](b.md#乙) [坏](bad.md#任意)")),
-        ("bad.md", Change::Keep),
+        ("bad.md", Change::Keep(ReadFailed)),
         ("b.md", write("# 乙\n\n[a](a.md)")),
     ];
     graph.apply(changes, &[]);
@@ -389,7 +391,13 @@ fn new_documents_of_one_batch_can_refer_to_each_other() {
 
     // The old content stays with its links and anchors.
     let edges = graph.edges();
-    graph.apply(vec![("bad.md", Change::Keep), ("b.md", Change::Keep)], &[]);
+    graph.apply(
+        vec![
+            ("bad.md", Change::Keep(ReadFailed)),
+            ("b.md", Change::Keep(ReadFailed)),
+        ],
+        &[],
+    );
     assert_eq!(graph.edges(), edges);
     assert_eq!(graph.rows(stale), ["b.md", "bad.md"]);
     graph.apply(vec![("bad.md", Change::Remove)], &[]);
@@ -456,7 +464,8 @@ fn each_file_is_looked_up_once_and_a_cancelled_resolution_fails() {
     assert!(workspace.has_file(&path("img/p.png")));
     let once = count.swap(0, Ordering::SeqCst);
     let cancel = CancelToken::default();
-    let resolver = Resolver::new(&graph.connection, workspace, &cancel);
+    let halt = Halt::new(&cancel, None);
+    let resolver = Resolver::new(&graph.connection, workspace, &halt);
     resolver.resolve_all().unwrap();
     assert_eq!(count.load(Ordering::SeqCst), once);
     assert_eq!(graph.edges(), EDGES);
@@ -515,7 +524,7 @@ fn random_changes_lead_to_the_same_result_as_a_new_index() {
                 // An old content that stays would make a difference.
                 2 if documents.get(name).is_none_or(Option::is_none) => {
                     documents.insert(name, None);
-                    changes.push((name, Change::Keep));
+                    changes.push((name, Change::Keep(ReadFailed)));
                 }
                 _ => {
                     let text = text(&mut random);

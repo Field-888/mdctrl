@@ -260,6 +260,11 @@ impl WorkspaceSnapshot {
         self.documents.values().filter(|found| is_visible(found))
     }
 
+    /// All documents, including deleted ones.
+    pub(crate) fn published(&self) -> impl Iterator<Item = &Arc<PublishedDocument>> {
+        self.documents.values()
+    }
+
     /// Returns whether the last scan has met every document.
     pub(crate) fn is_complete(&self) -> bool {
         self.progress.state == ScanState::Ready

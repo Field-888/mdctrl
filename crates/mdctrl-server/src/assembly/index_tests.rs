@@ -37,6 +37,7 @@ pub(super) fn workspace(files: &[(&str, &str)]) -> TempDir {
 pub(super) fn indexed(directory: TempDir) -> Fixture {
     let mut fixture = Fixture::start_indexed(directory, Host::default());
     assert_eq!(fixture.finish_index().topic, index_domain::topics::UPDATED);
+    fixture.rest();
     fixture
 }
 
@@ -46,7 +47,7 @@ pub(super) fn status(fixture: &mut Fixture) -> IndexStatus {
 }
 
 /// Same as [`status`], without handling anything meanwhile.
-fn shown(fixture: &Fixture) -> IndexStatus {
+pub(super) fn shown(fixture: &Fixture) -> IndexStatus {
     fixture.index.as_ref().unwrap().status()
 }
 
@@ -60,7 +61,7 @@ pub(super) fn query(fixture: &Fixture) -> QueryContext {
 }
 
 /// Rows as the readers of the index see them, with their columns separated by spaces.
-fn rows(fixture: &Fixture, sql: &str) -> Result<Vec<String>, String> {
+pub(super) fn rows(fixture: &Fixture, sql: &str) -> Result<Vec<String>, String> {
     let index = fixture.index.as_ref().unwrap();
     let read = index.read(&query(fixture), |snapshot| {
         Ok(table(&snapshot.transaction, sql))
@@ -93,7 +94,9 @@ fn unfinished(directory: &Path) -> Vec<String> {
 }
 
 /// Host whose index runs `hook` before every step.
-fn hooked(hook: impl Fn(IndexStep) -> rusqlite::Result<()> + Send + Sync + 'static) -> Host {
+pub(super) fn hooked(
+    hook: impl Fn(IndexStep) -> rusqlite::Result<()> + Send + Sync + 'static,
+) -> Host {
     Host {
         index_hook: Arc::new(hook),
         ..Host::default()
@@ -102,42 +105,66 @@ fn hooked(hook: impl Fn(IndexStep) -> rusqlite::Result<()> + Send + Sync + 'stat
 
 /// Makes one step of the index fail until it is repaired.
 #[derive(Clone, Default)]
-pub(super) struct Fault(Arc<Mutex<Option<IndexStep>>>);
+pub(super) struct Fault(Arc<Mutex<Option<(IndexStep, i32)>>>);
 
 impl Fault {
     pub(super) fn at(step: IndexStep) -> Self {
-        Self(Arc::new(Mutex::new(Some(step))))
+        let fault = Self::default();
+        fault.set(step, ffi::SQLITE_FULL);
+        fault
     }
 
-    fn repair(&self) {
+    pub(super) fn set(&self, step: IndexStep, code: i32) {
+        *self.0.lock().unwrap() = Some((step, code));
+    }
+
+    pub(super) fn repair(&self) {
         *self.0.lock().unwrap() = None;
     }
 
     pub(super) fn host(&self) -> Host {
         let failing = Arc::clone(&self.0);
-        hooked(move |step| {
-            if *failing.lock().unwrap() == Some(step) {
-                let error = ffi::Error::new(ffi::SQLITE_FULL);
-                return Err(rusqlite::Error::SqliteFailure(error, None));
+        hooked(move |step| match *failing.lock().unwrap() {
+            Some((found, code)) if found == step => {
+                Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
             }
-            Ok(())
+            _ => Ok(()),
         })
     }
 }
 
-/// Holds the index thread before the first document is written.
-#[derive(Clone, Default)]
+/// Holds the index thread before one of its steps, and remembers all of them.
+#[derive(Clone)]
 pub(super) struct Pause {
+    step: IndexStep,
     gate: Arc<Gate>,
     is_reached: Arc<AtomicBool>,
+    steps: Arc<Mutex<Vec<IndexStep>>>,
+}
+
+impl Default for Pause {
+    fn default() -> Self {
+        Self::at(IndexStep::Write)
+    }
 }
 
 impl Pause {
+    pub(super) fn at(step: IndexStep) -> Self {
+        Self {
+            step,
+            gate: Arc::default(),
+            is_reached: Arc::default(),
+            steps: Arc::default(),
+        }
+    }
+
+    /// Host whose index waits at the step from the beginning.
     pub(super) fn host(&self) -> Host {
-        self.gate.set(Some("mdctrl-index"));
+        self.hold();
         let pause = self.clone();
         hooked(move |step| {
-            if step == IndexStep::Write {
+            pause.steps.lock().unwrap().push(step);
+            if step == pause.step {
                 pause.is_reached.store(true, Ordering::SeqCst);
                 pause.gate.pass();
             }
@@ -145,18 +172,36 @@ impl Pause {
         })
     }
 
+    /// Starts and waits until the index is up to date. Only then the thread is held.
+    pub(super) fn indexed(&self, directory: TempDir) -> Fixture {
+        let host = self.host();
+        self.release();
+        let mut fixture = Fixture::start_indexed(directory, host);
+        fixture.rest();
+        fixture.events.take();
+        self.steps.lock().unwrap().clear();
+        self.hold();
+        fixture
+    }
+
+    pub(super) fn hold(&self) {
+        self.is_reached.store(false, Ordering::SeqCst);
+        self.gate.set(Some("mdctrl-index"));
+    }
+
     /// Handles messages until the thread waits.
     pub(super) fn wait(&self, fixture: &mut Fixture) {
-        fixture.settle();
-        while !self.is_reached.load(Ordering::SeqCst) {
-            if let Ok(message) = fixture.inbox.recv_timeout(Duration::from_millis(5)) {
-                fixture.handle(message);
-            }
-        }
+        fixture.rest_until(|_| self.is_reached.load(Ordering::SeqCst));
     }
 
     pub(super) fn release(&self) {
         self.gate.set(None);
+    }
+
+    /// How often the index has come to a step since the last call.
+    pub(super) fn count(&self, step: IndexStep) -> usize {
+        let steps = std::mem::take(&mut *self.steps.lock().unwrap());
+        steps.into_iter().filter(|found| *found == step).count()
     }
 }
 
@@ -248,7 +293,7 @@ fn a_workspace_without_an_index_gets_one() {
     );
 }
 
-/// It can be searched before the scan, but it may be out of date.
+/// I-02: it can be searched before the scan, and follows what has changed since.
 #[test]
 fn an_existing_index_is_available_at_once() {
     let directory = indexed(workspace(&[("a.md", "甲")])).stop();
@@ -262,8 +307,10 @@ fn an_existing_index_is_available_at_once() {
         rows(&fixture, "SELECT path FROM documents").unwrap(),
         ["a.md"]
     );
-    fixture.settle();
-    assert_eq!(status(&mut fixture).state, IndexState::Stale);
+    fixture.rest();
+    let found = status(&mut fixture);
+    assert_eq!((found.index_version.0, found.documents), (2, 2));
+    fixture.stop();
 }
 
 /// The index is a cache, so a file that cannot be used is replaced.
@@ -349,11 +396,10 @@ fn a_build_that_fails_is_repeated_with_growing_pauses() {
         let mut fixture = Fixture::start_indexed(directory, fault.host());
         let mut jobs = Vec::new();
         for minutes in [1, 5, 15, 15] {
-            jobs.push(shown(&fixture).task.unwrap().job_id);
             let event = fixture.finish_index();
             assert_eq!(event.topic, index_domain::topics::FAILED, "{step:?}");
             let event: IndexFailedEvent = codec::decode_value(&event.payload).unwrap();
-            assert_eq!(event.job_id.as_ref(), jobs.last());
+            jobs.push(event.job_id.unwrap());
             let found = status(&mut fixture);
             assert_eq!((found.state, found.index_version.0), (IndexState::Error, 0));
             assert_eq!(found.task, None);
@@ -372,11 +418,10 @@ fn a_build_that_fails_is_repeated_with_growing_pauses() {
             }
             fixture.clock.advance(Duration::from_secs(1));
             fixture.advance();
-            let retried = shown(&fixture);
-            assert!(retried.task.is_some());
-            assert_ne!(retried.state, IndexState::Missing);
+            assert_eq!(shown(&fixture).state, IndexState::Error);
         }
         assert_eq!(fixture.finish_index().topic, index_domain::topics::UPDATED);
+        fixture.rest();
         let found = status(&mut fixture);
         assert_eq!((found.state, found.last_error), (IndexState::Ready, None));
         jobs.dedup();
@@ -431,9 +476,9 @@ fn hidden_damage_is_found_after_the_start() {
     assert_eq!(rows(&fixture, "PRAGMA quick_check").unwrap(), ["ok"]);
     // An intact index stays.
     let mut fixture = Fixture::start_indexed(fixture.stop(), Host::default());
-    fixture.settle();
+    fixture.rest();
     let found = status(&mut fixture);
-    assert_eq!((found.state, found.index_version.0), (IndexState::Stale, 2));
+    assert_eq!((found.state, found.index_version.0), (IndexState::Ready, 2));
     fixture.stop();
 }
 
@@ -536,9 +581,9 @@ fn documents_without_a_content_are_listed_as_gaps() {
     assert!(!again.complete);
 }
 
-/// The build does not wait for a document that changes meanwhile.
+/// The build does not wait for a document that changes meanwhile. The next batch has it.
 #[test]
-fn a_document_that_changes_during_the_build_is_out_of_date() {
+fn a_document_that_changes_during_the_build_follows() {
     let pause = Pause::default();
     let names: Vec<_> = (0..12).map(|number| format!("{number:02}.md")).collect();
     let files: Vec<_> = names.iter().map(|name| (name.as_str(), "甲")).collect();
@@ -554,8 +599,15 @@ fn a_document_that_changes_during_the_build_is_out_of_date() {
     let found = status(&mut fixture);
     assert_eq!((found.state, found.documents), (IndexState::Stale, 12));
     assert!(found.coverage.complete);
+    assert_eq!(found.index_version.0, 1);
     let sql = "SELECT path FROM documents WHERE stale = 1";
     assert_eq!(rows(&fixture, sql).unwrap(), ["11.md"]);
+    fixture.rest();
+    assert_eq!(status(&mut fixture).index_version.0, 2);
+    assert_eq!(rows(&fixture, sql).unwrap(), [""; 0]);
+    let sql = "SELECT body FROM fts WHERE path = '11.md'";
+    assert_eq!(rows(&fixture, sql).unwrap(), ["丙"]);
+    fixture.stop();
 }
 
 /// The models of a large workspace do not stay in memory until they are indexed.

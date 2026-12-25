@@ -101,6 +101,17 @@ pub(super) fn start_with(
     catalog: PrimitiveRegistry,
     services: impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> + Send + 'static,
 ) -> Result<(ServerHandle, EmbeddedClient), ErrorReport> {
+    start_limited(host, options, LIMITS, catalog, services)
+}
+
+/// Same with other limits of the transport.
+pub(super) fn start_limited(
+    host: &Host,
+    options: &ServerOptions,
+    limits: RuntimeLimits,
+    catalog: PrimitiveRegistry,
+    services: impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> + Send + 'static,
+) -> Result<(ServerHandle, EmbeddedClient), ErrorReport> {
     let start = options.root_hint.as_ref().unwrap_or(&options.cwd);
     // Until the lock is held, the log only collects. If it is never held, nothing is written.
     let log = host.log.start(Arc::clone(&host.clock));
@@ -132,7 +143,7 @@ pub(super) fn start_with(
     let (core, inbox) = ServerCore::new(CoreSetup {
         catalog: catalog.clone(),
         workspace: info,
-        limits: LIMITS,
+        limits,
         ids: Arc::clone(&ids),
         capacity: CORE_CAPACITY,
     });

@@ -3,36 +3,33 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use mdctrl_core::DocumentState;
-use mdctrl_protocol::domain::index::IndexState;
-use mdctrl_protocol::{CoverageReason, IndexVersion};
+use mdctrl_protocol::{CoverageReason, DocumentFingerprint, DocumentPath, IndexVersion};
 use mdctrl_render::DocModel;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-use super::extract::extract;
+use super::backlog::Cut;
+use super::job::{Halt, Task};
 use super::links::Resolver;
 use super::open::{IndexStep, OpenedIndex, Unusable};
-use super::rows::{self, Content};
+use super::rows;
+use super::target::{IndexTarget, target_of};
 use super::task::Phase;
-use super::writer::{IndexMessage, Worker};
-use crate::dispatch::{WorkerInbox, WorkerMessage};
-use crate::model::{ModelAnswer, ModelRequest};
-use crate::workspace::{
-    PublishedDocument, ScanProgress, UnreadableReason, WorkspaceHandle, WorkspaceSnapshot,
-};
+use super::update::content;
+use super::writer::Worker;
+use crate::dispatch::WorkerInbox;
+use crate::model::ModelAnswer;
 
 /// Largest transaction.
-const BATCH_DOCUMENTS: usize = 64;
-const BATCH_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const BATCH_DOCUMENTS: usize = 64;
+pub(super) const BATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Models that are requested ahead.
-const MAX_REQUESTS: usize = 8;
+pub(super) const MAX_REQUESTS: usize = 8;
 /// Documents that are looked up in the finished database.
 const SAMPLES: usize = 16;
 /// Steps of the database engine between two looks at the cancellation.
 pub(super) const STEPS: i32 = 10_000;
 
 pub(super) enum BuildError {
-    /// The server is about to end.
     Cancelled,
     Failed(String),
 }
@@ -46,31 +43,38 @@ impl<T: Into<Unusable>> From<T> for BuildError {
 
 /// Document on its way into the database.
 struct Item<'a> {
-    document: &'a PublishedDocument,
-    /// Number of the request for its model, or what is known already.
-    material: Result<Material, u64>,
+    path: &'a DocumentPath,
+    material: Material,
 }
 
 enum Material {
-    Model(Arc<DocModel>),
+    /// The model was requested with this number.
+    Requested(u64, DocumentFingerprint),
     /// There is no content for this reason.
     Gap(CoverageReason),
-    /// The content is another one by now.
+}
+
+/// What is written for a document.
+enum Written {
+    Model(DocumentFingerprint, Arc<DocModel>),
+    Gap(CoverageReason),
+    /// The content is another one by now. Its change follows.
     Superseded,
 }
 
 impl Worker {
-    /// Builds a database and puts it in place. The state tells whether it shows the documents as
-    /// they are in the snapshot.
+    /// Builds a database with the documents of `cut` and puts it in place.
     pub(super) fn build(
         &mut self,
         inbox: &WorkerInbox,
-        snapshot: &WorkspaceSnapshot,
-        workspace: Arc<WorkspaceHandle>,
-    ) -> Result<(OpenedIndex, IndexState), BuildError> {
-        let result = self.try_build(inbox, snapshot, workspace);
+        task: &Task,
+        cut: &Cut,
+        halt: &Halt,
+    ) -> Result<OpenedIndex, BuildError> {
+        let result = self.try_build(inbox, task, cut, halt);
+        self.requests.clear();
         // An interrupted statement fails like any other.
-        if self.cancel.is_cancelled() && result.is_err() {
+        if halt.is_cancelled() && result.is_err() {
             return Err(BuildError::Cancelled);
         }
         result
@@ -79,57 +83,52 @@ impl Worker {
     fn try_build(
         &mut self,
         inbox: &WorkerInbox,
-        snapshot: &WorkspaceSnapshot,
-        workspace: Arc<WorkspaceHandle>,
-    ) -> Result<(OpenedIndex, IndexState), BuildError> {
-        let total = snapshot.documents().count();
-        self.board.advance(Phase::Extracting, 0, total);
+        task: &Task,
+        cut: &Cut,
+        halt: &Halt,
+    ) -> Result<OpenedIndex, BuildError> {
+        let total = cut.snapshot.documents().count();
+        self.advance(task, Phase::Extracting, 0, total);
         let place = self.place.clone();
         let (candidate, mut connection) = place.create()?;
-        let cancel = self.cancel.clone();
-        connection.progress_handler(STEPS, Some(move || cancel.is_cancelled()))?;
-        let is_current = self.fill(&mut connection, inbox, snapshot, total)?;
+        let stop = halt.clone();
+        connection.progress_handler(STEPS, Some(move || stop.is_cancelled()))?;
+        self.fill(&mut connection, inbox, task, cut, halt)?;
         // Only now it is known which documents and anchors exist.
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Resolver::new(&transaction, workspace, &self.cancel).resolve_all()?;
+        Resolver::new(&transaction, Arc::clone(&cut.workspace), halt).resolve_all()?;
         transaction.commit()?;
 
-        self.board.advance(Phase::Verifying, total, total);
+        self.advance(task, Phase::Verifying, total, total);
         (place.hook)(IndexStep::Verify)?;
         verify(&connection, total)?;
-        let is_covered = snapshot.is_complete();
         // Clients compare versions, so none is used twice.
         let version = IndexVersion(self.last_version + 1);
-        place.seal(&mut connection, version, is_covered)?;
+        place.seal(&mut connection, version, cut.snapshot.is_complete())?;
         connection
             .close()
             .map_err(|(_, error)| Unusable::from(error))?;
-        if self.cancel.is_cancelled() {
+        if halt.is_cancelled() {
             return Err(BuildError::Cancelled);
         }
-        self.board.advance(Phase::Switching, total, total);
-        let opened = candidate.install()?;
-        let state = if is_current {
-            IndexState::Ready
-        } else {
-            IndexState::Stale
-        };
-        Ok((opened, state))
+        self.advance(task, Phase::Switching, total, total);
+        Ok(candidate.install()?)
     }
 
-    /// Writes every document. Returns whether all of them still had the content of the snapshot.
+    /// Writes every document.
     fn fill(
         &mut self,
         connection: &mut Connection,
         inbox: &WorkerInbox,
-        snapshot: &WorkspaceSnapshot,
-        total: usize,
-    ) -> Result<bool, BuildError> {
-        let progress = snapshot.progress.as_ref();
+        task: &Task,
+        cut: &Cut,
+        halt: &Halt,
+    ) -> Result<(), BuildError> {
+        let progress = cut.snapshot.progress.as_ref();
         let now = self.place.clock.now().unix_millis().unwrap_or_default();
-        let mut documents = snapshot.documents();
+        let total = cut.snapshot.documents().count();
+        let mut documents = cut.snapshot.documents();
         let mut items: VecDeque<Item<'_>> = VecDeque::new();
-        let mut is_current = true;
         let mut done = 0;
         loop {
             let transaction =
@@ -137,172 +136,92 @@ impl Worker {
             let (mut count, mut bytes) = (0, 0);
             while count < BATCH_DOCUMENTS && bytes < BATCH_BYTES {
                 while items.len() < MAX_REQUESTS
-                    && let Some(document) = documents.next()
+                    && let Some(published) = documents.next()
                 {
-                    items.push_back(self.begin(inbox, document, progress));
+                    let path = published.document.path();
+                    let material = match target_of(published, progress) {
+                        IndexTarget::Readable(fingerprint) => {
+                            let request = self.request_model(inbox, path, &fingerprint);
+                            Material::Requested(request, fingerprint)
+                        }
+                        IndexTarget::Unavailable(reason) => Material::Gap(reason),
+                        // The list has no such documents.
+                        IndexTarget::Removed => continue,
+                    };
+                    items.push_back(Item { path, material });
                 }
-                let Some(item) = items.front_mut() else {
+                let Some(item) = items.front() else {
                     break;
                 };
-                let material = match &item.material {
-                    Ok(_) => items.pop_front().and_then(|item| {
-                        let document = item.document;
-                        item.material.ok().map(|material| (document, material))
-                    }),
-                    Err(_) => {
-                        self.receive(&mut items)?;
-                        continue;
-                    }
+                let written = match &item.material {
+                    Material::Gap(reason) => Written::Gap(*reason),
+                    Material::Requested(request, fingerprint) => match self.take_answer(*request) {
+                        Some(ModelAnswer::Ready(model)) => {
+                            Written::Model(fingerprint.clone(), model)
+                        }
+                        Some(ModelAnswer::Failed) => {
+                            let failed = fingerprint.clone();
+                            self.backlog.remember_failure(item.path, failed);
+                            Written::Gap(CoverageReason::ReadFailed)
+                        }
+                        Some(ModelAnswer::Superseded) => Written::Superseded,
+                        None => {
+                            self.receive(halt);
+                            if halt.is_cancelled() {
+                                return Err(BuildError::Cancelled);
+                            }
+                            continue;
+                        }
+                    },
                 };
-                let Some((document, material)) = material else {
-                    break;
-                };
-                if self.cancel.is_cancelled() {
+                let path = item.path;
+                items.pop_front();
+                if halt.is_cancelled() {
                     return Err(BuildError::Cancelled);
                 }
                 (self.place.hook)(IndexStep::Write)?;
-                is_current &= !matches!(material, Material::Superseded);
-                bytes += self.write(&transaction, document, material, now)?;
+                bytes += self.write(&transaction, path, written, now)?;
                 count += 1;
                 done += 1;
-                self.board.advance(Phase::Extracting, done, total);
+                self.advance(task, Phase::Extracting, done, total);
             }
             if count == 0 {
                 for (path, reason) in &progress.failed_regions {
                     rows::insert_gap(&transaction, path, *reason, now)?;
                 }
                 transaction.commit()?;
-                return Ok(is_current);
+                return Ok(());
             }
             transaction.commit()?;
         }
     }
 
-    /// Decides what is known about a document, or asks for its model.
-    fn begin<'a>(
-        &mut self,
-        inbox: &WorkerInbox,
-        document: &'a PublishedDocument,
-        progress: &ScanProgress,
-    ) -> Item<'a> {
-        let material = match (gap(document, progress), document.document.version()) {
-            (Some(reason), _) => Ok(Material::Gap(reason)),
-            (None, None) => Ok(Material::Gap(CoverageReason::ReadFailed)),
-            (None, Some(version)) => {
-                self.last_request += 1;
-                let (request, sender) = (self.last_request, self.sender.clone());
-                let path = document.document.path().clone();
-                let fingerprint = version.fingerprint.clone();
-                let message = ModelRequest::new(path, fingerprint, move |answer| {
-                    // Fails only when the thread has ended.
-                    let _ = sender.send(IndexMessage::Model { request, answer });
-                });
-                // A request that is not accepted is dropped, and that is an answer as well.
-                inbox.send(WorkerMessage::Command(Box::new(message)));
-                Err(request)
-            }
-        };
-        Item { document, material }
-    }
-
-    /// Waits for the next answer.
-    fn receive(&mut self, items: &mut VecDeque<Item<'_>>) -> Result<(), BuildError> {
-        match self.receiver.recv() {
-            Ok(IndexMessage::Model { request, answer }) => {
-                let mut items = items.iter_mut();
-                let item = items.find(|item| matches!(item.material, Err(id) if id == request));
-                // Answers to a build that has failed belong to nobody.
-                if let Some(item) = item {
-                    item.material = Ok(match answer {
-                        ModelAnswer::Ready(model) => Material::Model(model),
-                        ModelAnswer::Failed => Material::Gap(CoverageReason::ReadFailed),
-                        ModelAnswer::Superseded => Material::Superseded,
-                    });
-                }
-                Ok(())
-            }
-            // The dispatcher starts no second build, and there is no other database.
-            Ok(IndexMessage::Build { .. } | IndexMessage::Discard) => Ok(()),
-            Ok(IndexMessage::Stop) | Err(_) => {
-                self.cancel.cancel();
-                Err(BuildError::Cancelled)
-            }
-        }
-    }
-
     /// Writes one document and returns the size of its source.
     fn write(
-        &self,
+        &mut self,
         connection: &Connection,
-        published: &PublishedDocument,
-        material: Material,
+        path: &DocumentPath,
+        written: Written,
         now: i64,
     ) -> Result<u64, BuildError> {
-        let document = &published.document;
-        let path = document.path();
-        let gap = match material {
-            Material::Model(model) => {
-                let version = document.version();
-                match (extract(&model), version) {
-                    (Ok(texts), Some(version)) => {
-                        for defect in &texts.defects {
-                            let log = self.place.log.for_path(path);
-                            log.error(&format!("a link of {path} is not indexed: {defect}"));
-                        }
-                        let size = document.size().unwrap_or_default();
-                        let content = Content {
-                            fingerprint: version.fingerprint.clone(),
-                            size,
-                            title: model.metadata.title.clone(),
-                            texts,
-                        };
-                        rows::insert_document(connection, path, Some(&content), now)?;
-                        return Ok(size.0);
-                    }
-                    (result, _) => {
-                        // One document with a defect does not keep the others out of the index.
-                        let reason = result.err().map(|error| error.to_string());
-                        let reason = reason.unwrap_or_default();
-                        let log = self.place.log.for_path(path);
-                        log.error(&format!("the texts of {path} cannot be found: {reason}"));
-                        Some(CoverageReason::ReadFailed)
-                    }
+        let gap = match written {
+            Written::Model(fingerprint, model) => {
+                if let Some(content) = content(&self.place, path, fingerprint.clone(), &model) {
+                    rows::insert_document(connection, path, Some(&content), now)?;
+                    return Ok(content.size.0);
                 }
+                // One document with a defect does not keep the others out of the index.
+                self.backlog.remember_failure(path, fingerprint);
+                Some(CoverageReason::ReadFailed)
             }
-            Material::Gap(reason) => Some(reason),
-            Material::Superseded => None,
+            Written::Gap(reason) => Some(reason),
+            Written::Superseded => None,
         };
         rows::insert_document(connection, path, None, now)?;
         if let Some(reason) = gap {
             rows::insert_gap(connection, path, reason, now)?;
         }
         Ok(0)
-    }
-}
-
-/// Why a document has no content that can be indexed.
-fn gap(published: &PublishedDocument, progress: &ScanProgress) -> Option<CoverageReason> {
-    match published.document.state() {
-        DocumentState::Present => published
-            .parse
-            .is_err()
-            .then_some(CoverageReason::ReadFailed),
-        DocumentState::Unreadable => Some(match published.unreadable {
-            Some(UnreadableReason::PermissionDenied) => CoverageReason::PermissionDenied,
-            _ => CoverageReason::ReadFailed,
-        }),
-        DocumentState::Unknown | DocumentState::Deleted => {
-            let mut region = Some(published.document.path().clone());
-            while let Some(path) = region {
-                // Without its rules a directory can still be read.
-                let reason = progress.failed_regions.get(&path);
-                match reason.filter(|reason| **reason != CoverageReason::RuleUnavailable) {
-                    Some(reason) => return Some(*reason),
-                    None => region = path.parent(),
-                }
-            }
-            Some(CoverageReason::ReadFailed)
-        }
     }
 }
 

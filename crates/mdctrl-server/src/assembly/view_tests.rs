@@ -14,7 +14,7 @@ use mdctrl_protocol::{
 };
 use mdctrl_render::{ByteSpan, layout};
 
-use super::index_tests::{indexed, workspace};
+use super::index_tests::{Pause, indexed, workspace};
 use super::workspace_tests::{
     Fixture, Gate, gated, init, path, result, scan_only, value, with_parser, with_slow_parser,
     with_text,
@@ -607,18 +607,26 @@ fn visible_links_lead_to_what_the_workspace_contains() {
 #[test]
 fn anchors_of_another_content_are_no_evidence() {
     let files = [("a.md", "[b](b.md#one) [c](b.md#two)"), ("b.md", "# One")];
-    let mut fixture = indexed(workspace(&files));
+    let pause = Pause::default();
+    let mut fixture = pause.indexed(workspace(&files));
     fixture.drop_models();
     let view = fixture.view("a.md").unwrap();
     assert_eq!(leads_to(&view, "b.md#one"), document("b.md"));
     assert_eq!(leads_to(&view, "b.md#two"), UNRESOLVED);
     fixture.directory.write("b.md", "# Two");
     fixture.reconcile();
+    pause.wait(&mut fixture);
     fixture.drop_models();
     let view = fixture.view("a.md").unwrap();
     for target in ["b.md#one", "b.md#two"] {
         assert_eq!(leads_to(&view, target), document("b.md"), "{target}");
     }
+    pause.release();
+    fixture.rest();
+    fixture.drop_models();
+    let view = fixture.view("a.md").unwrap();
+    assert_eq!(leads_to(&view, "b.md#one"), UNRESOLVED);
+    assert_eq!(leads_to(&view, "b.md#two"), document("b.md"));
     fixture.stop();
 }
 

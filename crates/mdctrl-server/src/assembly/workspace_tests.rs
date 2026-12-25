@@ -17,15 +17,18 @@ use mdctrl_protocol::domain::document::{
     DocumentSummary, DocumentViewPrimitive,
 };
 use mdctrl_protocol::domain::history::{self as history_domain, HistoryChangedEvent};
-use mdctrl_protocol::domain::index::{self as index_domain, IndexStatusPrimitive};
+use mdctrl_protocol::domain::index::{
+    self as index_domain, IndexJobResult, IndexState, IndexStatusPrimitive, IndexUpdatePrimitive,
+    IndexUpdateRequest,
+};
 use mdctrl_protocol::domain::search::{SearchFindPrimitive, SearchQueryPrimitive};
 use mdctrl_protocol::domain::workspace::{
     self as workspace_domain, ScanState, WorkspaceScanUpdatedEvent, WorkspaceStatus,
     WorkspaceStatusPrimitive, WorkspaceStatusRequest,
 };
 use mdctrl_protocol::{
-    ByteSize, CoverageReason, DocumentPath, EventScope, PageRequest, Primitive, PrimitiveRegistry,
-    Reply, Value, WireRequest, codec, runtime,
+    ByteSize, CoverageReason, DocumentPath, EventScope, JobId, PageRequest, Primitive,
+    PrimitiveRegistry, Reply, Value, WireRequest, codec, runtime,
 };
 
 use super::catalog::{build_catalog, register_services};
@@ -35,8 +38,11 @@ use super::services::{IMPLEMENTED, build_services};
 use super::start::{LIMITS, ServiceContext, start_with};
 use super::subscriptions::{EventOutlet, FollowUpQueue, PathSignals, TimerQueue};
 use super::threads::{Threads, WorkerPool};
-use crate::dispatch::testing::{Recorder, TestCore, context, wire_request};
-use crate::dispatch::{CoreMessage, DispatchContext, ServerCore, ServerEvent, WorkerMessage};
+use crate::dispatch::testing::{JobCall, Recorder, TestCore, context, wire_request};
+use crate::dispatch::{
+    CancelToken, CoreMessage, DispatchContext, JobOutcome, JobTicket, ServerCore, ServerEvent,
+    WorkerMessage,
+};
 use crate::history::HistoryPlace;
 use crate::index::{IndexAccess, IndexHandle, IndexPlace};
 use crate::logging::Log;
@@ -68,6 +74,7 @@ pub(super) fn catalog() -> PrimitiveRegistry {
         SearchFindPrimitive::descriptor(),
         DocumentLinksPrimitive::descriptor(),
         DocumentBacklinksPrimitive::descriptor(),
+        IndexUpdatePrimitive::descriptor(),
     ] {
         catalog.register(descriptor.clone()).unwrap();
     }
@@ -122,6 +129,24 @@ fn outline_request(name: &str) -> DocumentOutlineRequest {
     DocumentOutlineRequest { path: path(name) }
 }
 
+/// Job that a test has asked for.
+pub(super) struct TestJob {
+    pub(super) job_id: JobId,
+    pub(super) cancel: CancelToken,
+    pub(super) calls: Recorder<JobCall>,
+    pub(super) reply: Recorder<Reply<Value>>,
+}
+
+impl TestJob {
+    /// Result of a job that has succeeded.
+    pub(super) fn result(outcome: JobOutcome) -> IndexJobResult {
+        match outcome {
+            JobOutcome::Succeeded(value) => codec::decode_value(&value).unwrap(),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 pub(super) struct Fixture {
     pub(super) directory: TempDir,
     pub(super) clock: Arc<ManualClock>,
@@ -131,6 +156,7 @@ pub(super) struct Fixture {
     pub(super) state: SharedState,
     pub(super) links: ServiceLinks,
     pub(super) events: Recorder<ServerEvent>,
+    ids: Arc<IdSource>,
     threads: Threads,
     lock: WorkspaceLock,
     /// Missing without an index thread.
@@ -162,9 +188,24 @@ impl Fixture {
         Self::start_index(directory, Host { watch, ..host }, IndexPlace::inspect)
     }
 
-    /// Starts with an index that is kept up to date.
+    /// Starts with an index that is kept up to date. Nothing but the scans reports changes.
     pub(super) fn start_indexed(directory: TempDir, host: Host) -> Self {
-        let watch = silent();
+        Self::start_followed(directory, host, silent())
+    }
+
+    /// Same where readers and the writer of the database exclude each other.
+    pub(super) fn start_exclusive(directory: TempDir, host: Host) -> Self {
+        let host = Host {
+            watch: silent(),
+            ..host
+        };
+        Self::start_index(directory, host, |place| {
+            IndexPlace::open(place.without_shared_memory())
+        })
+    }
+
+    /// Same with a watcher.
+    pub(super) fn start_followed(directory: TempDir, host: Host, watch: WatchHost) -> Self {
         Self::start_index(directory, Host { watch, ..host }, IndexPlace::open)
     }
 
@@ -203,11 +244,12 @@ impl Fixture {
         links.events.attach(Box::new(events.clone()));
         let place = HistoryPlace::new(&host, &opened.anchor, opened.workspace.id());
         let database = place.open().unwrap();
+        let ids = Arc::new(IdSource::default());
         let mut context = ServiceContext {
             mode: StartupMode::Full,
             history: Some((place, database)),
             index: Some(index),
-            ids: Arc::new(IdSource::default()),
+            ids: Arc::clone(&ids),
             lock: opened.server_file.lock_info(),
             host,
             workspace: opened.workspace,
@@ -254,6 +296,7 @@ impl Fixture {
             state,
             links,
             events,
+            ids,
             threads,
             lock,
             index: handle,
@@ -281,6 +324,107 @@ impl Fixture {
             let message = self.inbox.recv_timeout(Duration::from_secs(20)).unwrap();
             self.runtime.handle(message);
             self.runtime.advance();
+        }
+    }
+
+    /// Handles messages until the workspace rests and the index matches it, and lets the short
+    /// timers end meanwhile.
+    pub(super) fn rest(&mut self) {
+        self.rest_until(|fixture| {
+            let status = fixture.index.as_ref().unwrap().status();
+            fixture.state.borrow().is_idle()
+                && status.state == IndexState::Ready
+                && status.task.is_none()
+        });
+    }
+
+    /// Same for any state.
+    pub(super) fn rest_until(&mut self, is_reached: impl Fn(&Self) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(20);
+        self.runtime.advance();
+        while !is_reached(self) {
+            assert!(Instant::now() < limit, "the index does not rest");
+            if let Ok(message) = self.inbox.recv_timeout(Duration::from_millis(5)) {
+                self.handle(message);
+                continue;
+            }
+            let now = self.clock.instant();
+            let next = self.links.timers.next();
+            if let Some(at) = next.filter(|at| *at <= now + Duration::from_secs(1)) {
+                self.clock.advance(at.saturating_duration_since(now));
+                self.runtime.advance();
+            }
+        }
+    }
+
+    /// Asks for an update like a client does, and handles nothing.
+    pub(super) fn send_update(&self, paths: Option<&[&str]>) -> TestJob {
+        let paths = paths.map(|paths| paths.iter().map(|name| path(name)).collect());
+        let job = TestJob {
+            job_id: self.ids.next_job_id(),
+            cancel: CancelToken::default(),
+            calls: Recorder::default(),
+            reply: Recorder::default(),
+        };
+        let ticket = JobTicket {
+            job_id: job.job_id.clone(),
+            cancel: job.cancel.clone(),
+            sink: Arc::new(job.calls.clone()),
+        };
+        let context = DispatchContext {
+            deadline: self.clock.instant() + Duration::from_secs(30),
+            ..context("r-1", Some(ticket))
+        };
+        let request = wire_request::<IndexUpdatePrimitive>("r-1", IndexUpdateRequest { paths });
+        let sink = Box::new(job.reply.clone());
+        self.core.dispatch(request, context, sink).unwrap();
+        job
+    }
+
+    /// Same, and waits until it is accepted.
+    pub(super) fn begin_update(&mut self, paths: Option<&[&str]>) -> TestJob {
+        let job = self.send_update(paths);
+        let reply = self.wait_for(&job.reply);
+        let accepted = value::<IndexUpdatePrimitive>(&reply);
+        assert_eq!(accepted.job_id, job.job_id);
+        job
+    }
+
+    /// Handles messages until the job has ended, and returns its end and what came before.
+    pub(super) fn finish_job(&mut self, job: &TestJob) -> (JobOutcome, Vec<JobCall>) {
+        let mut calls = Vec::new();
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            calls.extend(job.calls.take());
+            if let Some(JobCall::Finish(outcome)) = calls.last().cloned() {
+                calls.pop();
+                return (outcome, calls);
+            }
+            assert!(
+                Instant::now() < limit,
+                "the job does not end: {:?}, next timer {:?} at {:?}, idle {}, scan {:?}, calls {calls:?}",
+                self.index.as_ref().unwrap().status(),
+                self.links.timers.next(),
+                self.clock.instant(),
+                self.state.borrow().is_idle(),
+                self.state.borrow().snapshot().progress,
+            );
+            if let Ok(message) = self.inbox.recv_timeout(Duration::from_millis(5)) {
+                self.handle(message);
+            }
+        }
+    }
+
+    /// Updates the index and returns the result. Waits for a task of the server.
+    pub(super) fn update(&mut self, paths: Option<&[&str]>) -> IndexJobResult {
+        loop {
+            let job = self.send_update(paths);
+            let reply = self.wait_for(&job.reply);
+            if let Err(code) = result::<IndexUpdatePrimitive>(&reply) {
+                assert_eq!(code, "index.busy");
+                continue;
+            }
+            return TestJob::result(self.finish_job(&job).0);
         }
     }
 
@@ -323,6 +467,13 @@ impl Fixture {
 
     /// Handles messages until no scan and no read is left, then ends the merge window.
     pub(super) fn settle(&mut self) {
+        self.drain();
+        self.clock.advance(WINDOW);
+        self.runtime.advance();
+    }
+
+    /// Same without the end of the window.
+    pub(super) fn drain(&mut self) {
         self.runtime.advance();
         while !self.state.borrow().is_idle() {
             if self
@@ -341,8 +492,6 @@ impl Fixture {
             }
             self.runtime.advance();
         }
-        self.clock.advance(WINDOW);
-        self.runtime.advance();
     }
 
     /// Handles messages until the state is as expected, without what is due afterwards.

@@ -24,6 +24,8 @@ mod session_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod update_tests;
+#[cfg(test)]
 mod view_tests;
 #[cfg(test)]
 mod watch_tests;

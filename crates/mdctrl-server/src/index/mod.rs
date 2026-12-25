@@ -1,10 +1,9 @@
 //! Full-text index in `index.db`, which can be built again at any time.
 //!
 //! One thread owns the connection that writes. Queries read published versions through
-//! [`IndexHandle`]. Incremental updates, manual tasks and the exchange of a database in use follow
-//! with SV-15 and SV-16.
+//! [`IndexHandle`]. Exchanging a database that is in use follows with SV-16.
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by SV-15"))]
+mod backlog;
 mod batch;
 mod extract;
 mod find;
@@ -12,6 +11,7 @@ mod find;
 mod find_tests;
 mod frontmatter;
 mod gate;
+mod job;
 mod links;
 #[cfg(test)]
 mod links_tests;
@@ -25,12 +25,14 @@ mod search;
 mod search_tests;
 mod service;
 mod snippet;
+mod target;
 mod task;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 mod text;
+mod update;
 mod writer;
 
 use std::sync::Arc;

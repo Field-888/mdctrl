@@ -1,4 +1,7 @@
-//! Index service: starts builds, reports what became of them, and `index.status`.
+//! Index service: `index.status`, `index.update`, and what the index thread has to follow.
+//!
+//! This side numbers the changes, sets the timers and registers builds and the tasks of clients.
+//! The thread does the work.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -7,35 +10,57 @@ use std::time::{Duration, Instant};
 
 use mdctrl_core::ErrorReport;
 use mdctrl_protocol::domain::index::{
-    IndexFailedEvent, IndexStatus, IndexStatusPrimitive, IndexTaskKind, IndexUpdatedEvent, topics,
+    IndexFailedEvent, IndexStatus, IndexStatusPrimitive, IndexTask, IndexTaskKind,
+    IndexUpdatePrimitive, IndexUpdatedEvent, topics,
 };
 use mdctrl_protocol::domain::workspace::ScanState;
-use mdctrl_protocol::{EventScope, JobId};
+use mdctrl_protocol::runtime::Accepted;
+use mdctrl_protocol::{DocumentPath, ErrorInfo, EventScope, IndexVersion, JobId};
 
 use super::IndexHandle;
+use super::backlog::Cut;
 use super::gate::Gate;
+use super::job::{Job, Task, index_failed};
 use super::open::IndexAccess;
+use super::target::{IndexTarget, target_of};
 use super::task::StatusBoard;
 use super::writer::{IndexMessage, IndexQueue, Worker};
 use crate::assembly::{ServiceContext, ServiceLinks, ServiceSpec};
-use crate::dispatch::{
-    CommandBody, QueryOutput, ServerError, WorkerMessage, internal, report_to_error_info,
-};
+use crate::dispatch::{CommandBody, JobTicket, QueryOutput, ServerError, WorkerMessage, internal};
 use crate::util::{Clock, IdSource};
-use crate::workspace::{Reconcile, ScanCompleted, SharedState};
+use crate::workspace::{Reconcile, SharedState, WorkspaceNews};
 
 const THREAD: &str = "mdctrl-index";
-/// Pauses after the first, second and later failures, in minutes.
-const PAUSES: [u64; 3] = [1, 5, 15];
+const MINUTE: Duration = Duration::from_secs(60);
+/// Pauses after the first, second and later failures to build a database.
+const BUILD_PAUSES: [Duration; 3] = [
+    MINUTE,
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+];
+/// Same for failures to update it.
+const UPDATE_PAUSES: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+];
+/// Changes are written when no other follows for this time.
+const QUIET: Duration = Duration::from_millis(200);
+/// Changes that never rest are written after this time.
+const LONGEST_WAIT: Duration = Duration::from_secs(1);
 
-/// What became of a build, reported by the index thread.
+/// What the index thread tells.
 pub(super) enum IndexReport {
-    /// Published already.
-    Built(Box<IndexStatus>),
+    /// Another version was published, or the last one turned out to be up to date.
+    Published(Box<IndexStatus>),
+    /// Work without a result. The status tells it already.
     Failed {
-        job_id: JobId,
-        reason: String,
+        job_id: Option<JobId>,
+        error: ErrorInfo,
+        is_build: bool,
     },
+    /// Contents were gone when they were needed. Their changes should follow.
+    Blocked,
     /// The database in use cannot be read any more.
     Damaged,
     /// The thread has ended because of a defect.
@@ -53,26 +78,43 @@ impl CommandBody for RetryBuild {
     const NAME: &'static str = "index.retry_build";
 }
 
+/// Timer: writes the changes that have arrived.
+struct StartUpdate;
+
+impl CommandBody for StartUpdate {
+    const NAME: &'static str = "index.start_update";
+}
+
+/// Timer: goes on after a failed update.
+struct RetryUpdate;
+
+impl CommandBody for RetryUpdate {
+    const NAME: &'static str = "index.retry_update";
+}
+
 /// The index as other services use it.
 pub(crate) struct IndexService {
     /// `None` in inspection.
     pub handle: Option<IndexHandle>,
     status: IndexStatus,
-    builder: Option<Builder>,
+    planner: Option<Planner>,
 }
 
-/// Decides when a database is built. Lives on the dispatcher thread.
-struct Builder {
+/// Decides when the thread has to do what. Lives on the dispatcher thread.
+struct Planner {
     state: SharedState,
     links: ServiceLinks,
     clock: Arc<dyn Clock>,
     ids: Arc<IdSource>,
     board: Arc<StatusBoard>,
     queue: IndexQueue,
-    /// Task that waits for the end of a scan.
-    waiting: Option<JobId>,
-    /// Failures since the start.
-    failures: usize,
+    /// Number of the last change or list.
+    last_number: u64,
+    /// When the first of the changes has arrived that wait for others.
+    waiting_since: Option<Instant>,
+    /// Failures since the last success.
+    failed_builds: usize,
+    failed_updates: usize,
 }
 
 /// Starts the thread. Without a database, the task that builds one is registered before this
@@ -89,7 +131,7 @@ pub(crate) fn start(
             return Ok(IndexService {
                 handle: None,
                 status: *status,
-                builder: None,
+                planner: None,
             });
         }
     };
@@ -102,16 +144,19 @@ pub(crate) fn start(
         log.warn("index.db is damaged and is built again");
         inbox.send(WorkerMessage::Command(Box::new(IndexReport::Damaged)));
     }));
-    let (worker, queue) = Worker::new(place, opened, Arc::clone(&gate), Arc::clone(&board));
-    let mut builder = Builder {
+    let ids = Arc::clone(&context.ids);
+    let (worker, queue) = Worker::new(place, opened, Arc::clone(&gate), Arc::clone(&board), ids);
+    let mut planner = Planner {
         state: Rc::clone(state),
         links: context.links.clone(),
         clock,
         ids: Arc::clone(&context.ids),
         board: Arc::clone(&board),
         queue,
-        waiting: None,
-        failures: 0,
+        last_number: 0,
+        waiting_since: None,
+        failed_builds: 0,
+        failed_updates: 0,
     };
     context
         .threads
@@ -119,12 +164,12 @@ pub(crate) fn start(
             worker.run(inbox);
         })?;
     if is_missing {
-        builder.begin();
+        planner.build();
     }
     Ok(IndexService {
         status: board.status(),
         handle: Some(IndexHandle { gate, board }),
-        builder: Some(builder),
+        planner: Some(planner),
     })
 }
 
@@ -133,77 +178,223 @@ pub(crate) fn service(index: IndexService) -> ServiceSpec {
     let IndexService {
         handle,
         status,
-        builder,
+        planner,
     } = index;
-    ServiceSpec::new("index", move |scope| {
+    let is_full = planner.is_some();
+    let spec = ServiceSpec::new("index", move |scope| {
         scope.query::<IndexStatusPrimitive>(move |_| {
             let current = handle.as_ref().map(IndexHandle::status);
             Ok(QueryOutput::Ready(
                 current.unwrap_or_else(|| status.clone()).into(),
             ))
         })?;
-        let Some(builder) = builder else {
+        let Some(planner) = planner else {
             return Ok(());
         };
-        let builder = Rc::new(RefCell::new(builder));
-        let shared = Rc::clone(&builder);
+        let planner = Rc::new(RefCell::new(planner));
+        let shared = Rc::clone(&planner);
+        scope.job::<IndexUpdatePrimitive>(move |request| {
+            let paths = request.payload.paths;
+            shared.borrow_mut().update(paths, request.ticket)
+        })?;
+        let shared = Rc::clone(&planner);
         scope.command(move |report: IndexReport| {
             shared.borrow_mut().on_report(report);
             Ok(())
         })?;
-        let shared = Rc::clone(&builder);
+        let shared = Rc::clone(&planner);
         scope.command(move |_: RetryBuild| {
-            shared.borrow_mut().begin();
+            shared.borrow_mut().retry_build();
             Ok(())
         })?;
-        scope.event(ScanCompleted::TOPIC, move |_: &ScanCompleted| {
-            builder.borrow_mut().on_scan_completed();
+        let shared = Rc::clone(&planner);
+        scope.command(move |_: StartUpdate| {
+            shared.borrow_mut().start_update();
+            Ok(())
+        })?;
+        let shared = Rc::clone(&planner);
+        scope.command(move |_: RetryUpdate| {
+            shared.borrow().send(IndexMessage::Start { is_retry: true });
+            Ok(())
+        })?;
+        scope.event(WorkspaceNews::TOPIC, move |news: &WorkspaceNews| {
+            planner.borrow_mut().on_news(news);
         })
     })
-    .query::<IndexStatusPrimitive>()
+    .query::<IndexStatusPrimitive>();
+    if is_full {
+        spec.job::<IndexUpdatePrimitive>()
+    } else {
+        spec
+    }
 }
 
-impl Builder {
-    /// Registers a task and starts it as soon as the documents are known.
-    fn begin(&mut self) {
-        let job_id = self.ids.next_job_id();
-        self.board.begin(IndexTaskKind::Building, job_id.clone());
-        self.build(job_id);
+impl Planner {
+    /// Sends a message that belongs to no client. When the thread has ended, that was reported.
+    fn send(&self, message: IndexMessage) {
+        let _ = self.queue.send(message);
     }
 
-    /// Starts a registered task as soon as the documents are known.
-    fn build(&mut self, job_id: JobId) {
-        let scan = self.state.borrow().snapshot().progress.state;
-        self.waiting = Some(job_id);
-        match scan {
-            // The first one is running.
-            ScanState::Scanning => {}
-            ScanState::Error => self.links.follow_ups.push(Reconcile),
-            ScanState::Ready | ScanState::Incomplete => self.on_scan_completed(),
+    fn next_number(&mut self) -> u64 {
+        self.last_number += 1;
+        self.last_number
+    }
+
+    /// Follows the changes of the workspace. A list comes last, because it contains the others.
+    fn on_news(&mut self, news: &WorkspaceNews) {
+        for path in news.published() {
+            let target = self.target(path);
+            let number = self.next_number();
+            // Nobody sees an index that claims to be up to date after this.
+            self.board.announce(number);
+            self.send(IndexMessage::Changed {
+                number,
+                path: path.clone(),
+                target,
+            });
+        }
+        if !news.files().is_empty() {
+            self.send(IndexMessage::Files(news.files().clone()));
+        }
+        if let Some(weights) = news.weights() {
+            self.send(IndexMessage::Weights(weights.clone()));
+        }
+        if !news.published().is_empty() || !news.files().is_empty() {
+            self.plan_update();
+        }
+        if news.has_scanned() {
+            let message = match self.cut() {
+                Some(cut) => IndexMessage::Reconcile(cut),
+                None => IndexMessage::ScanFailed,
+            };
+            self.send(message);
         }
     }
 
-    fn on_scan_completed(&mut self) {
-        let Some(job_id) = self.waiting.take() else {
-            return;
+    fn target(&self, path: &DocumentPath) -> IndexTarget {
+        let state = self.state.borrow();
+        let published = state.document(path);
+        published.map_or(IndexTarget::Removed, |published| {
+            target_of(published, &state.snapshot().progress)
+        })
+    }
+
+    /// Merges changes that follow each other.
+    fn plan_update(&mut self) {
+        let now = self.clock.instant();
+        let first = *self.waiting_since.get_or_insert(now);
+        let at = (now + QUIET).min(first + LONGEST_WAIT);
+        self.links.timers.set(at, StartUpdate);
+    }
+
+    fn start_update(&mut self) {
+        self.waiting_since = None;
+        self.send(IndexMessage::Start { is_retry: false });
+    }
+
+    /// The documents at this moment. `None` as long as they are not known, and then the thread waits
+    /// for the end of a scan.
+    fn cut(&mut self) -> Option<Cut> {
+        let (snapshot, workspace) = {
+            let state = self.state.borrow();
+            (state.snapshot(), Arc::clone(state.workspace()))
         };
-        let snapshot = self.state.borrow().snapshot();
-        if snapshot.progress.state == ScanState::Error {
-            // Without the documents, an empty index would claim that there are none.
-            return self.fail(Some(job_id), "the documents could not be listed", true);
-        }
-        let workspace = Arc::clone(self.state.borrow().workspace());
-        self.queue.send(IndexMessage::Build {
-            job_id,
+        let is_known = match snapshot.progress.state {
+            ScanState::Ready | ScanState::Incomplete => true,
+            ScanState::Scanning | ScanState::Error => false,
+        };
+        is_known.then(|| Cut {
+            through: self.next_number(),
             snapshot,
             workspace,
-        });
+        })
     }
+
+    /// Same for a task, which needs another scan if the last one has failed.
+    fn cut_for_task(&mut self) -> Option<Cut> {
+        let cut = self.cut();
+        let scan = self.state.borrow().snapshot().progress.state;
+        if scan == ScanState::Error {
+            self.links.follow_ups.push(Reconcile);
+        }
+        cut
+    }
+
+    // Tasks.
+
+    /// Builds a database without a request, unless another task is running, which is returned.
+    fn build(&mut self) -> Option<IndexTask> {
+        let kind = IndexTaskKind::Building;
+        let job_id = self.ids.next_job_id();
+        let running = self.board.begin(kind, &job_id).err();
+        if running.is_none() {
+            self.send_build(job_id);
+        }
+        running
+    }
+
+    fn send_build(&mut self, job_id: JobId) {
+        let cut = self.cut_for_task();
+        self.send(IndexMessage::Task(Box::new(Task {
+            job_id,
+            kind: IndexTaskKind::Building,
+            job: None,
+            paths: None,
+            cut,
+        })));
+    }
+
+    fn retry_build(&mut self) {
+        let is_missing = self.board.status().index_version == IndexVersion(0);
+        if is_missing && self.build().is_some() {
+            // A client builds it, and may still change its mind.
+            self.links
+                .timers
+                .set(self.clock.instant() + MINUTE, RetryBuild);
+        }
+    }
+
+    /// Starts the task of a client.
+    fn update(
+        &mut self,
+        paths: Option<Vec<DocumentPath>>,
+        ticket: JobTicket,
+    ) -> Result<Accepted, ErrorReport> {
+        let job_id = ticket.job_id.clone();
+        let kind = self.board.begin_update(&job_id).map_err(|running| {
+            ErrorReport::new(ServerError::IndexBusy {
+                kind: running.kind,
+                job_id: running.job_id,
+            })
+        })?;
+        let task = Task {
+            job_id: job_id.clone(),
+            kind,
+            job: Some(Job::new(ticket)),
+            paths: paths.map(|paths| paths.into_iter().collect()),
+            cut: self.cut_for_task(),
+        };
+        if let Err(message) = self.queue.send(IndexMessage::Task(Box::new(task))) {
+            self.board.end(&job_id);
+            if let IndexMessage::Task(task) = message
+                && let Some(job) = task.job
+            {
+                job.reject();
+            }
+            return Err(ErrorReport::new(ServerError::IndexFailed {
+                reason: "the index thread has ended".to_owned(),
+            }));
+        }
+        Ok(Accepted { job_id })
+    }
+
+    // Reports.
 
     fn on_report(&mut self, report: IndexReport) {
         match report {
-            IndexReport::Built(status) => {
-                self.failures = 0;
+            IndexReport::Published(status) => {
+                self.failed_builds = 0;
+                self.failed_updates = 0;
                 let event = IndexUpdatedEvent {
                     index_version: status.index_version,
                     state: status.state,
@@ -213,36 +404,56 @@ impl Builder {
                 let events = &self.links.events;
                 events.publish(topics::UPDATED, EventScope::Workspace, &event);
             }
-            IndexReport::Failed { job_id, reason } => self.fail(Some(job_id), &reason, true),
+            IndexReport::Failed {
+                job_id,
+                error,
+                is_build,
+            } => {
+                if is_build {
+                    let pause = pause(&BUILD_PAUSES, &mut self.failed_builds);
+                    self.links
+                        .timers
+                        .set(self.clock.instant() + pause, RetryBuild);
+                } else {
+                    self.plan_retry();
+                }
+                self.publish_failure(job_id, error);
+            }
+            IndexReport::Blocked => self.plan_retry(),
             IndexReport::Damaged => {
                 let job_id = self.ids.next_job_id();
                 // Nobody sees a missing index without a task.
-                self.board.lose(Some(job_id.clone()));
-                self.queue.send(IndexMessage::Discard);
-                self.build(job_id);
+                self.board.lose(Some(&job_id));
+                self.send(IndexMessage::Discard);
+                self.send_build(job_id);
             }
             IndexReport::Panicked => {
-                let task = self.board.status().task;
+                let job_id = self.board.status().task.map(|task| task.job_id);
+                let error = index_failed("the index thread ended unexpectedly");
                 self.board.lose(None);
-                let job_id = task.map(|task| task.job_id);
-                self.fail(job_id, "the index thread ended unexpectedly", false);
+                self.board.fail(None, error.clone());
+                self.publish_failure(job_id, error);
             }
         }
     }
 
-    fn fail(&mut self, job_id: Option<JobId>, reason: &str, can_retry: bool) {
-        let error = report_to_error_info(ErrorReport::new(ServerError::IndexFailed {
-            reason: reason.to_owned(),
-        }));
-        self.board.fail(error.clone());
-        if can_retry {
-            let pause = PAUSES[self.failures.min(PAUSES.len() - 1)];
-            self.failures += 1;
-            let at: Instant = self.clock.instant() + Duration::from_secs(pause * 60);
-            self.links.timers.set(at, RetryBuild);
-        }
+    fn plan_retry(&mut self) {
+        let pause = pause(&UPDATE_PAUSES, &mut self.failed_updates);
+        self.links
+            .timers
+            .set(self.clock.instant() + pause, RetryUpdate);
+    }
+
+    fn publish_failure(&self, job_id: Option<JobId>, error: ErrorInfo) {
         let event = IndexFailedEvent { job_id, error };
         let events = &self.links.events;
         events.publish(topics::FAILED, EventScope::Workspace, &event);
     }
+}
+
+/// Pause after another failure.
+fn pause(pauses: &[Duration; 3], failures: &mut usize) -> Duration {
+    let pause = pauses[(*failures).min(pauses.len() - 1)];
+    *failures += 1;
+    pause
 }

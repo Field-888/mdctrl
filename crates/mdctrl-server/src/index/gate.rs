@@ -29,6 +29,8 @@ struct Inner {
     paths: Option<Arc<PathTable>>,
     /// Number of databases so far.
     generation: u64,
+    /// Readers have to wait, because the writer needs the file for itself.
+    is_held: bool,
 }
 
 pub(super) struct Gate {
@@ -44,6 +46,16 @@ struct Reader<'a> {
     connection: Option<Connection>,
     paths: Arc<PathTable>,
     generation: u64,
+}
+
+/// Time in which nobody reads.
+pub(super) struct Held<'a>(&'a Gate);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.inner().is_held = false;
+        self.0.changed.notify_all();
+    }
 }
 
 impl Drop for Reader<'_> {
@@ -104,11 +116,27 @@ impl Gate {
         self.changed.notify_all();
     }
 
-    /// Replaces the table of paths after a transaction was committed.
-    #[cfg(test)]
+    /// Replaces the table of paths after a transaction was committed. A database that turned out to
+    /// be damaged stays closed.
     pub(super) fn publish(&self, paths: Arc<PathTable>) {
-        self.inner().paths = Some(paths);
+        let mut inner = self.inner();
+        if inner.paths.is_some() {
+            inner.paths = Some(paths);
+        }
+        drop(inner);
         self.changed.notify_all();
+    }
+
+    /// Keeps readers out until the result is dropped, and waits for those that are reading, at most
+    /// for `limit`. Without a write-ahead log, readers and the writer exclude each other.
+    pub(super) fn hold(&self, limit: Duration) -> Held<'_> {
+        let mut inner = self.inner();
+        inner.is_held = true;
+        let waited = self
+            .changed
+            .wait_timeout_while(inner, limit, |inner| inner.readers > 0);
+        drop(waited);
+        Held(self)
     }
 
     /// Lets nobody in any more and waits for the readers, at most for `limit`.
@@ -208,6 +236,9 @@ impl Gate {
 
     /// Takes a free connection and the table that was published last.
     fn take(&self, inner: &mut Inner) -> Option<Reader<'_>> {
+        if inner.is_held {
+            return None;
+        }
         let paths = inner.paths.clone()?;
         let connection = inner.idle.pop()?;
         inner.readers += 1;

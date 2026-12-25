@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-14、SV-17 已实现。索引的批次写入尚无调用方。下一项是 SV-15，实现增量更新与索引任务 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-15、SV-17 已实现。下一项是 SV-16，实现重建与切换 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -45,14 +45,14 @@
 | SC-11 | `server/src/workspace/service.rs` | 实现，包括配置重载失败的说明，以及 `history.lagged` 与 `index.pinyin_unsupported` 警告 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
 | SC-12 | `server/src/document/`，监听与对账在 `server/src/workspace/` | 实现 | 同上，`server/src/assembly/watch_tests.rs` |
 | SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。目标的模型不在缓存、索引也没有同一内容时，跨文档锚点不核验 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
-| SC-14 | DTO 与描述符在 `protocol/src/domain/`，服务在 `server/src/document/`，链接图在 `server/src/index/links.rs` | 实现。索引建成后的变化要等 SV-15 才会反映到出链与反链 | 协议往返测试，`server/src/assembly/workspace_tests.rs`、`link_tests.rs`、`server/src/index/links_tests.rs` |
+| SC-14 | DTO 与描述符在 `protocol/src/domain/`，服务在 `server/src/document/`，链接图在 `server/src/index/links.rs` | 实现 | 协议往返测试，`server/src/assembly/workspace_tests.rs`、`link_tests.rs`、`update_tests.rs`、`server/src/index/links_tests.rs` |
 | SC-15 | `server/src/index/` 的 `search.rs`、`query.rs`、`snippet.rs`、`find.rs` | 实现 | `server/src/index/search_tests.rs`、`find_tests.rs`、`server/src/assembly/search_tests.rs` |
-| SC-16 | `server/src/index/` | 部分，首次建库、失败重试与 `index.status` 已实现，增量与手动任务见 SV-15、SV-16 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`session_tests.rs` |
+| SC-16 | `server/src/index/` | 部分，首次建库、增量、`index.update` 与 `index.status` 已实现，`index.rebuild` 见 SV-16 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`update_tests.rs`、`session_tests.rs` |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 签名，退出码未实现 | `cli/src/app.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
 | SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，已由会话调用 | 同上，`server/src/assembly/tests.rs` |
 | SX-03 | `server/src/assembly/catalog.rs`、`route.rs` | 实现 | `server/src/assembly/catalog.rs`、`tests.rs` |
-| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现。Job 的运行、进度与终态由 SV-15 接入 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
+| SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现，Job 的运行、进度、取消与终态已由 `index.update` 使用 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
 
 `Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，只用脚本化会话测试过。
 
@@ -72,12 +72,7 @@
 | `tui/src/app.rs` | 除中断外返回 `TuiError::Terminal` | clients 5 |
 | `cli/src/lib.rs` | 五个命令按未知参数处理，退出码为 1 | clients 4、8 |
 
-SV-15 接入增量时，除更新本身外还要补上以下几项，并各加一个用例：
-
-- **抽取规则变化后的旧库**：打开时只把旧行标为过期，内容不重新抽取。没有链接数据的旧 `index.db` 能正常打开，但出链与反链为空，直到全部文档重新抽取。用例从 `EXTRACT_VERSION` 较小的库启动，核对追平后的出链与反链。
-- **资源复查**：建库时短暂无法读取的图片或附件按不存在处理，链接记为 `Unresolved`。对账时要[全部复查一次](design/server/search-links.md#52-写入与重解析)，用例核对目录恢复后链接变回 `Resource`。
-- **非文档文件的提示**：`server/src/workspace/watch.rs` 归类时丢弃图片、附件等文件的变化。SV-15 需要把它们传给索引，复查指向这些文件的链接。
-- **`index.weights.*` 的热加载**：配置重载已经更新 `ConfigStore` 并发布事件，但没有通知索引，新权重要到重新建库才生效。`index.tokenizer` 同理，由 SV-16 接入。
+`index.tokenizer` 的热加载尚未接入：配置重载已经更新 `ConfigStore` 并发布事件，但没有通知索引，由 SV-16 接入。
 
 接通后会用到、目前没有生产调用方的内部项带有 `expect(dead_code)`，并注明任务。接通后编译器会提示这些标注已多余，此时删除。`policy` 的 `SessionContext` 使用 `allow`，需要手动删除。
 
@@ -93,7 +88,7 @@ SV-15 接入增量时，除更新本身外还要补上以下几项，并各加�
 - clients 5：`TerminalIo` 目前只有进入、恢复与尺寸，输入与绘制方法随终端依赖一起加入。`ThemeName` 暂为 `Light` 与 `Dark`。
 - clients 4：server 不导出 `ErrorReport`，CLI 不能在函数签名中写出它，须在 `map_err` 中直接调用 `report_to_error_info`。
 
-embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联调，包括 E-04、E-12、E-14 与 A-15 的 server 部分。索引任务的 Job 事件、CLI 与终端界面尚未与真实 server 联调。
+embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联调，包括 E-04、E-12、E-14 与 A-15 的 server 部分。`index.update` 的 Job 事件、取消与溢出后的重新同步也已联调，包括 E-03、E-13 的更新部分与 E-15 乙。CLI 与终端界面尚未与真实 server 联调。
 
 ## 5 依赖
 

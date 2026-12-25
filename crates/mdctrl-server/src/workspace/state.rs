@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mdctrl_core::workspace::IndexWeights;
 use mdctrl_core::{
     BusEvent, ConfigLayerKind, DocumentState, ErrorReport, EventTopic, ObservationSource,
 };
@@ -108,16 +109,53 @@ impl CommandBody for Demand {
     const NAME: &'static str = "workspace.demand";
 }
 
-/// Bus event: a scan has ended, and every document that it has met was published.
-pub(crate) struct ScanCompleted(EventTopic);
-
-impl ScanCompleted {
-    pub(crate) const TOPIC: &'static str = "workspace.scan_completed";
+/// What the index has to know about a change of the state.
+#[derive(Default)]
+struct Findings {
+    /// Documents whose published state was replaced or removed.
+    published: BTreeSet<DocumentPath>,
+    /// Other files that may have appeared or disappeared, at or below these paths.
+    files: BTreeSet<DocumentPath>,
+    /// Set when the configuration has other ones.
+    weights: Option<IndexWeights>,
+    /// A scan has ended, and every document that it has met was published.
+    has_scanned: bool,
 }
 
-impl BusEvent for ScanCompleted {
+/// Bus event: the state has changed in a way that concerns the index.
+pub(crate) struct WorkspaceNews {
+    findings: Findings,
+    topic: EventTopic,
+}
+
+impl WorkspaceNews {
+    pub(crate) const TOPIC: &'static str = "workspace.news";
+
+    /// Documents whose published state was replaced or removed.
+    pub(crate) fn published(&self) -> &BTreeSet<DocumentPath> {
+        &self.findings.published
+    }
+
+    /// Files that may have appeared or disappeared, at or below these paths. Documents are not
+    /// among them.
+    pub(crate) fn files(&self) -> &BTreeSet<DocumentPath> {
+        &self.findings.files
+    }
+
+    /// Present when the configuration has other ones.
+    pub(crate) fn weights(&self) -> Option<&IndexWeights> {
+        self.findings.weights.as_ref()
+    }
+
+    /// A scan has ended, and every document that it has met was published.
+    pub(crate) fn has_scanned(&self) -> bool {
+        self.findings.has_scanned
+    }
+}
+
+impl BusEvent for WorkspaceNews {
     fn topic(&self) -> EventTopic {
-        self.0.clone()
+        self.topic.clone()
     }
 }
 
@@ -302,10 +340,10 @@ pub(crate) struct WorkspaceState {
     busy: BTreeMap<DocumentPath, Instant>,
     pipeline: Pipeline,
     changed: Vec<DocumentChanged>,
-    /// A scan has ended since the last look.
-    has_completed: bool,
-    /// Topic of [`ScanCompleted`].
-    completed_topic: EventTopic,
+    /// Collected since the last look.
+    findings: Findings,
+    /// Topic of [`WorkspaceNews`].
+    news_topic: EventTopic,
     active: Option<ActiveScan>,
     /// Another scan that starts when the active one has ended.
     is_requested: bool,
@@ -394,8 +432,8 @@ impl WorkspaceState {
             busy: BTreeMap::new(),
             pipeline,
             changed: Vec::new(),
-            has_completed: false,
-            completed_topic: EventTopic::new(ScanCompleted::TOPIC).map_err(ErrorReport::new)?,
+            findings: Findings::default(),
+            news_topic: EventTopic::new(WorkspaceNews::TOPIC).map_err(ErrorReport::new)?,
             active: None,
             is_requested: false,
             last_scan_id: 0,
@@ -436,10 +474,17 @@ impl WorkspaceState {
         std::mem::take(&mut self.changed)
     }
 
-    /// Tells once that a scan has ended.
-    pub(super) fn take_completed(&mut self) -> Option<ScanCompleted> {
-        let has_completed = std::mem::take(&mut self.has_completed);
-        has_completed.then(|| ScanCompleted(self.completed_topic.clone()))
+    /// What concerns the index since the last look.
+    pub(super) fn take_news(&mut self) -> Option<WorkspaceNews> {
+        let findings = std::mem::take(&mut self.findings);
+        let is_empty = findings.published.is_empty()
+            && findings.files.is_empty()
+            && findings.weights.is_none()
+            && !findings.has_scanned;
+        (!is_empty).then(|| WorkspaceNews {
+            findings,
+            topic: self.news_topic.clone(),
+        })
     }
 
     /// Scan summary for `workspace.status`.
@@ -499,7 +544,10 @@ impl WorkspaceState {
     }
 
     /// Follows the hints of the watcher.
-    pub(super) fn on_hints(&mut self, hints: WatchHints) {
+    pub(super) fn on_hints(&mut self, mut hints: WatchHints) {
+        self.findings.files.append(&mut hints.files);
+        // It may have been a file or a directory with files.
+        self.findings.files.extend(hints.gone.iter().cloned());
         let pipeline = &self.pipeline;
         let is_scanning = self.active.is_some();
         if self
@@ -570,6 +618,9 @@ impl WorkspaceState {
             };
             let events = &self.links.events;
             events.publish(topics::CONFIG_CHANGED, EventScope::Workspace, &event);
+        }
+        if old.index.weights != new.index.weights {
+            self.findings.weights = Some(new.index.weights.clone());
         }
         if old.logging != new.logging {
             self.log.reload(&new.logging);
@@ -1075,6 +1126,7 @@ impl WorkspaceState {
     fn attend(&mut self) {
         let news = self.pipeline.take_news();
         self.changed.extend(news.changed);
+        self.findings.published.extend(news.published);
         if let Some(scan) = &mut self.active {
             for path in &news.settled {
                 scan.awaited.remove(path);
@@ -1113,7 +1165,7 @@ impl WorkspaceState {
             }
             self.log_scan(state, scan.started);
             self.has_scanned = true;
-            self.has_completed = true;
+            self.findings.has_scanned = true;
             self.refresh_listing();
             self.refresh.end_scan();
             if std::mem::take(&mut self.is_requested) {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use mdctrl_protocol::DocumentPath;
+use mdctrl_protocol::{CoverageReason, DocumentPath};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::extract::ExtractedDocument;
@@ -13,8 +13,11 @@ use super::rows::{self, Content};
 pub(super) enum Change {
     /// It has this content now.
     Write(Box<Content>),
-    /// It exists, but its present content is not known. The old one stays and is out of date.
-    Keep,
+    /// It still has the content that is indexed.
+    Refresh,
+    /// It exists, but its present content is not known for this reason. The old one stays and is
+    /// out of date.
+    Keep(CoverageReason),
     Remove,
 }
 
@@ -40,6 +43,10 @@ pub(super) fn apply(
     let mut written = Vec::new();
     // The links wait until every document is written, so documents can refer to each other.
     for (path, change) in changes {
+        match change {
+            Change::Keep(reason) => rows::set_gap(connection, path, *reason, now)?,
+            _ => rows::remove_gap(connection, path)?,
+        }
         let is_concerned = match (change, read(connection, path)?) {
             (Change::Write(content), None) => {
                 written.push(rows::insert_document(connection, path, Some(content), now)?);
@@ -50,15 +57,19 @@ pub(super) fn apply(
                 written.push(before.id);
                 before.anchors != Some(anchors(&content.texts))
             }
-            (Change::Keep, None) => {
+            (Change::Refresh, Some(before)) => {
+                rows::mark(connection, before.id, false)?;
+                false
+            }
+            (Change::Keep(_), None) => {
                 rows::insert_document(connection, path, None, now)?;
                 true
             }
-            (Change::Keep, Some(before)) => {
-                rows::mark_stale(connection, before.id)?;
+            (Change::Keep(_), Some(before)) => {
+                rows::mark(connection, before.id, true)?;
                 false
             }
-            (Change::Remove, None) => false,
+            (Change::Refresh | Change::Remove, None) => false,
             (Change::Remove, Some(before)) => {
                 rows::remove_document(connection, before.id)?;
                 true

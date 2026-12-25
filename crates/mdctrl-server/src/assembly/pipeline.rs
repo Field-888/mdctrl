@@ -54,6 +54,9 @@ impl BusEvent for DocumentChanged {
 #[derive(Default)]
 pub(crate) struct News {
     pub changed: Vec<DocumentChanged>,
+    /// Documents whose entry in the catalog was replaced or removed, also without a change that
+    /// clients have to know.
+    pub published: BTreeSet<DocumentPath>,
     /// Documents that were published, or that turned out not to exist.
     pub settled: Vec<DocumentPath>,
     /// Documents that a request needs from the disk.
@@ -409,6 +412,7 @@ impl Pipeline {
         self.unrecorded.remove(path);
         self.update(path, |slot, _, _| slot.abandon(true));
         self.catalog.remove(path);
+        self.news.published.insert(path.clone());
         self.settle_without_document(path, found);
     }
 
@@ -630,6 +634,7 @@ impl Pipeline {
             let base = self.catalog.get(path).map(Arc::as_ref);
             let reason = document.reason(base, recorded);
             let published = self.catalog.publish(document);
+            self.news.published.insert(path.clone());
             if let Some(reason) = reason {
                 self.news.changed.push(DocumentChanged {
                     published,

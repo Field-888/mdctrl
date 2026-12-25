@@ -196,6 +196,8 @@ pub(super) struct WatchHints {
     pub documents: BTreeSet<DocumentPath>,
     /// Paths where nothing is now. Documents may have been below them.
     pub gone: BTreeSet<DocumentPath>,
+    /// Files that are no documents.
+    pub files: BTreeSet<DocumentPath>,
     /// Directories or rules have changed.
     pub must_scan: bool,
     /// A configuration file has changed.
@@ -544,7 +546,9 @@ enum Look {
     Scan,
     Reload,
     ReloadAndScan,
-    /// Nothing that matters. SV-15 also passes on other files, because links lead to them.
+    /// Another file, which links can lead to.
+    File(DocumentPath),
+    /// Nothing that matters.
     Nothing,
 }
 
@@ -594,6 +598,9 @@ impl Shared {
                 }
                 Look::Gone(path) => {
                     hints.gone.insert(path);
+                }
+                Look::File(path) => {
+                    hints.files.insert(path);
                 }
                 Look::Scan => hints.must_scan = true,
                 Look::Reload => hints.must_reload = true,
@@ -657,7 +664,7 @@ fn look_at(workspace: &WorkspaceHandle, path: &Path, was_watched: bool) -> Look 
         // It may have been a directory.
         return Look::Gone(document);
     }
-    Look::Nothing
+    Look::File(document)
 }
 
 #[cfg(test)]
@@ -830,11 +837,11 @@ mod tests {
             ("a.md", Look::Document(document("a.md"))),
             ("gone.md", Look::Document(document("gone.md"))),
             ("sub/b.md", Look::Document(document("sub/b.md"))),
-            ("notes.txt", Look::Nothing),
+            ("notes.txt", Look::File(document("notes.txt"))),
             ("gone", Look::Gone(document("gone"))),
             ("sub", Look::Scan),
             ("out", Look::Nothing),
-            ("out/c.md", Look::Nothing),
+            ("out/c.md", Look::File(document("out/c.md"))),
             ("", Look::Scan),
             ("mdctrl.toml", Look::Reload),
             (".mdctrl/config/local.toml", Look::Reload),

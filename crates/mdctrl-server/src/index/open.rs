@@ -42,6 +42,18 @@ pub(crate) enum IndexStep {
     Create,
     /// Before one document is written.
     Write,
+    /// Before the messages are followed that have arrived during the work.
+    Follow,
+    /// Before the files are looked up that links lead to.
+    Links,
+    /// Before the texts are taken out of a changed document.
+    Extract,
+    /// Before a transaction with changes is committed.
+    Commit,
+    /// The transaction is committed, and nobody was told yet.
+    Committed,
+    /// The paths of the new version are published, and its state is not.
+    Published,
     Verify,
     /// Before the first file is changed that has its final name.
     Install,
@@ -114,6 +126,15 @@ fn extract_key() -> String {
 }
 
 impl IndexPlace {
+    /// As on a file system of another computer.
+    #[cfg(test)]
+    pub(crate) fn without_shared_memory(self) -> Self {
+        Self {
+            has_shared_memory: false,
+            ..self
+        }
+    }
+
     pub(crate) fn new(host: &Host, anchor: &Anchor, config: &IndexConfig) -> Self {
         Self {
             fs: Arc::clone(&host.fs),
@@ -161,7 +182,7 @@ impl IndexPlace {
         });
         let board = StatusBoard::new(Arc::clone(&self.clock), found.ok().flatten());
         if let Some(failure) = failure {
-            board.fail(failure);
+            board.fail(None, failure);
         }
         IndexAccess::Inspect(Box::new(board.status()))
     }
@@ -396,7 +417,7 @@ pub(super) fn is_intact(connection: &Connection) -> rusqlite::Result<bool> {
 }
 
 /// Reads what clients see of a checked database.
-fn published(connection: &Connection) -> Result<Published, Unusable> {
+pub(super) fn published(connection: &Connection) -> Result<Published, Unusable> {
     let version = read_meta(connection, meta::INDEX_VERSION)?;
     let version = version.and_then(|text| text.parse().ok());
     let version = version.filter(|version| *version > 0);

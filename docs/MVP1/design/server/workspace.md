@@ -209,7 +209,7 @@ server 把所有分区原样交给 core，包括空表。未知分区与未知�
 | --- | --- |
 | `workspace.*`、`index.include_ignored` | 换用新的扫描规则，取消进行中的扫描并重新开始。正在读取的文档按新规则重读，旧结果丢弃 |
 | `history.series.*` | 从下一次观察起使用新边界 |
-| `index.weights.*` | 索引发布新的排序版本，由 SV-15 接入 |
+| `index.weights.*` | 索引[发布新的排序版本](index.md#7-配置变化) |
 | `index.tokenizer` | 索引调度重建，由 SV-16 接入 |
 | `index.pinyin` | 只更新提示，不重建 |
 | `logging.*` | 日志线程重新加载 |
@@ -374,7 +374,7 @@ flowchart LR
   B --> R["受控读取"]
   D -->|"目录、忽略规则、嵌套根标记"| F["完整对账"]
   D -->|"配置文件"| C["重新加载配置"]
-  D -->|"其他文件增删，SV-15 接入"| L["通知索引复查资源链接"]
+  D -->|"其他文件增删"| L["通知索引复查资源链接"]
   W -->|"溢出或错误"| F
 ```
 
@@ -384,6 +384,8 @@ pub(super) struct WatchHints {
     pub documents: BTreeSet<DocumentPath>,
     /// Paths where nothing is now. Documents may have been below them.
     pub gone: BTreeSet<DocumentPath>,
+    /// Files that are no documents. Links may lead to them.
+    pub files: BTreeSet<DocumentPath>,
     /// Directories or rules have changed.
     pub must_scan: bool,
     /// A configuration file has changed.
@@ -395,7 +397,7 @@ pub(super) struct WatchHints {
 }
 ```
 
-系统回调只把路径放进有上限的集合，从不等待。归类需要查看文件属性与忽略规则，在监听线程上完成。只读访问产生的事件直接忽略，否则 server 自己的读取也会引起提示。`gone` 中的路径只有在其下有已知文档时才引起对账。
+系统回调只把路径放进有上限的集合，从不等待。归类需要查看文件属性与忽略规则，在监听线程上完成。只读访问产生的事件直接忽略，否则 server 自己的读取也会引起提示。`gone` 中的路径只有在其下有已知文档时才引起对账。`files` 与 `gone` 都交给索引，由它复查指向这些路径的链接，不读取文件内容。
 
 提示只说明“这里可能变了”，不携带结论。事件种类、顺序和改名配对都不作为依据，实际变化以重新读取或枚举为准：
 

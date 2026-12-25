@@ -55,7 +55,6 @@ impl ServiceSpec {
     }
 
     /// Adds the route of an `Execution::Job` primitive.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-15"))]
     pub(crate) fn job<P: Primitive + 'static>(mut self) -> Self {
         let route = Box::new(JobRoute::<P>::new());
         self.routes.push((P::descriptor().id.clone(), route));
@@ -88,7 +87,6 @@ impl RegistrationScope<'_, '_> {
     }
 
     /// Handles a job primitive. The handler queues the work and returns at once.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-15"))]
     pub(crate) fn job<P: Primitive + 'static>(
         &mut self,
         mut handler: impl FnMut(ProtocolJob<P>) -> Result<P::Reply, ErrorReport> + 'static,

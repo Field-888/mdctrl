@@ -123,7 +123,7 @@ pub(crate) enum JobOutcome {
 | `document.changed` | `document(path)` | 新观察发布后 | 本次启动中首次出现、且内容与历史记录一致的文档不发布，见[发布规则](document-model.md#43-是否发布-documentchanged) |
 | `workspace.scan_updated` | `workspace` | 扫描完成、状态或覆盖变化、清单成员变化 | 从首次变化起最多合并 250 ms，文档数不变的改名也触发（P7） |
 | `workspace.config_changed` | `workspace` | 配置热加载生效后 | `sections` 只列出有变化的分区 |
-| `index.updated` | `workspace` | 索引批次提交、重建切换完成、权重变化 | — |
+| `index.updated` | `workspace` | 索引批次提交、重建切换完成、权重变化、对账后变为 `ready` | 最后一种情况版本可以不变 |
 | `index.failed` | `workspace` | 构建、更新或重建失败 | 自动任务没有会话 Job，`job_id` 填 server 分配的标识 |
 | `history.changed` | `workspace` | 新节点或 change 提交 | clients 在 MVP1 不使用 |
 

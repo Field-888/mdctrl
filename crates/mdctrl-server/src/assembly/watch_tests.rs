@@ -44,7 +44,7 @@ fn follow(fixture: &mut Fixture, mut is_reached: impl FnMut(&mut Fixture) -> boo
 }
 
 /// Handles messages until so many of the given kind have arrived, which are left to the caller.
-fn hold(fixture: &mut Fixture, name: &str, count: usize) -> Vec<CoreMessage> {
+pub(super) fn hold(fixture: &mut Fixture, name: &str, count: usize) -> Vec<CoreMessage> {
     let mut held = Vec::new();
     while held.len() < count {
         let message = fixture.inbox.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -680,18 +680,19 @@ fn only_directories_of_the_workspace_are_watched() {
 
     // Nobody looks at files below a directory that is left out.
     fs::create_dir_all(root.join("node_modules/new")).unwrap();
-    watched.fixture.directory.write("notes.txt", "");
     watched
         .watcher
         .send(WatchSignal::Changed(root.join("node_modules/new")));
-    watched
-        .watcher
-        .send(WatchSignal::Changed(root.join("notes.txt")));
     let quiet = watched
         .fixture
         .inbox
         .recv_timeout(Duration::from_millis(200));
     assert!(quiet.is_err());
+    // Links can lead to other files, but they are no reason to scan.
+    watched.fixture.directory.write("notes.txt", "");
+    watched.hint("notes.txt");
+    watched.pass(WINDOW);
+    assert_eq!(watched.scans(), 3);
 }
 
 #[test]

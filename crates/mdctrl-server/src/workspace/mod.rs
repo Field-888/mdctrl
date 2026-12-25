@@ -55,7 +55,7 @@ pub(crate) use server_file::{ServerFile, ServerState};
 pub(crate) use service::{SharedState, handle, service, start};
 #[cfg(test)]
 pub(crate) use state::WorkspaceState;
-pub(crate) use state::{Demand, ScanCompleted};
+pub(crate) use state::{Demand, WorkspaceNews};
 #[cfg(test)]
 pub(crate) use watch::{WatchHost, WatchSignal, testing as watch_testing};
 

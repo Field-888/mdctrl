@@ -15,7 +15,7 @@ use mdctrl_protocol::{
     AnchorId, DocumentPath, PageRequest, Primitive, SourceSpan, Value, Viewport,
 };
 
-use super::index_tests::{DATABASE, Fault, indexed, status, workspace};
+use super::index_tests::{Fault, Pause, indexed, status, workspace};
 use super::session_tests::export_corpus;
 use super::workspace_tests::{Fixture, path, result, value};
 use crate::dispatch::testing::wire_request;
@@ -116,13 +116,6 @@ fn view(fixture: &mut Fixture, name: &str, start_line: u32, target: Option<Sourc
 fn linked_spans(view: &View) -> impl Iterator<Item = (&Span, &ViewLink)> {
     let spans = view.lines.iter().flat_map(|line| &line.spans);
     spans.filter_map(|span| Some((span, span.link.as_ref()?)))
-}
-
-/// Builds the index again, as long as nothing keeps it up to date.
-fn rebuilt(fixture: Fixture) -> Fixture {
-    let directory = fixture.stop();
-    std::fs::remove_file(directory.path().join(DATABASE)).unwrap();
-    indexed(directory)
 }
 
 type Meaning = (LinkKind, Option<AnchorId>, Option<DocumentPath>);
@@ -286,7 +279,8 @@ fn a_client_notices_that_a_backlink_is_out_of_date() {
         ("c.md", ""),
         ("same.md", "[乙](b.md)"),
     ];
-    let mut fixture = indexed(workspace(&files));
+    let pause = Pause::default();
+    let mut fixture = pause.indexed(workspace(&files));
     let old = backlinks(&mut fixture, "b.md").backlinks;
     assert_eq!(old.len(), 2);
     let changed = format!("两行之前没有的文字\n\n{source}");
@@ -302,14 +296,15 @@ fn a_client_notices_that_a_backlink_is_out_of_date() {
         links.iter().map(check).collect::<Vec<_>>()
     };
     assert_eq!(verdicts(&mut fixture, &old), [false, true]);
-    let mut fixture = rebuilt(fixture);
+    pause.release();
+    fixture.rest();
     let new = backlinks(&mut fixture, "b.md").backlinks;
     assert_eq!(new[0].source_span.start().line(), 3);
     assert_eq!(verdicts(&mut fixture, &new), [true, true]);
     fixture.stop();
 }
 
-/// S-16, as long as only a new index looks at the files again.
+/// S-16, without hints: every scan looks at the files again.
 #[test]
 fn links_to_images_follow_their_files() {
     let mut fixture = indexed(linked());
@@ -323,12 +318,21 @@ fn links_to_images_follow_their_files() {
     let resource = (LinkKind::Resource, Some(path("img/p.png")));
     assert_eq!(kinds(&mut fixture), [resource.clone(), resource.clone()]);
     std::fs::remove_file(fixture.path("img/p.png")).unwrap();
-    let mut fixture = rebuilt(fixture);
     let broken = (LinkKind::Unresolved, None);
+    fixture.reconcile();
+    fixture.update(None);
     assert_eq!(kinds(&mut fixture), [broken.clone(), broken]);
     fixture.directory.write("img/p.png", "p");
-    let mut fixture = rebuilt(fixture);
+    fixture.reconcile();
+    fixture.update(None);
     assert_eq!(kinds(&mut fixture), [resource.clone(), resource]);
+    // Nothing is written as long as nothing changes.
+    let version = status(&mut fixture).index_version;
+    for _ in 0..3 {
+        fixture.reconcile();
+        fixture.update(None);
+    }
+    assert_eq!(status(&mut fixture).index_version, version);
     fixture.stop();
 }
 
@@ -390,7 +394,8 @@ fn very_long_targets_are_cut_and_keep_their_meaning() {
 
 #[test]
 fn questions_about_links_have_the_documented_errors() {
-    let mut fixture = indexed(linked());
+    let pause = Pause::default();
+    let mut fixture = pause.indexed(linked());
     let limit = super::start::LIMITS.max_results;
     assert_eq!(
         failure(&mut fixture, "a.md", page(0, limit + 1)),
@@ -437,6 +442,9 @@ fn questions_about_links_have_the_documented_errors() {
         failure(&mut fixture, "b.md", page(0, 10)),
         "document.not_found"
     );
+    pause.release();
+    fixture.rest();
+    assert_eq!(links(&mut fixture, "new.md").links.len(), 1);
     fixture.stop();
 }
 
