@@ -883,10 +883,6 @@ impl Endpoint {
         self.ready.notify_all();
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through EventSink by the dispatcher, SV-03"
-    )]
     pub(super) fn publish_event(&self, event: ServerEvent) {
         let mut shared = self.lock();
         if shared.session.state != SessionState::Active {
@@ -920,10 +916,6 @@ impl Endpoint {
         self.ready.notify_all();
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through JobSink by the index service, SV-15"
-    )]
     pub(super) fn job_running(&self, job_id: &JobId) {
         let mut shared = self.lock();
         if shared.session.state == SessionState::Closed {
@@ -932,10 +924,6 @@ impl Endpoint {
         shared.jobs.running(job_id);
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through JobSink by the index service, SV-15"
-    )]
     pub(super) fn job_progress(&self, job_id: &JobId, progress: JobProgress) {
         let mut shared = self.lock();
         if shared.session.state == SessionState::Closed {
@@ -948,10 +936,6 @@ impl Endpoint {
         self.ready.notify_all();
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through JobSink by the index service, SV-15"
-    )]
     pub(super) fn job_finish(&self, job_id: &JobId, outcome: JobOutcome) {
         let mut shared = self.lock();
         if shared.session.state == SessionState::Closed {

@@ -14,10 +14,6 @@ type BoxedSource = Box<dyn Error + Send + Sync>;
 
 /// Failure that belongs to the server rather than to a core domain.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "index errors are built by the index, SV-10 on")
-)]
 pub(crate) enum ServerError {
     #[error("request timed out")]
     Timeout,
