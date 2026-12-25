@@ -5,7 +5,7 @@ use std::rc::Rc;
 use mdctrl_protocol::domain::history::{HistoryChangedEvent, HistoryChangedReason, topics};
 use mdctrl_protocol::{DocumentPath, EventScope, Timestamp};
 
-use super::{HistoryAck, HistoryResult, Recorded};
+use super::{HistoryAck, HistoryNotice, HistoryResult, Recorded};
 use crate::assembly::{ServiceContext, ServiceSpec};
 use crate::dispatch::CommandBody;
 use crate::workspace::{SharedState, handle};
@@ -13,10 +13,18 @@ use crate::workspace::{SharedState, handle};
 /// Answers of the history thread, in the order of the observations.
 pub(crate) struct HistoryReport {
     pub acks: Vec<HistoryAck>,
+    pub notice: Option<HistoryNotice>,
 }
 
 impl CommandBody for HistoryReport {
     const NAME: &'static str = "history.report";
+}
+
+/// Timer: tries again to record what is missing.
+pub(crate) struct ReplayLagged;
+
+impl CommandBody for ReplayLagged {
+    const NAME: &'static str = "history.replay_lagged";
 }
 
 /// Somebody has looked at a document.
@@ -40,7 +48,10 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
                     events.publish(topics::CHANGED, EventScope::Workspace, &event);
                 }
             }
-            state.on_history(&report.acks);
+            state.on_history(&report.acks, report.notice);
+        })?;
+        handle(scope, &state, |state, _: ReplayLagged| {
+            state.replay_history();
         })?;
         handle(scope, &state, |state, view: ObserveView| {
             state.observe_view(&view.path, &view.at);

@@ -30,6 +30,7 @@ type Hook = dyn FnMut(Step) -> rusqlite::Result<()> + Send;
 /// Workspace directory with an empty history directory.
 pub(super) struct TestPlace {
     pub directory: TempDir,
+    pub clock: Arc<ManualClock>,
     pub place: HistoryPlace,
     hook: Arc<Mutex<Box<Hook>>>,
 }
@@ -39,16 +40,18 @@ impl TestPlace {
         let directory = TempDir::new();
         std::fs::create_dir_all(directory.path().join(".mdctrl/history")).unwrap();
 
+        let clock = Arc::new(ManualClock::new(1_000));
         let hook: Arc<Mutex<Box<Hook>>> = Arc::new(Mutex::new(Box::new(|_| Ok(()))));
         let shared = Arc::clone(&hook);
         let host = Host {
-            clock: Arc::new(ManualClock::new(1_000)),
+            clock: Arc::<ManualClock>::clone(&clock),
             history_hook: Arc::new(move |step| (shared.lock().unwrap())(step)),
             ..Host::default()
         };
         let place = place(&host, &directory, "ws-1");
         Self {
             directory,
+            clock,
             place,
             hook,
         }

@@ -42,6 +42,10 @@ impl Recorder for TestHistory {
     fn touch(&mut self, path: &DocumentPath, at: &Timestamp) {
         self.touched.borrow_mut().push((path.clone(), at.clone()));
     }
+
+    fn replay(&mut self) {}
+
+    fn reconciled(&mut self, _: u64) {}
 }
 
 /// Answers like a history that was empty at the start.
@@ -70,7 +74,7 @@ fn ack(input: &HistoryInput, state: HistoryState) -> HistoryAck {
 
 struct Bench {
     pipeline: Pipeline,
-    clock: ManualClock,
+    clock: Arc<ManualClock>,
     received: Received,
     is_quick: Rc<RefCell<bool>>,
     state: Rc<RefCell<HistoryState>>,
@@ -93,7 +97,7 @@ impl Bench {
         let parse: Parse = Arc::new(|_| panic!("the tests parse themselves"));
         let (threads, log) = (Threads::default(), Log::default());
         let parsers = ParsePool::start(&threads, 0, &core.worker_inbox(), &log, &parse);
-        let clock = ManualClock::new(1_000);
+        let clock = Arc::new(ManualClock::new(1_000));
         let received = Received::default();
         let is_quick = Rc::new(RefCell::new(true));
         let state = Rc::new(RefCell::new(HistoryState::Synced));
@@ -106,7 +110,7 @@ impl Bench {
             state: Rc::clone(&state),
         };
         let pipeline = Pipeline::new(
-            Catalog::new(&clock),
+            Arc::<ManualClock>::clone(&clock),
             parsers.unwrap(),
             Some(Box::new(history)),
             known,
@@ -891,4 +895,171 @@ fn repeated_observations_only_touch_the_history() {
     assert!(published.observed_at > published.changed_at);
     let seen = published.observed_at.clone();
     assert_eq!(bench.touched.take(), [(bench.path.clone(), seen)]);
+}
+
+// Late answers.
+
+/// D-07.
+#[test]
+fn a_late_answer_only_changes_the_state_of_the_history() {
+    let mut bench = Bench::with("# A");
+    *bench.is_quick.borrow_mut() = false;
+    bench.read("# B");
+    bench.parse("# B");
+    let late = bench.pipeline.next_deadline().unwrap();
+    bench
+        .clock
+        .advance(HISTORY_LIMIT - Duration::from_millis(1));
+    bench.pipeline.publish_late();
+    assert_eq!(bench.title(), "A");
+    bench.clock.advance(Duration::from_millis(1));
+    assert_eq!(bench.clock.instant(), late);
+    bench.pipeline.publish_late();
+    assert_eq!(bench.title(), "B");
+    assert_eq!(bench.published().history, HistoryState::Lagged);
+    assert_eq!(bench.events(), ["modified"]);
+    assert!(bench.pipeline.is_history_behind());
+    assert_eq!(bench.pipeline.next_deadline(), None);
+    // Two seconds after the observation.
+    bench.clock.advance(Duration::from_secs(1));
+    bench.answer();
+    assert_eq!(bench.published().history, HistoryState::Synced);
+    assert_eq!(bench.events(), NONE);
+    assert!(!bench.pipeline.is_history_behind());
+    bench.assert_done();
+}
+
+/// Only the answer to the last observation tells whether the document is recorded.
+#[test]
+fn answers_to_earlier_observations_do_not_count() {
+    let mut bench = Bench::with("# A");
+    *bench.is_quick.borrow_mut() = false;
+    for text in ["# B", "# C"] {
+        bench.read(text);
+        bench.parse(text);
+        bench.clock.advance(HISTORY_LIMIT);
+        bench.pipeline.publish_late();
+    }
+    bench.answer();
+    assert_eq!(bench.title(), "C");
+    assert_eq!(bench.published().history, HistoryState::Lagged);
+    bench.answer();
+    assert_eq!(bench.published().history, HistoryState::Synced);
+    assert!(!bench.pipeline.is_history_behind());
+}
+
+/// The document stays behind for good, so nobody is told to wait for it.
+#[test]
+fn a_refused_observation_is_not_waited_for() {
+    let mut bench = Bench::with("# A");
+    *bench.is_quick.borrow_mut() = false;
+    bench.read("# B");
+    bench.parse("# B");
+    let input = bench.received.borrow_mut().remove(0);
+    bench.pipeline.history_finished(&HistoryAck {
+        seq: input.seq,
+        path: input.path,
+        result: HistoryResult::Refused,
+    });
+    assert_eq!(bench.title(), "B");
+    assert_eq!(bench.published().history, HistoryState::Lagged);
+    assert!(!bench.pipeline.is_history_behind());
+}
+
+// Comparison with the history.
+
+fn known_as(state: DocumentState, text: Option<&str>) -> KnownPath {
+    KnownPath {
+        path: DocumentPath::new("a.md").unwrap(),
+        state,
+        fingerprint: text.map(|text| source(text).fingerprint),
+    }
+}
+
+/// The table of section 5.1 of the history design, for documents that are in the list.
+#[test]
+fn differences_to_the_history_are_handed_over_again() {
+    let equal = [
+        (None, known_as(DocumentState::Present, Some("# A"))),
+        (
+            Some(Gap::Deleted),
+            known_as(DocumentState::Deleted, Some("# X")),
+        ),
+        (
+            Some(Gap::Unknown),
+            known_as(DocumentState::Present, Some("# A")),
+        ),
+        // Nobody knows whether something is missing.
+        (
+            Some(Gap::Unknown),
+            known_as(DocumentState::Present, Some("# X")),
+        ),
+    ];
+    for (gap, known) in equal {
+        let mut bench = Bench::with("# A");
+        *bench.state.borrow_mut() = HistoryState::Lagged;
+        if let Some(gap) = gap {
+            bench.gap(gap);
+        }
+        bench.history();
+        let path = bench.path.clone();
+        assert!(!bench.pipeline.reconcile(&path, Some(&known)));
+        assert_eq!(bench.history(), NONE);
+        assert!(!bench.pipeline.is_history_behind());
+        let is_synced = bench.published().history == HistoryState::Synced;
+        let is_different = known.state == DocumentState::Present
+            && known.fingerprint == known_as(known.state, Some("# X")).fingerprint;
+        assert_eq!(is_synced, !is_different);
+    }
+    let different = [
+        None,
+        Some(known_as(DocumentState::Present, Some("# X"))),
+        Some(known_as(DocumentState::Deleted, Some("# A"))),
+        Some(known_as(DocumentState::Unknown, Some("# A"))),
+    ];
+    for known in different {
+        let mut bench = Bench::with("# A");
+        bench.read("# A");
+        *bench.is_quick.borrow_mut() = false;
+        let path = bench.path.clone();
+        let published = bench.published();
+        assert!(!bench.pipeline.reconcile(&path, known.as_ref()));
+        assert_eq!(bench.published().history, HistoryState::Lagged);
+        let input = bench.received.borrow()[0].clone();
+        assert_eq!(input.observed_at, published.changed_at);
+        assert_eq!(input.version.as_ref(), published.document.version());
+        assert_eq!(input.size, published.document.size());
+        assert_eq!(bench.pipeline.resubmitted(), 1);
+        bench.answer();
+        assert_eq!(bench.published().history, HistoryState::Synced);
+        assert_eq!(bench.pipeline.resubmitted(), 0);
+        assert_eq!(bench.events(), NONE);
+    }
+}
+
+/// H-19, first part. The old content is never handed over after the new one.
+#[test]
+fn a_document_with_an_observation_in_progress_is_not_compared() {
+    let mut bench = Bench::with("# A");
+    *bench.is_quick.borrow_mut() = false;
+    bench.read("# B");
+    bench.parse("# B");
+    let path = bench.path.clone();
+    assert!(!bench.pipeline.reconcile(&path, None));
+    assert_eq!(bench.history(), ["B"]);
+}
+
+#[test]
+fn only_a_scan_tells_what_became_of_a_missing_document() {
+    let mut bench = Bench::new();
+    let path = bench.path.clone();
+    let deleted = known_as(DocumentState::Deleted, Some("# A"));
+    assert!(!bench.pipeline.reconcile(&path, Some(&deleted)));
+    assert!(bench.pipeline.unresolved().is_empty());
+    let present = known_as(DocumentState::Present, Some("# A"));
+    assert!(bench.pipeline.reconcile(&path, Some(&present)));
+    assert_eq!(bench.pipeline.unresolved(), [path]);
+    assert_eq!(bench.history(), NONE);
+    bench.gap(Gap::Deleted);
+    assert_eq!(bench.history(), ["Deleted"]);
 }

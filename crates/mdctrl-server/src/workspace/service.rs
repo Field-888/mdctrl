@@ -5,15 +5,19 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use mdctrl_core::{BusError, ConfigLayerKind, ConfigWarningKind, ErrorReport};
+use mdctrl_protocol::Warning;
+use mdctrl_protocol::domain::history::warnings::LAGGED;
 use mdctrl_protocol::domain::workspace::{self as wire, WorkspaceStatus, WorkspaceStatusPrimitive};
 
 use super::Reconcile;
 use super::config::ActiveConfig;
 use super::open::wire_state;
 use super::scan::{ScanBatch, ScanConfirmed, ScanFinished};
-use super::state::{Demand, ReadDone, RefreshListing, RetryReads, WorkspaceState};
+use super::state::{
+    CompareHistory, Demand, PublishLate, ReadDone, RefreshListing, RetryReads, WorkspaceState,
+};
 use crate::assembly::{RegistrationScope, ServiceContext, ServiceSpec};
-use crate::dispatch::{CommandBody, QueryOutput, redact_key_path};
+use crate::dispatch::{Answer, CommandBody, QueryOutput, redact_key_path};
 use crate::model::ParseDone;
 
 /// Workspace state shared by the services on the dispatcher thread.
@@ -38,7 +42,18 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
                 scan_summary: shared.borrow().summary(),
                 ..status.clone()
             };
-            Ok(QueryOutput::Ready(status.into()))
+            let mut warnings = Vec::new();
+            if shared.borrow().is_history_behind() {
+                warnings.push(Warning {
+                    code: LAGGED,
+                    message: "some changes are not recorded in the history yet".to_owned(),
+                    details: None,
+                });
+            }
+            Ok(QueryOutput::Ready(Answer {
+                value: status,
+                warnings,
+            }))
         })?;
         handle(scope, &state, |state, _: Reconcile| state.scan())?;
         handle(scope, &state, |state, batch: ScanBatch| {
@@ -58,6 +73,10 @@ pub(crate) fn service(context: &ServiceContext, state: &SharedState) -> ServiceS
             state.demand(&demand.path);
         })?;
         handle(scope, &state, |state, _: RetryReads| state.retry_reads())?;
+        handle(scope, &state, |state, _: PublishLate| state.publish_late())?;
+        handle(scope, &state, |state, _: CompareHistory| {
+            state.compare_history();
+        })?;
         handle(scope, &state, |state, _: RefreshListing| {
             state.refresh_listing();
         })

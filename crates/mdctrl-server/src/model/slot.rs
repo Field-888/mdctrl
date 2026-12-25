@@ -176,6 +176,11 @@ impl PathSlot {
         self.target.is_some() || (self.committing.is_some() && !self.is_forgotten)
     }
 
+    /// Returns whether history works on an observation.
+    pub(crate) fn is_committing(&self) -> bool {
+        self.committing.is_some()
+    }
+
     /// Returns whether nothing is left that needs the slot.
     pub(crate) fn is_empty(&self) -> bool {
         self.is_stable() && self.running.is_none() && !self.is_reading() && !self.is_wanted

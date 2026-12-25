@@ -4,6 +4,7 @@
 //! owns the database, records the observations in order and reports what they led to.
 
 mod ids;
+mod lag;
 mod open;
 mod queue;
 mod replay;
@@ -14,6 +15,8 @@ mod testing;
 mod worker;
 mod writer;
 
+use std::time::Instant;
+
 use mdctrl_core::{
     DocumentObservation, DocumentState, ErrorReport, HistoryNodeKind, ObservationSource,
     SeriesPolicy,
@@ -21,11 +24,13 @@ use mdctrl_core::{
 use mdctrl_protocol::{ByteSize, DocumentPath, DocumentVersion, HistoryNodeId, Timestamp};
 
 use self::queue::HistoryQueue;
-use self::worker::Worker;
+use self::worker::{FIRST_PAUSE, Worker};
 use crate::assembly::ServiceContext;
 
+#[cfg(test)]
+pub(crate) use open::Step;
 pub(crate) use open::{HistoryDatabase, HistoryPlace, KnownPath, StepHook};
-pub(crate) use service::{ObserveView, service};
+pub(crate) use service::{ObserveView, ReplayLagged, service};
 
 const THREAD: &str = "mdctrl-history";
 
@@ -88,6 +93,19 @@ pub(crate) struct HistoryAck {
     pub result: HistoryResult,
 }
 
+/// How far the history thread is. Sent after the answers to observations.
+#[derive(Debug)]
+pub(crate) enum HistoryNotice {
+    /// Observations are missing. Send [`ReplayLagged`] at this time.
+    RetryAt(Instant),
+    /// Compare the workspace with these documents and hand over every difference.
+    ReconcileNeeded { round: u64, known: Vec<KnownPath> },
+    /// Everything is recorded.
+    Synced,
+    /// The thread has ended because of a defect. Nothing is recorded any more.
+    Failed,
+}
+
 /// Receives every observation before it is published.
 pub(crate) trait Recorder {
     /// Records an observation. `None` when the answer follows later under the same number.
@@ -95,6 +113,12 @@ pub(crate) trait Recorder {
 
     /// Notes that the last observation of a document still holds.
     fn touch(&mut self, path: &DocumentPath, at: &Timestamp);
+
+    /// Tries again to record what is missing.
+    fn replay(&mut self);
+
+    /// Notes that every difference of this round was handed over.
+    fn reconciled(&mut self, round: u64);
 }
 
 /// Side of the dispatcher. Dropping it ends the thread, which records everything it has accepted.
@@ -113,6 +137,10 @@ impl HistoryHandle {
             span_ms: series.span_ms,
             max_changes: series.max_changes,
         };
+        if matches!(database, HistoryDatabase::Unavailable) {
+            let at = context.host.clock.instant() + FIRST_PAUSE;
+            context.links.timers.set(at, ReplayLagged);
+        }
         let queue = HistoryQueue::default();
         // Exists before the thread, so that a failure ends it.
         let handle = Self(queue.clone());
@@ -134,11 +162,18 @@ impl Drop for HistoryHandle {
 
 impl Recorder for HistoryHandle {
     fn observe(&mut self, input: HistoryInput) -> Option<HistoryResult> {
-        self.0.push(input);
-        None
+        (!self.0.push(input)).then_some(HistoryResult::Lagged)
     }
 
     fn touch(&mut self, path: &DocumentPath, at: &Timestamp) {
         self.0.touch(path, at);
+    }
+
+    fn replay(&mut self) {
+        self.0.replay();
+    }
+
+    fn reconciled(&mut self, round: u64) {
+        self.0.reconciled(round);
     }
 }

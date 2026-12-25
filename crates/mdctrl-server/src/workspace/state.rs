@@ -26,7 +26,7 @@ use crate::assembly::{
     StartupMode, WorkerPool, report_end,
 };
 use crate::dispatch::{CancelToken, CommandBody, Found};
-use crate::history::HistoryAck;
+use crate::history::{HistoryAck, HistoryNotice, KnownPath, ReplayLagged};
 use crate::logging::Log;
 use crate::model::{Gap, MAX_DOCUMENT_BYTES, ModelCache, Observed, ParseDone, Seen};
 use crate::util::{Clock, to_timestamp};
@@ -41,6 +41,10 @@ const BUSY_LIMIT: Duration = Duration::from_secs(2);
 const COARSE_TIME_MS: i64 = 2_000;
 
 const SCAN_CAPACITY: usize = 4;
+/// Documents compared with the history between two other messages.
+const COMPARE_STEP: usize = 256;
+/// The comparison pauses while this many observations wait for the history thread.
+const MAX_RESUBMITTED: usize = 1024;
 const MAX_READS: usize = 256;
 const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -49,6 +53,36 @@ pub(super) struct RefreshListing;
 
 impl CommandBody for RefreshListing {
     const NAME: &'static str = "workspace.refresh_listing";
+}
+
+/// Timer: publishes documents that history has not answered in time.
+pub(super) struct PublishLate;
+
+impl CommandBody for PublishLate {
+    const NAME: &'static str = "workspace.publish_late";
+}
+
+/// Timer: compares the next documents with the history.
+pub(super) struct CompareHistory;
+
+impl CommandBody for CompareHistory {
+    const NAME: &'static str = "workspace.compare_history";
+}
+
+/// Comparison of the whole workspace with a history that may miss observations.
+struct Reconciliation {
+    round: u64,
+    known: BTreeMap<DocumentPath, KnownPath>,
+    phase: ReconcilePhase,
+}
+
+enum ReconcilePhase {
+    /// The documents are not complete before the running scan ends.
+    Waiting,
+    /// Documents that are left. The value tells whether a scan has to look for others.
+    Comparing(BTreeSet<DocumentPath>, bool),
+    /// A scan finds out what became of the documents that only history knows.
+    Searching,
 }
 
 /// Timer: reads the documents again that were not stable.
@@ -249,6 +283,7 @@ pub(crate) struct WorkspaceState {
     /// Another scan that starts when the active one has ended.
     is_requested: bool,
     last_scan_id: u64,
+    reconciliation: Option<Reconciliation>,
 }
 
 impl Drop for WorkspaceState {
@@ -328,6 +363,7 @@ impl WorkspaceState {
             active: None,
             is_requested: false,
             last_scan_id: 0,
+            reconciliation: None,
         };
         state.scan();
         Ok(state)
@@ -635,11 +671,96 @@ impl WorkspaceState {
         self.settle();
     }
 
-    pub(crate) fn on_history(&mut self, acks: &[HistoryAck]) {
+    pub(crate) fn on_history(&mut self, acks: &[HistoryAck], notice: Option<HistoryNotice>) {
         for ack in acks {
             self.pipeline.history_finished(ack);
         }
+        if let Some(notice) = notice {
+            // Every notice ends the round before it.
+            self.reconciliation = None;
+            let timers = &self.links.timers;
+            timers.clear::<ReplayLagged>();
+            timers.clear::<CompareHistory>();
+            let is_synced = matches!(notice, HistoryNotice::Synced);
+            self.pipeline.set_history_behind(!is_synced);
+            match notice {
+                HistoryNotice::RetryAt(at) => timers.set(at, ReplayLagged),
+                HistoryNotice::ReconcileNeeded { round, known } => {
+                    let known = known.into_iter().map(|known| (known.path.clone(), known));
+                    self.reconciliation = Some(Reconciliation {
+                        round,
+                        known: known.collect(),
+                        phase: ReconcilePhase::Waiting,
+                    });
+                }
+                HistoryNotice::Synced | HistoryNotice::Failed => {}
+            }
+        }
         self.settle();
+    }
+
+    pub(crate) fn replay_history(&mut self) {
+        self.pipeline.replay_history();
+    }
+
+    /// Returns whether history does not contain everything that was published.
+    pub(super) fn is_history_behind(&self) -> bool {
+        self.pipeline.is_history_behind()
+    }
+
+    pub(super) fn publish_late(&mut self) {
+        self.pipeline.publish_late();
+        self.settle();
+    }
+
+    /// Compares the next documents. The rest follows later, so that nobody has to wait.
+    pub(super) fn compare_history(&mut self) {
+        if let Some(Reconciliation { known, phase, .. }) = &mut self.reconciliation
+            && let ReconcilePhase::Comparing(rest, must_search) = phase
+        {
+            for _ in 0..COMPARE_STEP {
+                let Some(path) = rest.pop_first() else {
+                    break;
+                };
+                *must_search |= self.pipeline.reconcile(&path, known.get(&path));
+            }
+        }
+        self.settle();
+    }
+
+    /// Goes on with the comparison if nothing holds it up.
+    fn advance_reconciliation(&mut self) {
+        let is_scanning = self.active.is_some();
+        let Some(reconciliation) = &mut self.reconciliation else {
+            return;
+        };
+        if let ReconcilePhase::Waiting = reconciliation.phase
+            && !is_scanning
+        {
+            let published = self.pipeline.catalog.paths();
+            let paths = published.chain(reconciliation.known.keys());
+            let paths = paths.cloned().collect();
+            reconciliation.phase = ReconcilePhase::Comparing(paths, false);
+        }
+        let is_done = match &reconciliation.phase {
+            ReconcilePhase::Waiting => false,
+            ReconcilePhase::Comparing(rest, _) if !rest.is_empty() => {
+                if self.pipeline.resubmitted() < MAX_RESUBMITTED {
+                    self.links.timers.set(self.clock.instant(), CompareHistory);
+                }
+                false
+            }
+            ReconcilePhase::Comparing(_, false) => true,
+            ReconcilePhase::Comparing(_, true) => {
+                reconciliation.phase = ReconcilePhase::Searching;
+                self.scan();
+                false
+            }
+            ReconcilePhase::Searching => !is_scanning,
+        };
+        if is_done && let Some(Reconciliation { round, .. }) = self.reconciliation.take() {
+            self.pipeline.finish_round(round);
+        }
     }
 
     pub(crate) fn observe_view(&mut self, path: &DocumentPath, at: &Timestamp) {
@@ -796,6 +917,11 @@ impl WorkspaceState {
             let at = self.clock.instant() + MERGE_WINDOW;
             self.links.timers.set(at, RefreshListing);
         }
+        self.advance_reconciliation();
+        match self.pipeline.next_deadline() {
+            Some(at) => self.links.timers.set(at, PublishLate),
+            None => self.links.timers.clear::<PublishLate>(),
+        }
     }
 
     pub(super) fn refresh_listing(&mut self) {
@@ -815,6 +941,11 @@ impl WorkspaceState {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_reconciling(&self) -> bool {
+        self.reconciliation.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn last_scan_id(&self) -> u64 {
         self.last_scan_id
     }
@@ -824,7 +955,10 @@ impl WorkspaceState {
         let has_reads = !self.reads.running.is_empty() || !self.reads.waiting.is_empty();
         // Space that is not returned would hold up later reads.
         assert!(has_reads || (self.reads.background_bytes, self.reads.urgent_bytes) == (0, 0));
-        self.active.is_none() && !has_reads && self.pipeline.is_idle()
+        // Either the history is complete, or it waits for the next attempt.
+        let is_recorded =
+            !self.pipeline.is_history_behind() || self.links.timers.is_set::<ReplayLagged>();
+        self.active.is_none() && !has_reads && self.pipeline.is_idle() && is_recorded
     }
 
     #[cfg(test)]

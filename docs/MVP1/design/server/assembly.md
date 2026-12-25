@@ -334,6 +334,8 @@ pub(crate) type Resume<T> =
 | 内部命令 | 发起时机 | 处理 |
 | --- | --- | --- |
 | `workspace.reconcile` | 监听溢出、轮询到期、忽略规则或配置变化 | 合并为一次待执行的对账 |
+| `workspace.publish_late` | 历史 1 s 内没有答复 | 以 `lagged` 发布等待中的文档 |
+| `workspace.compare_history` | 历史线程要求[全量对账](history.md#51-恢复后的对账) | 比较一批路径，重新提交有差异的观察 |
 | `workspace.demand` | 请求等待尚未发布的文档或已淘汰的模型 | 提升该路径的读取与解析，必要时安排读取 |
 | `history.observe_view` | `document.view` 成功 | 更新最近观察，按路径合并 |
 | `history.report` | 历史线程处理完一批观察 | 发布等待中的文档，发布 `history.changed` |

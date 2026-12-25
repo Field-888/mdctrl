@@ -15,7 +15,9 @@ use rusqlite::{
 };
 
 use super::ids::NextIds;
-use super::open::{HistoryPlace, LaunchBinding, Step, StepHook, describe, is_damage};
+use super::open::{
+    HistoryPlace, KnownPath, LaunchBinding, Step, StepHook, describe, is_damage, known_paths,
+};
 use super::replay::{RebuildError, StoredPath, load_changes, load_path, rebuild};
 use super::schema::{NO_CHANGE, Named};
 use super::{HistoryAck, HistoryInput, HistoryResult, InputSeq, Recorded};
@@ -47,7 +49,7 @@ pub(super) struct WriteFailure {
 }
 
 impl WriteFailure {
-    fn new(remedy: Remedy, reason: &str) -> Self {
+    pub(super) fn new(remedy: Remedy, reason: &str) -> Self {
         Self {
             remedy,
             is_uncertain: false,
@@ -174,7 +176,6 @@ impl Writer {
     }
 
     /// Finds out whether a transaction with these inputs took effect. `None` when it did not.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by the replay, SV-08"))]
     pub(super) fn verify(&mut self, inputs: &[HistoryInput]) -> Outcome<Option<Vec<HistoryAck>>> {
         // A transaction of its own, so that all keys are looked up in one state.
         let transaction = self.connection.transaction()?;
@@ -210,6 +211,11 @@ impl Writer {
         }
         (self.hook)(Step::Commit)?;
         Ok(transaction.commit()?)
+    }
+
+    /// Reads the last recorded state of every document.
+    pub(super) fn known(&self) -> Outcome<Vec<KnownPath>> {
+        Ok(known_paths(&self.connection, &self.log)?)
     }
 
     pub(super) fn close(self) -> rusqlite::Result<()> {

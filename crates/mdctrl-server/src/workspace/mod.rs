@@ -51,6 +51,8 @@ pub(crate) use read::{SourceBytes, UnreadableReason};
 pub(crate) use server_file::{ServerFile, ServerState};
 pub(crate) use service::{SharedState, handle, service, start};
 pub(crate) use state::Demand;
+#[cfg(test)]
+pub(crate) use state::WorkspaceState;
 
 /// Compares the whole workspace with the published state again.
 pub(crate) struct Reconcile;

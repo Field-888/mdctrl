@@ -5,8 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use mdctrl_core::{BusEvent, DocumentState, ErrorReport, EventTopic};
+use mdctrl_core::{BusEvent, DocumentState, ErrorReport, EventTopic, ObservationSource};
 use mdctrl_protocol::domain::common::HistoryState;
 use mdctrl_protocol::domain::document::{DocumentChangedReason, topics};
 use mdctrl_protocol::{DocumentPath, Timestamp};
@@ -25,11 +26,15 @@ use crate::model::{
     Candidate, Change, Committing, ModelCache, ParseDone, ParseJob, ParsePool, PathSlot, Seen,
     Step, model_key,
 };
+use crate::util::Clock;
 use crate::workspace::{Catalog, PublishedDocument};
 
 /// Background reads pause while this many contents wait for the parser.
 const MAX_UNPARSED: usize = 64;
 const MAX_UNPARSED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How long a document waits for history before it is published without it.
+const HISTORY_LIMIT: Duration = Duration::from_secs(1);
 
 /// Bus event: a document was published with a change that subscribers have to know.
 pub(crate) struct DocumentChanged {
@@ -66,6 +71,16 @@ pub(crate) struct Pipeline {
     /// Documents that history knows from an earlier run and that this run has not found yet. They
     /// are not in the catalog, so only a scan can tell whether they were deleted.
     unresolved: BTreeSet<DocumentPath>,
+    /// Observations that history works on, with the time at which their documents are published in
+    /// any case. The numbers and the times grow together.
+    deadlines: BTreeMap<InputSeq, (Instant, DocumentPath)>,
+    /// Documents that were published before their last observation was recorded.
+    unrecorded: BTreeMap<DocumentPath, InputSeq>,
+    /// Published observations that were handed over again and are not answered yet.
+    resubmitted: BTreeSet<InputSeq>,
+    /// History is not up to date, or it is not known whether it is.
+    is_history_behind: bool,
+    clock: Arc<dyn Clock>,
     signals: PathSignals,
     /// Topic of [`DocumentChanged`].
     topic: EventTopic,
@@ -91,23 +106,27 @@ impl Pipeline {
             &host.log,
             &host.parse,
         )?;
-        let catalog = Catalog::new(host.clock.as_ref());
+        let clock = Arc::clone(&host.clock);
         let mut known = Vec::new();
+        let mut is_history_behind = false;
         let history: Option<Box<dyn Recorder>> = match context.history.take() {
             Some((place, mut database)) => {
-                if let HistoryDatabase::Ready { known: found, .. } = &mut database {
-                    known = std::mem::take(found);
+                match &mut database {
+                    HistoryDatabase::Ready { known: found, .. } => known = std::mem::take(found),
+                    HistoryDatabase::Unavailable => is_history_behind = true,
                 }
                 Some(Box::new(HistoryHandle::start(context, place, database)?))
             }
             None => None,
         };
         let signals = context.links.signals.clone();
-        Self::new(catalog, parsers, history, known, signals)
+        let mut pipeline = Self::new(clock, parsers, history, known, signals)?;
+        pipeline.is_history_behind = is_history_behind;
+        Ok(pipeline)
     }
 
     fn new(
-        catalog: Catalog,
+        clock: Arc<dyn Clock>,
         parsers: ParsePool,
         history: Option<Box<dyn Recorder>>,
         known: Vec<KnownPath>,
@@ -118,7 +137,12 @@ impl Pipeline {
         Ok(Self {
             last_input: InputSeq::default(),
             unresolved: undeleted.map(|known| known.path).collect(),
-            catalog,
+            deadlines: BTreeMap::new(),
+            unrecorded: BTreeMap::new(),
+            resubmitted: BTreeSet::new(),
+            is_history_behind: false,
+            catalog: Catalog::new(clock.as_ref()),
+            clock,
             slots: BTreeMap::new(),
             parsers,
             models: Arc::default(),
@@ -222,10 +246,132 @@ impl Pipeline {
         self.follow(&path, step);
     }
 
-    /// Accepts the late answer of history.
+    /// Accepts the late answer of history. A document that is published already only gets the new
+    /// state of its history, because nothing else changed.
     pub(crate) fn history_finished(&mut self, ack: &HistoryAck) {
+        self.resubmitted.remove(&ack.seq);
+        if self.unrecorded.get(&ack.path) == Some(&ack.seq) {
+            match ack.result {
+                HistoryResult::Committed(_) => self.set_recorded(&ack.path),
+                HistoryResult::Refused => drop(self.unrecorded.remove(&ack.path)),
+                HistoryResult::Lagged => {}
+            }
+        }
         let step = self.publish(&ack.path, ack.seq, &ack.result);
         self.follow(&ack.path, step);
+    }
+
+    fn set_recorded(&mut self, path: &DocumentPath) {
+        self.unrecorded.remove(path);
+        self.catalog.set_history(path, HistoryState::Synced);
+    }
+
+    /// When the next document is published without the answer of history.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let first = self.deadlines.values().next();
+        first.map(|(at, _)| *at)
+    }
+
+    /// Publishes the documents that have waited long enough. Their observations are still recorded.
+    pub(crate) fn publish_late(&mut self) {
+        let now = self.clock.instant();
+        while let Some(entry) = self.deadlines.first_entry()
+            && entry.get().0 <= now
+        {
+            let (seq, (_, path)) = entry.remove_entry();
+            let step = self.publish(&path, seq, &HistoryResult::Lagged);
+            self.follow(&path, step);
+        }
+    }
+
+    // History after a failure.
+
+    pub(crate) fn set_history_behind(&mut self, is_behind: bool) {
+        self.is_history_behind = is_behind;
+    }
+
+    /// Returns whether observations are missing in the history, or may be.
+    pub(crate) fn is_history_behind(&self) -> bool {
+        self.is_history_behind || !self.unrecorded.is_empty()
+    }
+
+    pub(crate) fn replay_history(&mut self) {
+        if let Some(history) = &mut self.history {
+            history.replay();
+        }
+    }
+
+    pub(crate) fn finish_round(&mut self, round: u64) {
+        if let Some(history) = &mut self.history {
+            history.reconciled(round);
+        }
+    }
+
+    /// Number of observations that were handed over again and are not answered yet.
+    pub(crate) fn resubmitted(&self) -> usize {
+        self.resubmitted.len()
+    }
+
+    /// Makes up for a difference between the published state of a document and its history.
+    ///
+    /// Returns whether a scan has to find out what became of the document.
+    pub(crate) fn reconcile(&mut self, path: &DocumentPath, known: Option<&KnownPath>) -> bool {
+        if self.slots.get(path).is_some_and(PathSlot::is_committing) {
+            // Its newest state is on the way.
+            return false;
+        }
+        let Some(published) = self.catalog.get(path).cloned() else {
+            let is_missing = known.is_some_and(|known| known.state != DocumentState::Deleted);
+            if is_missing {
+                self.unresolved.insert(path.clone());
+            }
+            return is_missing;
+        };
+        if published.document.state() == DocumentState::Unknown {
+            // Nothing is recorded, and nothing is missing if the content before was recorded.
+            let version = published.document.version();
+            let last = version.map(|version| &version.fingerprint);
+            if known.is_some_and(|known| known.fingerprint.as_ref() == last) {
+                self.set_recorded(path);
+            }
+            self.unrecorded.remove(path);
+        } else if known.is_some_and(|known| published.is_recorded(known)) {
+            self.set_recorded(path);
+        } else {
+            self.resubmit(path, &published);
+        }
+        false
+    }
+
+    /// Hands the published observation over once more, with its original time.
+    fn resubmit(&mut self, path: &DocumentPath, published: &PublishedDocument) {
+        let document = &published.document;
+        let is_present = document.state() == DocumentState::Present;
+        let seq = self.next_input();
+        let input = HistoryInput {
+            seq,
+            path: path.clone(),
+            state: document.state(),
+            version: document.version().filter(|_| is_present).cloned(),
+            size: document.size().filter(|_| is_present),
+            observed_at: published.changed_at.clone(),
+            source: ObservationSource::Reconcile,
+        };
+        self.catalog.set_history(path, HistoryState::Lagged);
+        self.unrecorded.insert(path.clone(), seq);
+        if let Some(history) = &mut self.history {
+            if history.observe(input).is_none() {
+                self.resubmitted.insert(seq);
+            }
+            if published.observed_at != published.changed_at {
+                history.touch(path, &published.observed_at);
+            }
+        }
+    }
+
+    fn next_input(&mut self) -> InputSeq {
+        self.last_input.0 += 1;
+        self.last_input
     }
 
     /// Notes that somebody has looked at a document.
@@ -238,6 +384,7 @@ impl Pipeline {
     /// Removes a document that exists but does not belong to the workspace.
     pub(crate) fn forget(&mut self, path: &DocumentPath, found: Found) {
         self.unresolved.remove(path);
+        self.unrecorded.remove(path);
         self.update(path, |slot, _, _| slot.abandon(true));
         self.catalog.remove(path);
         self.settle_without_document(path, found);
@@ -366,8 +513,7 @@ impl Pipeline {
         }
         let (observation, document) = self.catalog.prepare(path, candidate);
         self.unresolved.remove(path);
-        self.last_input.0 += 1;
-        let seq = self.last_input;
+        let seq = self.next_input();
         let result = match &mut self.history {
             Some(history) => history.observe(HistoryInput::new(seq, &observation)),
             None => Some(HistoryResult::Lagged),
@@ -378,11 +524,16 @@ impl Pipeline {
             model,
         };
         self.update(path, |slot, _, _| slot.commit(committing));
+        if result.is_none() {
+            let at = self.clock.instant() + HISTORY_LIMIT;
+            self.deadlines.insert(seq, (at, path.clone()));
+        }
         result.map(|result| (seq, result))
     }
 
     /// Shows an observation to clients. All of them see version, metadata and model at once.
     fn publish(&mut self, path: &DocumentPath, seq: InputSeq, result: &HistoryResult) -> Step {
+        self.deadlines.remove(&seq);
         let committed = self.update(path, |slot, _, _| slot.take_committed(seq));
         let Some((committing, is_member)) = committed else {
             return Step::None;
@@ -390,9 +541,17 @@ impl Pipeline {
         if is_member {
             let mut document = committing.document;
             let mut recorded = None;
-            if let HistoryResult::Committed(change) = result {
-                document.history = HistoryState::Synced;
-                recorded = change.as_ref().map(|change| change.kind);
+            // An earlier observation does not matter any more.
+            self.unrecorded.remove(path);
+            match result {
+                HistoryResult::Committed(change) => {
+                    document.history = HistoryState::Synced;
+                    recorded = change.as_ref().map(|change| change.kind);
+                }
+                HistoryResult::Lagged => {
+                    self.unrecorded.insert(path.clone(), seq);
+                }
+                HistoryResult::Refused => {}
             }
             if document.observed_at != document.changed_at
                 && let Some(history) = &mut self.history
@@ -493,7 +652,7 @@ impl Pipeline {
     /// Returns whether nothing is being parsed or recorded.
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        self.slots.values().all(PathSlot::is_idle)
+        self.slots.values().all(PathSlot::is_idle) && self.resubmitted.is_empty()
     }
 }
 

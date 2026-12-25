@@ -501,7 +501,7 @@ pub(super) fn bind(
 }
 
 /// Reads the last recorded state of every document.
-fn known_paths(connection: &Connection, log: &Log) -> rusqlite::Result<Vec<KnownPath>> {
+pub(super) fn known_paths(connection: &Connection, log: &Log) -> rusqlite::Result<Vec<KnownPath>> {
     let mut statement = connection.prepare("SELECT path, current_state, fingerprint FROM paths")?;
     let mut rows = statement.query([])?;
     let mut known = Vec::new();

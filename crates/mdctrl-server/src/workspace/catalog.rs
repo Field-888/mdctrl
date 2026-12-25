@@ -21,6 +21,7 @@ use mdctrl_protocol::{
 use super::read::UnreadableReason;
 use super::scan::FileStamp;
 use crate::dispatch::internal;
+use crate::history::KnownPath;
 use crate::logging::Log;
 use crate::model::{Candidate, Change, Gap, Observed, ParseFailure, Seen};
 use crate::util::Clock;
@@ -145,6 +146,15 @@ impl PublishedDocument {
             Observed::Gap(Gap::Unreadable(reason)) => self.unreadable = Some(*reason),
             Observed::Gap(_) => {}
         }
+    }
+
+    /// Returns whether history knows this state already. A gap has no content to compare.
+    pub(crate) fn is_recorded(&self, known: &KnownPath) -> bool {
+        let state = self.document.state();
+        let fingerprint = known.fingerprint.as_ref();
+        state == known.state
+            && (state != DocumentState::Present
+                || fingerprint.is_some_and(|fingerprint| self.has_content(fingerprint)))
     }
 
     /// Returns whether this was the last readable content.
@@ -347,6 +357,18 @@ impl Catalog {
         if let Some(found) = Arc::make_mut(&mut self.documents).get_mut(path) {
             Arc::make_mut(found).parse = parse;
         }
+    }
+
+    /// Notes whether the last observation of a document is recorded.
+    pub(crate) fn set_history(&mut self, path: &DocumentPath, history: HistoryState) {
+        if let Some(found) = Arc::make_mut(&mut self.documents).get_mut(path) {
+            Arc::make_mut(found).history = history;
+        }
+    }
+
+    /// All documents, including deleted ones.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &DocumentPath> {
+        self.documents.keys()
     }
 
     /// Forgets a document that exists but is no longer part of the workspace.

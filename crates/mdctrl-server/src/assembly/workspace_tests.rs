@@ -43,7 +43,9 @@ use crate::model::parse_document;
 use crate::util::testing::TempDir;
 use crate::util::{Clock, ManualClock, to_timestamp};
 use crate::workspace::testing::{Access, Fs, HookedFs, RealFs, isolated};
-use crate::workspace::{Host, Reconcile, SharedState, WorkspaceLock, initialize, open};
+use crate::workspace::{
+    Host, Reconcile, SharedState, WorkspaceLock, WorkspaceState, initialize, open,
+};
 use crate::{document, history, workspace};
 
 const WINDOW: Duration = Duration::from_millis(250);
@@ -111,8 +113,8 @@ pub(super) struct Fixture {
     core: ServerCore,
     pub(super) inbox: Receiver<CoreMessage>,
     pub(super) state: SharedState,
-    links: ServiceLinks,
-    events: Recorder<ServerEvent>,
+    pub(super) links: ServiceLinks,
+    pub(super) events: Recorder<ServerEvent>,
     threads: Threads,
     lock: WorkspaceLock,
 }
@@ -248,6 +250,15 @@ impl Fixture {
     pub(super) fn settle(&mut self) {
         self.runtime.advance();
         while !self.state.borrow().is_idle() {
+            if self
+                .links
+                .timers
+                .next()
+                .is_some_and(|at| at <= self.clock.instant())
+            {
+                self.runtime.advance();
+                continue;
+            }
             match self.inbox.recv_timeout(Duration::from_secs(20)) {
                 Ok(message) => self.runtime.handle(message),
                 Err(RecvTimeoutError::Timeout) => panic!("the scan does not end"),
@@ -257,6 +268,27 @@ impl Fixture {
         }
         self.clock.advance(WINDOW);
         self.runtime.advance();
+    }
+
+    /// Handles messages until the state is as expected, without what is due afterwards.
+    pub(super) fn run_until(&mut self, is_reached: impl Fn(&WorkspaceState) -> bool) {
+        loop {
+            self.runtime.advance();
+            let message = self.inbox.recv_timeout(Duration::from_secs(20)).unwrap();
+            self.runtime.handle(message);
+            if is_reached(&self.state.borrow()) {
+                return;
+            }
+        }
+    }
+
+    /// Returns whether the status warns that the history is behind.
+    pub(super) fn is_history_behind(&mut self) -> bool {
+        let reply = self.ask::<WorkspaceStatusPrimitive>(WorkspaceStatusRequest {});
+        assert!(reply.is_ok());
+        let codes: Vec<_> = reply.warnings().iter().map(|found| &found.code).collect();
+        assert!(codes.is_empty() || codes == [&history_domain::warnings::LAGGED]);
+        !codes.is_empty()
     }
 
     pub(super) fn reconcile(&mut self) {

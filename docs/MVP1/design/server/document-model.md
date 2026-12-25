@@ -153,6 +153,7 @@ sequenceDiagram
 | --- | --- |
 | 事务已提交 | `synced` |
 | 写入失败，观察进入补记队列 | `lagged` |
+| 观察无法记录，如该路径的历史自相矛盾 | `lagged`，不再等待，也不触发警告 |
 | 1 s 内没有结果，包括历史队列已满、命令仍在待发 | 先按 `lagged` 发布。之后提交成功时更新清单中的状态，由 `history.changed` 通知，不重复发布 `document.changed` |
 
 ### 4.3 是否发布 `document.changed`

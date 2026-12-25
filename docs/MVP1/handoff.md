@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-07 已实现。历史写入失败时，观察目前只标记为 `lagged`，不会补记，监听提示的防抖尚无调用方。下一项是 SV-08，实现滞后与恢复 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08 已实现。监听提示的防抖尚无调用方。下一项是 SV-10，实现索引建库与抽取 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -42,7 +42,7 @@
 | SC-06、SC-07、SC-09 | `server/src/transport/embedded.rs`、`endpoint.rs` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs`、`cli/tests/public_contract.rs` |
 | SC-08、SX-04 | `server/src/policy/mod.rs` | 实现，已由会话调用 | 同文件，`server/src/assembly/session_tests.rs` |
 | SC-10 | `server/src/dispatch/error.rs` | 实现 | 同文件 |
-| SC-11 | `server/src/workspace/service.rs` | 实现，历史与索引的警告随对应任务加入 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
+| SC-11 | `server/src/workspace/service.rs` | 实现，`history.lagged` 警告已加入，索引的警告随对应任务加入 | `server/src/assembly/session_tests.rs`、`workspace_tests.rs` |
 | SC-12 | `server/src/document/` | 实现 | 同上 |
 | SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。没有索引时跨文档锚点不核验，见 SV-13 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
 | SC-14～SC-16 | DTO 与描述符在 `protocol/src/domain/` | 只有协议类型，业务未实现 | 协议往返测试 |
