@@ -7,8 +7,8 @@ use mdctrl_protocol::base::error::INTERNAL;
 use mdctrl_protocol::{ErrorCode, Value, WorkspaceId};
 
 use super::threads::Threads;
-use crate::dispatch::{ServerCore, describe_for_log};
-use crate::logging::Log;
+use crate::dispatch::ServerCore;
+use crate::logging::{LOG_THREAD, LogEnd, LogHandle};
 use crate::transport::TransportHandle;
 use crate::workspace::{ServerFile, ServerState, WorkspaceLock};
 
@@ -17,6 +17,9 @@ pub(super) const SHUTDOWN_LIMIT: Duration = Duration::from_secs(30);
 
 /// Part of the limit that is left for the caller after the dispatcher stops waiting.
 const RESERVED_SHARE: u32 = 20;
+
+/// Time that the log gets at least, also when the other threads have used up the limit.
+const LOG_TIME: Duration = Duration::from_secs(1);
 
 /// Why a shutdown was not clean.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -56,7 +59,7 @@ pub(super) struct RunningServer {
     pub threads: Threads,
     pub server_file: ServerFile,
     pub lock: WorkspaceLock,
-    pub log: Log,
+    pub log: LogHandle,
     /// Time allowed for the shutdown.
     pub limit: Duration,
 }
@@ -65,38 +68,66 @@ impl RunningServer {
     /// Stops everything in the reverse order of the startup. The lock is released last, and only
     /// if no thread is left that could write to the workspace.
     fn close(mut self) -> Result<(), ShutdownError> {
-        let deadline = Instant::now() + self.limit;
+        let started = Instant::now();
+        let deadline = started + self.limit;
+        let log = self.log.log().clone();
+        log.info("the server is shutting down");
+        let result = self.stop(deadline);
+        match &result {
+            Ok(()) => log.info_after("the server has stopped", started.elapsed()),
+            Err(error) => log.error(&error.to_string()),
+        }
+        // Everything that writes to the log has ended or is given up, and the workspace is still
+        // locked.
+        let end = self.log.stop(deadline.max(Instant::now() + LOG_TIME));
+        if end == LogEnd::Stuck || matches!(result, Err(ShutdownError::Threads(_))) {
+            self.lock.leak_until_exit();
+        } else {
+            drop(self.lock);
+        }
+        match end {
+            LogEnd::Written => result,
+            LogEnd::Failed => result.and(Err(ShutdownError::Cleanup { stage: "logging" })),
+            LogEnd::Stuck => {
+                let mut names = match result {
+                    Err(ShutdownError::Threads(names)) => names,
+                    _ => Vec::new(),
+                };
+                names.push(LOG_THREAD.to_owned());
+                Err(ShutdownError::Threads(names))
+            }
+        }
+    }
+
+    /// Ends everything that uses the workspace, except for the log.
+    fn stop(&mut self, deadline: Instant) -> Result<(), ShutdownError> {
+        let log = self.log.log().clone();
         let mut failed_stage = None;
         if let Some(transport) = &self.transport {
             transport.begin_drain();
         }
-        self.server_file.write(ServerState::Draining, &self.log);
+        self.server_file.write(ServerState::Draining, &log);
         // The dispatcher gives up a little earlier, so that it does not count as stuck itself.
         self.core
             .request_shutdown(deadline - self.limit / RESERVED_SHARE);
         let outcome = self.threads.wait(deadline);
         for name in &outcome.panicked {
-            self.log.error(&format!("thread {name} panicked"));
+            log.error(&format!("thread {name} panicked"));
             failed_stage.get_or_insert("threads");
         }
         if let Some(transport) = self.transport.take()
             && let Err(report) = transport.stop(deadline)
         {
-            let cause = describe_for_log(&report);
-            self.log
-                .error(&format!("the transport failed to stop: {cause}"));
+            log.failed("the end of the transport", &report);
             failed_stage.get_or_insert("transport");
         }
         if !outcome.stuck.is_empty() {
-            self.lock.leak_until_exit();
             return Err(ShutdownError::Threads(outcome.stuck));
         }
         if let Err(error) = self.server_file.remove() {
-            self.log
-                .error(&format!("cannot remove server.json: {}", error.kind()));
+            log.error(&format!("cannot remove server.json: {}", error.kind()));
             failed_stage.get_or_insert("server_file");
         }
-        drop(self.lock);
         failed_stage.map_or(Ok(()), |stage| Err(ShutdownError::Cleanup { stage }))
     }
 }
@@ -145,11 +176,7 @@ impl ServerHandle {
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        let Some(log) = self.running.as_ref().map(|running| running.log.clone()) else {
-            return;
-        };
-        if let Err(error) = self.close_running() {
-            log.error(&format!("shutdown on drop: {error}"));
-        }
+        // The log tells what went wrong. Nobody else can be told.
+        let _ = self.close_running();
     }
 }

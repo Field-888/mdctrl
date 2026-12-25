@@ -13,7 +13,7 @@ use mdctrl_protocol::{CoverageReason, DocumentPath};
 
 use super::anchor::Anchor;
 use super::boundary_tests::git;
-use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
+use super::fs::{Appending, Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::path::{Listings, Presence, WorkspaceHandle};
 use super::read::{ReadOutcome, SourceBytes, UnreadableReason};
 use super::rules::ScanRules;
@@ -806,6 +806,9 @@ impl Fs for Unsteady {
     fn append(&self, _: &Path, _: &FsMetadata, _: &[u8]) -> io::Result<()> {
         panic!("a read must not change anything")
     }
+    fn open_append(&self, _: &Path, _: Option<&FsMetadata>) -> io::Result<Appending> {
+        panic!("a read must not change anything")
+    }
     fn remove_file(&self, _: &Path) -> io::Result<()> {
         panic!("a read must not change anything")
     }
@@ -1007,6 +1010,9 @@ mod unix {
             panic!("a lookup must not change anything")
         }
         fn append(&self, _: &Path, _: &FsMetadata, _: &[u8]) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+        fn open_append(&self, _: &Path, _: Option<&FsMetadata>) -> io::Result<Appending> {
             panic!("a lookup must not change anything")
         }
         fn remove_file(&self, _: &Path) -> io::Result<()> {

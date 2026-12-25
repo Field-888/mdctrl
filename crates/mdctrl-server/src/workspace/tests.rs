@@ -18,7 +18,7 @@ use mdctrl_core::{
 use mdctrl_protocol::domain::workspace::WorkspaceState;
 use mdctrl_protocol::{ErrorInfo, Value};
 
-use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
+use super::fs::{Appending, Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::lock::{LockError, WorkspaceLock};
 use super::open::{Host, OpenedWorkspace, initialize, open};
 use super::root::discover_root;
@@ -323,6 +323,9 @@ impl Fs for AbortingFs {
     }
     fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()> {
         self.count(RealFs.append(path, expected, bytes))
+    }
+    fn open_append(&self, path: &Path, found: Option<&FsMetadata>) -> io::Result<Appending> {
+        RealFs.open_append(path, found)
     }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         RealFs.remove_file(path)

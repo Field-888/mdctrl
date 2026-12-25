@@ -246,7 +246,7 @@ impl Worker {
                 match (extract(&model), version) {
                     (Ok(texts), Some(version)) => {
                         for defect in &texts.defects {
-                            let log = &self.place.log;
+                            let log = self.place.log.for_path(path);
                             log.error(&format!("a link of {path} is not indexed: {defect}"));
                         }
                         let size = document.size().unwrap_or_default();
@@ -263,9 +263,8 @@ impl Worker {
                         // One document with a defect does not keep the others out of the index.
                         let reason = result.err().map(|error| error.to_string());
                         let reason = reason.unwrap_or_default();
-                        self.place
-                            .log
-                            .error(&format!("the texts of {path} cannot be found: {reason}"));
+                        let log = self.place.log.for_path(path);
+                        log.error(&format!("the texts of {path} cannot be found: {reason}"));
                         Some(CoverageReason::ReadFailed)
                     }
                 }

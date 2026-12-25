@@ -347,7 +347,7 @@ fn write_all(
             Ok(written) => acks.extend(written),
             Err(failure) if is_refused(&failure) => {
                 let (path, reason) = (&input.path, failure.reason);
-                place.log.error(&format!(
+                place.log.for_path(path).error(&format!(
                     "an observation of {path} cannot be recorded: {reason}"
                 ));
                 acks.push(HistoryAck {

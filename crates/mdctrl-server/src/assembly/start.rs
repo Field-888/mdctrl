@@ -1,7 +1,7 @@
 //! Startup sequence.
 
 use std::sync::Arc;
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::Instant;
 
 use mdctrl_core::{Bus, ErrorReport, Workspace};
@@ -20,9 +20,10 @@ use super::subscriptions::{EventOutlet, FOLLOW_UP_LIMIT, FollowUpQueue, PathSign
 use super::threads::{
     CORE_CAPACITY, DISPATCH_THREAD, QUERY_CAPACITY, QUERY_THREADS, Threads, WorkerPool,
 };
-use crate::dispatch::{CoreSetup, ServerCore, WorkerInbox, internal};
+use crate::dispatch::{CoreMessage, CoreSetup, ServerCore, WorkerInbox, internal};
 use crate::history::{HistoryDatabase, HistoryPlace};
 use crate::index::{IndexAccess, IndexPlace};
+use crate::logging::LogPlace;
 use crate::transport::{self, EmbeddedClient};
 use crate::util::IdSource;
 use crate::workspace::{
@@ -101,6 +102,12 @@ pub(super) fn start_with(
     services: impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> + Send + 'static,
 ) -> Result<(ServerHandle, EmbeddedClient), ErrorReport> {
     let start = options.root_hint.as_ref().unwrap_or(&options.cwd);
+    // Until the lock is held, the log only collects. If it is never held, nothing is written.
+    let log = host.log.start(Arc::clone(&host.clock));
+    let host = &Host {
+        log: log.log().clone(),
+        ..host.clone()
+    };
     let (lock, opened) = open(host, start, options.mode)?;
     let info = opened.info();
     let OpenedWorkspace {
@@ -110,6 +117,17 @@ pub(super) fn start_with(
         server_file,
         anchor,
     } = opened;
+    let place = LogPlace {
+        fs: Arc::clone(&host.fs),
+        anchor: anchor.clone(),
+        instance_id: server_file.instance_id().to_owned(),
+    };
+    log.open(place, &config.active().effective.logging);
+    host.log.info(&format!(
+        "mdctrl {} has locked the workspace, mode {:?}",
+        env!("CARGO_PKG_VERSION"),
+        options.mode
+    ));
     let ids = Arc::new(IdSource::default());
     let (core, inbox) = ServerCore::new(CoreSetup {
         catalog: catalog.clone(),
@@ -119,18 +137,72 @@ pub(super) fn start_with(
         capacity: CORE_CAPACITY,
     });
     let lock_info = server_file.lock_info();
-    let threads = Threads::default();
+    let threads = Threads::new(host.log.clone());
     let running = RunningServer {
         transport: None,
         core: core.clone(),
         threads: threads.clone(),
         server_file,
         lock,
-        log: host.log.clone(),
+        log,
         limit: SHUTDOWN_LIMIT,
     };
     let mut handle = ServerHandle::new(core.workspace_info().workspace_id, running);
-    let history = match options.mode {
+    let locked = LockedServer {
+        mode: options.mode,
+        catalog,
+        workspace,
+        display_name,
+        config,
+        anchor,
+        core,
+        inbox,
+        ids,
+        lock_info,
+        threads,
+    };
+    // The handle is dropped after this, so the log is still written.
+    let client = start_locked(host, locked, &mut handle, services)
+        .inspect_err(|report| host.log.failed("the start", report))?;
+    host.log.info("the server is ready");
+    Ok((handle, client))
+}
+
+/// Parts of a server whose workspace is locked.
+struct LockedServer {
+    mode: StartupMode,
+    catalog: PrimitiveRegistry,
+    workspace: Workspace,
+    display_name: String,
+    config: ConfigStore,
+    anchor: Anchor,
+    core: ServerCore,
+    inbox: Receiver<CoreMessage>,
+    ids: Arc<IdSource>,
+    lock_info: LockInfo,
+    threads: Threads,
+}
+
+fn start_locked(
+    host: &Host,
+    server: LockedServer,
+    handle: &mut ServerHandle,
+    services: impl FnOnce(ServiceContext) -> Result<Vec<ServiceSpec>, ErrorReport> + Send + 'static,
+) -> Result<EmbeddedClient, ErrorReport> {
+    let LockedServer {
+        mode,
+        catalog,
+        workspace,
+        display_name,
+        config,
+        anchor,
+        core,
+        inbox,
+        ids,
+        lock_info,
+        threads,
+    } = server;
+    let history = match mode {
         StartupMode::Full => {
             let place = HistoryPlace::new(host, &anchor, workspace.id());
             let database = place.open()?;
@@ -139,7 +211,7 @@ pub(super) fn start_with(
         StartupMode::Inspect => None,
     };
     let index = IndexPlace::new(host, &anchor, &config.active().effective.index);
-    let index = Some(match options.mode {
+    let index = Some(match mode {
         StartupMode::Full => index.open(),
         StartupMode::Inspect => index.inspect(),
     });
@@ -152,7 +224,7 @@ pub(super) fn start_with(
 
     let worker_inbox = core.worker_inbox();
     let (ready_sender, ready) = sync_channel(1);
-    let (mode, host) = (options.mode, host.clone());
+    let host = host.clone();
     let log = host.log.clone();
     threads.clone().spawn(DISPATCH_THREAD, move || {
         // The transport announces the end of the server when the last outlet is gone. Values are
@@ -220,9 +292,9 @@ pub(super) fn start_with(
     if let Some(running) = handle.running_mut() {
         running
             .server_file
-            .write(ServerState::Serving, &running.log);
+            .write(ServerState::Serving, running.log.log());
     }
-    Ok((handle, client))
+    Ok(client)
 }
 
 fn build_bus(

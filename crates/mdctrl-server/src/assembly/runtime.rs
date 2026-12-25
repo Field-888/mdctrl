@@ -25,7 +25,7 @@ use super::subscriptions::{EventOutlet, FollowUpQueue, PathSignals, TimerQueue};
 use super::threads::{FOLLOW_UPS_PER_ROUND, Threads, WorkerPool};
 use crate::dispatch::{
     CancelToken, CoreMessage, InternalCommand, PathReady, QueryContext, RequestMessage,
-    ServerError, WorkerInbox, WorkerMessage, describe_for_log, internal,
+    ServerError, WorkerInbox, WorkerMessage, internal,
 };
 use crate::logging::Log;
 use crate::util::Clock;
@@ -102,7 +102,7 @@ impl Pending {
     fn finish(self, reply: Reply<Value>) {
         // Stops a task that is still running for this request.
         self.cancel.cancel();
-        self.message.complete(reply);
+        self.encoder.answer(self.message, reply);
     }
 }
 
@@ -218,8 +218,7 @@ impl Runtime {
     fn command(&mut self, command: Box<dyn InternalCommand>) {
         let name = command.name();
         if let Err(report) = command.dispatch(&mut self.bus) {
-            self.log
-                .error(&format!("{name} failed: {}", describe_for_log(&report)));
+            self.log.failed(name, &report);
         }
     }
 
@@ -228,15 +227,20 @@ impl Runtime {
             request_id: message.context.request_id.clone(),
             primitive: message.request.primitive.clone(),
             max_message_bytes: self.max_message_bytes,
-            log: self.log.clone(),
+            log: self.log.for_request(
+                &message.context.session_id,
+                &message.context.request_id,
+                &message.request.primitive,
+            ),
+            received: Instant::now(),
         };
         // Checked before anything runs, so a timeout proves that no job was started.
         if message.context.deadline <= self.clock.instant() {
-            return message.complete(ServerError::Timeout.into());
+            return encoder.answer(message, ServerError::Timeout.into());
         }
         let Some(route) = self.routes.get(&message.request.primitive) else {
             let error = UnsupportedPrimitive(message.request.primitive.clone());
-            return message.complete(encoder.failure(ErrorReport::new(error)));
+            return encoder.answer(message, encoder.failure(ErrorReport::new(error)));
         };
         let job = message.context.job.as_ref().map(|job| job.cancel.clone());
         let bus = &mut self.bus;
@@ -255,17 +259,17 @@ impl Runtime {
                 // Writes the cause of an internal error to the log.
                 encoder.failure(report);
             }
-            return message.complete(ServerError::Timeout.into());
+            return encoder.answer(message, ServerError::Timeout.into());
         }
         let (task, waiting) = match result {
-            Err(report) => return message.complete(encoder.failure(report)),
+            Err(report) => return encoder.answer(message, encoder.failure(report)),
             Ok(Dispatched::Reply(reply)) => {
                 if let Some(cancel) = job.filter(|_| reply.is_ok()) {
                     self.state.jobs.retain(|(_, cancel)| cancel.is_shared());
                     let session_id = message.context.session_id.clone();
                     self.state.jobs.push((session_id, cancel));
                 }
-                return message.complete(reply);
+                return encoder.answer(message, reply);
             }
             Ok(Dispatched::Run(task)) => (Some(task), None),
             Ok(Dispatched::Wait {

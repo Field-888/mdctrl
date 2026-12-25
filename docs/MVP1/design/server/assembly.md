@@ -583,7 +583,7 @@ sequenceDiagram
   D->>B: 历史线程提交已接受的观察后停止
   D-->>H: 分派线程退出，Bus 释放
   H->>T: 关闭通道，client 此后得到 Disconnected
-  H->>H: 删除 server.json，排空日志
+  H->>H: 删除 server.json，排空日志并等待日志线程
   H->>H: 最后释放工作区锁
 ```
 
@@ -621,24 +621,35 @@ sequenceDiagram
 
 ## 9 日志
 
-文件名、轮转大小、保留天数、字段与脱敏规则直接采用[长期日志设计](../../../crates/mdctrl-server/logging.md)。本节只写 MVP1 的实现方式。
+文件名、轮转大小、保留天数、字段与脱敏规则直接采用[长期日志设计](../../../crates/mdctrl-server/logging.md)。本节只写 MVP1 的实现方式，以及与长期设计不同的一处：panic 只记录位置。
 
 ```rust
-pub(crate) struct LogHandle { /* sender, dropped counter, reload handle */ }
-
-pub(crate) fn install(buffer: usize) -> LogHandle;
-impl LogHandle {
-    pub(crate) fn open(&self, dir: &Path, config: &LoggingConfig, instance: &InstanceId);
+/// Handle that every part of a server reports to. Cheap to clone.
+pub(crate) struct Log { /* subscriber of this server, request or job span */ }
+impl Log {
+    pub(crate) fn start(&self, clock: Arc<dyn Clock>) -> LogHandle;
+    pub(crate) fn error(&self, message: &str);          // also warn, info, debug
+    pub(crate) fn failed(&self, what: &str, report: &ErrorReport);
+    pub(crate) fn for_request(&self, ..) -> Log;        // also for_job, for_path
     pub(crate) fn reload(&self, config: &LoggingConfig);
-    pub(crate) fn discard(&self);
-    pub(crate) fn flush_and_stop(&self, timeout: Duration) -> bool;
+}
+
+/// Owner of the thread and the file. Dropping it without `open` discards the buffer.
+pub(crate) struct LogHandle { /* log, queue, thread */ }
+impl LogHandle {
+    pub(crate) fn open(&self, place: LogPlace, config: &LoggingConfig);
+    pub(crate) fn stop(self, deadline: Instant) -> LogEnd;  // Written, Failed, Stuck
 }
 ```
 
-- `tracing` 的全局订阅者每个进程只能安装一次。`install` 使用 `OnceLock` 保证幂等，订阅者把事件写给当前实例的队列，没有实例时丢弃。同一进程先后启动两次 server 可以正常切换文件。宿主已经安装了其他订阅者时不再安装，server 不写日志文件，也不报错。
-- 取锁前的事件进入 256 条的内存缓冲。取锁成功后 `open` 写出缓冲，失败则 `discard`。因此不会有两个进程同时写同一个日志文件。
-- 事件在投递前完成字段过滤和格式化，队列里不保存正文。绝对路径、查询串和 frontmatter 值不允许作为字段，脱敏函数再处理 `message` 与 `source` 文本。
-- 队列满时丢弃新事件并计数，恢复后写一条 `logging.dropped`。磁盘不可写时停止写入，每 60 s 重试一次。日志故障不改变请求结果。
+- 每个 server 有自己的 `tracing` 订阅者，`Log` 只在写事件时把它设为当前线程的订阅者。不安装全局订阅者：同一进程可以同时运行多个 server 而不混写，宿主自己的订阅者也不受影响。代价是 server 的代码必须经 `Log` 写日志，直接使用 `tracing::info!` 的事件会交给宿主。
+- 取锁前的事件进入 256 条的内存缓冲。取锁成功后 `open` 按配置的级别写出缓冲，失败时句柄被丢弃，缓冲随之丢弃。因此不会有两个进程同时写同一个日志文件。
+- 事件在投递前完成脱敏和格式化，队列里只有可以写入文件的行。脱敏在生成行的唯一入口对全部文本字段执行：工作区内的绝对路径改为相对路径，其他绝对路径改为 `<outside-workspace>`，常见密钥格式、名称像密钥的键值、URL 中的凭据与邮箱改为占位符，控制字符与改变书写方向的字符转义，每个字段最多 4 KiB。`path` 来自 `DocumentPath`，只转义和截短。没有登记的字段不写入。
+- 队列满时丢弃新事件并计数，恢复后写一条 `logging.dropped`。磁盘不可写时停止写入，每 60 s 重试一次。日志故障不改变请求结果。`logs/` 不存在时不写日志，也不算失败，因为 `Inspect` 不创建目录。
+- 每批写入前核对工作区与锁没有被替换，当前文件仍在原位。`server.log` 是符号链接或有其他硬链接时不写，避免改动工作区外的文件。上次进程留下的半行先补上换行。
+- `target` 由调用位置得出，只有 crate 内的模块路径，不含构建机上的目录。
+- 日志线程 `mdctrl-log` 单独登记。其他线程全部结束、`server.json` 删除后才停止它，然后释放锁，所以关闭过程中的错误也能写入。截止时间已经用完时仍给它 1 s。它没有按时结束时按[第 8.2 节](#82-超时与异常)处理锁；结束时仍有内容写不出去，返回 `internal`，`details.stage` 为 `logging`。
+- panic hook 每个进程安装一次，只记录 server 线程的 panic 位置，然后交给原来的 hook。message 不写入日志：标准库在字符串切片等错误中会引用原文，可能带出文档正文。
 - server 在任何情况下都不写 stdout 和 stderr，终端属于 TUI 和 CLI。
 
 ## 10 实现顺序与验证

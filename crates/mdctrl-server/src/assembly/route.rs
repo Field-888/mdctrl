@@ -1,5 +1,7 @@
 //! Translation between wire requests and typed bus messages.
 
+use std::time::Instant;
+
 use mdctrl_core::{Bus, BusCommand, BusQuery, CommandId, ErrorReport, QueryId};
 use mdctrl_protocol::validate::check_message_size;
 use mdctrl_protocol::{
@@ -9,7 +11,7 @@ use mdctrl_protocol::{
 
 use crate::dispatch::{
     Answer, JobTicket, PathReady, QueryContext, QueryOutput, QueryTask, RequestMessage,
-    RequestScope, ServerError, describe_for_log, internal, report_to_error_info,
+    RequestScope, ServerError, internal, report_to_error_info,
 };
 use crate::logging::Log;
 
@@ -165,10 +167,19 @@ pub(crate) struct Encoder {
     pub request_id: RequestId,
     pub primitive: PrimitiveId,
     pub max_message_bytes: ByteSize,
+    /// Names the request in every record.
     pub log: Log,
+    pub received: Instant,
 }
 
 impl Encoder {
+    /// Sends the answer and notes it in the log.
+    pub(crate) fn answer(&self, message: RequestMessage, reply: Reply<Value>) {
+        let code = reply.error().map(|error| error.code.as_ref());
+        self.log.answered(code, self.received.elapsed());
+        message.complete(reply);
+    }
+
     /// Encodes a result, checks its size and projects failures.
     pub(crate) fn encode<P: Primitive>(
         &self,
@@ -182,9 +193,7 @@ impl Encoder {
     /// Projects a failure. The cause of an internal error goes to the log only.
     pub(crate) fn failure(&self, report: ErrorReport) -> Reply<Value> {
         if report.primary().code() == mdctrl_protocol::base::error::INTERNAL {
-            let cause = describe_for_log(&report);
-            self.log
-                .error(&format!("{} failed: {cause}", self.primitive));
+            self.log.failed(self.primitive.as_ref(), &report);
         }
         self.fit(report_to_error_info(report))
     }

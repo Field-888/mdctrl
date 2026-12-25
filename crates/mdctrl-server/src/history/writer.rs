@@ -244,7 +244,7 @@ impl Batch<'_> {
             match self.record(input) {
                 Ok(change) => HistoryResult::Committed(change),
                 Err(RecordError::Rebuild(reason)) => {
-                    self.log.error(&format!(
+                    self.log.for_path(&input.path).error(&format!(
                         "the history of {} is not continued: {reason}",
                         input.path
                     ));

@@ -82,6 +82,7 @@ impl ParseJob {
             let model = parse(Arc::clone(&self.source.text)).map_err(|error| {
                 let failure = classify(&error);
                 if failure == ParseFailure::Internal {
+                    let log = log.for_path(&self.path);
                     log.error(&format!("cannot parse {}: {error}", self.path));
                 }
                 failure

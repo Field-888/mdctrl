@@ -3,7 +3,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mdctrl_protocol::JobId;
 use mdctrl_protocol::domain::index::{IndexState, IndexStatus};
@@ -179,10 +179,20 @@ impl Worker {
                 }
                 IndexMessage::Stop => return,
             };
+            let log = self.place.log.for_job(&job_id);
+            let started = Instant::now();
             let report = match self.build(inbox, &snapshot, workspace) {
-                Ok((opened, state)) => IndexReport::Built(Box::new(self.publish(opened, state))),
+                Ok((opened, state)) => {
+                    let status = self.publish(opened, state);
+                    let what = format!("the index of {} documents is built", status.documents);
+                    log.info_after(&what, started.elapsed());
+                    IndexReport::Built(Box::new(status))
+                }
                 Err(BuildError::Cancelled) => return,
-                Err(BuildError::Failed(reason)) => IndexReport::Failed { job_id, reason },
+                Err(BuildError::Failed(reason)) => {
+                    log.error(&format!("the index was not built: {reason}"));
+                    IndexReport::Failed { job_id, reason }
+                }
             };
             inbox.send(WorkerMessage::Command(Box::new(report)));
         }

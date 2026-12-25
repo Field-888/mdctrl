@@ -1796,6 +1796,9 @@ fn a_server_whose_threads_panicked_shuts_down() {
 
 /// Content of every file except the lock and the server file, which any server writes.
 pub(super) fn contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    // Every server writes these, whatever its mode.
+    let own =
+        ["lock", "server.json", "logs/server.log"].map(|name| Path::new(".mdctrl").join(name));
     let mut found = std::collections::BTreeMap::new();
     let mut directories = vec![root.to_path_buf()];
     while let Some(directory) = directories.pop() {
@@ -1803,7 +1806,7 @@ pub(super) fn contents(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u
             let path = entry.unwrap().path();
             if path.is_dir() {
                 directories.push(path);
-            } else if !path.ends_with(".mdctrl/lock") && !path.ends_with(".mdctrl/server.json") {
+            } else if !own.iter().any(|name| path.ends_with(name)) {
                 found.insert(path.clone(), std::fs::read(path).unwrap());
             }
         }

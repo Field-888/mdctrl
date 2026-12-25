@@ -40,7 +40,7 @@ pub(crate) use anchor::Anchor;
 pub(crate) use catalog::{Catalog, Listing, PublishedDocument, ScanProgress, WorkspaceSnapshot};
 pub(crate) use changes::{ChangeError, Changes};
 pub(crate) use config::ConfigStore;
-pub(crate) use fs::{Fs, FsKind, probe};
+pub(crate) use fs::{Appending, Fs, FsKind, probe};
 pub(crate) use link_target::{
     LinkSource, TargetEvidence, TargetPath, classify_link, materialize_link, resolve_link,
     resolve_target, shown_target,

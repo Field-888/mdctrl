@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -32,6 +32,9 @@ pub(crate) trait Fs: Send + Sync {
     /// Adds bytes to the end of the file that `expected` describes. Fails and changes nothing when
     /// the path leads to another file, or when the file has changed.
     fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()>;
+    /// Opens a file for adding to its end. `found` describes the file that is there, or tells that
+    /// there is none. Fails when that is no longer true.
+    fn open_append(&self, path: &Path, found: Option<&FsMetadata>) -> io::Result<Appending>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     /// Renames a file within its directory. Never overwrites an existing entry.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
@@ -40,6 +43,21 @@ pub(crate) trait Fs: Send + Sync {
 /// Open file.
 pub(crate) trait FsFile: Read + Send {
     fn metadata(&self) -> io::Result<FsMetadata>;
+}
+
+/// File that is only written at its end.
+pub(crate) trait AppendFile: Write + Send {
+    /// Makes everything durable that was written.
+    fn sync(&self) -> io::Result<()>;
+}
+
+/// Result of [`Fs::open_append`].
+pub(crate) struct Appending {
+    pub file: Box<dyn AppendFile>,
+    pub identity: Option<(u64, u64)>,
+    pub size: u64,
+    /// The file does not end with a line break.
+    pub is_torn: bool,
 }
 
 /// Kind of a directory entry.
@@ -119,6 +137,12 @@ impl FsFile for File {
     }
 }
 
+impl AppendFile for File {
+    fn sync(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
 impl Fs for RealFs {
     fn open(&self, path: &Path) -> io::Result<Box<dyn FsFile>> {
         Ok(Box::new(File::open(path)?))
@@ -168,6 +192,27 @@ impl Fs for RealFs {
         }
         file.write_all(bytes)?;
         file.sync_all()
+    }
+
+    fn open_append(&self, path: &Path, found: Option<&FsMetadata>) -> io::Result<Appending> {
+        let mut options = File::options();
+        options.read(true).append(true).create_new(found.is_none());
+        let mut file = options.open(path)?;
+        let opened = FsMetadata::from(file.metadata()?);
+        if found.is_some_and(|found| found.identity != opened.identity) {
+            return Err(io::Error::other("the file was replaced"));
+        }
+        let mut last = *b"\n";
+        if opened.size > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+        }
+        Ok(Appending {
+            file: Box::new(file),
+            identity: opened.identity,
+            size: opened.size,
+            is_torn: last != *b"\n",
+        })
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {

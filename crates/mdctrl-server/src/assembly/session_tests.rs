@@ -43,7 +43,7 @@ use crate::index::IndexStep;
 use crate::transport::{ClientError, EmbeddedClient, ServerMessage};
 use crate::util::testing::{TestChild, child_task};
 use crate::workspace::Host;
-use crate::workspace::testing::RealFs;
+use crate::workspace::testing::{Access, HookedFs, RealFs};
 
 /// Longer than anything here takes. Only a failure waits for it.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -908,6 +908,99 @@ fn a_client_reads_the_list_page_by_page() {
     }
     client.close().unwrap();
     handle.shutdown().unwrap();
+}
+
+/// Every record in the JSON log of a workspace.
+fn log_records(root: &Path) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(root.join(".mdctrl/logs/server.jsonl")).unwrap();
+    let lines = text.lines();
+    lines
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+const DEBUG_LOG: &str = "[logging]\nlevel = \"debug\"\nformat = \"json\"\n";
+
+/// The part of A-02 and A-14 that needs a whole server.
+#[test]
+fn a_server_writes_its_log_until_the_end() {
+    let prepared = Prepared::new(Arc::new(RealFs));
+    let root = prepared.directory.path();
+    prepared
+        .directory
+        .write(".mdctrl/config/local.toml", DEBUG_LOG);
+    prepared.directory.write("a.md", "# Private words\n");
+    let start = |mode| {
+        let options = prepared.options(mode);
+        let catalog = match mode {
+            StartupMode::Full => catalog(),
+            StartupMode::Inspect => build_catalog(mode).unwrap(),
+        };
+        start_with(&prepared.host, &options, catalog, build_services)
+    };
+    let (handle, mut client, welcome) = connect(start(StartupMode::Full));
+    wait_for_scan(&mut client);
+    assert!(ask::<DocumentOutlinePrimitive>(&mut client, outline()).is_ok());
+    let missing = DocumentMetadataRequest {
+        path: DocumentPath::new("private.md").unwrap(),
+    };
+    let reply = ask::<DocumentMetadataPrimitive>(&mut client, missing);
+    assert_eq!(code(&reply), "document.not_found");
+    // The one without the lock writes nothing.
+    assert_eq!(error_code(start(StartupMode::Full)), "workspace.locked");
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+
+    let records = log_records(root);
+    let instance_id = &records[0]["instance_id"];
+    assert!(
+        records
+            .iter()
+            .all(|line| line["instance_id"] == *instance_id)
+    );
+    let message = |line: &serde_json::Value| line["message"].as_str().unwrap().to_owned();
+    assert!(message(&records[0]).ends_with("has locked the workspace, mode Full"));
+    assert_eq!(message(records.last().unwrap()), "the server has stopped");
+    let failed = records
+        .iter()
+        .find(|line| line["code"] == "document.not_found")
+        .unwrap();
+    assert_eq!(failed["level"], "debug");
+    assert_eq!(failed["primitive"], "document.metadata");
+    assert_eq!(failed["session_id"], welcome.session_id.as_ref());
+    assert!(failed["request_id"].is_string() && failed["duration_ms"].is_number());
+    let text = std::fs::read_to_string(root.join(".mdctrl/logs/server.jsonl")).unwrap();
+    assert!(!text.contains("rivate") && !text.contains(&*root.to_string_lossy()));
+
+    // Another run continues the file, also when it only looks at the workspace.
+    let (handle, _client) = start(StartupMode::Inspect).unwrap();
+    handle.shutdown().unwrap();
+    let more = log_records(root);
+    assert_eq!(more[..records.len()], records);
+    assert!(message(&more[records.len()]).ends_with("mode Inspect"));
+}
+
+/// A-14: a full disk changes no answer. Only the end of the server tells that records are missing.
+#[test]
+fn a_log_that_cannot_be_written_disturbs_nobody() {
+    let prepared = Prepared::new(HookedFs::shared(|access, _| match access {
+        Access::Append => Err(std::io::ErrorKind::StorageFull.into()),
+        _ => Ok(()),
+    }));
+    let options = prepared.options(StartupMode::Full);
+    let start = || start_with(&prepared.host, &options, catalog(), build_services);
+    let (handle, mut client, _) = connect(start());
+    wait_for_scan(&mut client);
+    assert!(ask::<DocumentOutlinePrimitive>(&mut client, outline()).is_ok());
+    client.close().unwrap();
+    let info = report_to_error_info(handle.shutdown().unwrap_err());
+    let stage = Value::Object([("stage".to_owned(), Value::String("logging".into()))].into());
+    assert_eq!(
+        (info.code.as_ref(), info.details),
+        ("internal", Some(stage))
+    );
+    // The workspace is free again.
+    drop(start().unwrap());
 }
 
 /// The index belongs to the server, not to the client that is connected while it is built.

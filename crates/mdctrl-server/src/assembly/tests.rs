@@ -1335,7 +1335,9 @@ fn commands_that_fail_are_logged_and_do_not_stop_the_server() {
     harness.step();
     let log = harness.log.lock().unwrap();
     assert_eq!(log.len(), 2);
-    assert!(log[0].contains("workspace.reconcile failed") && log[0].contains("<path>"));
+    assert!(
+        log[0].contains("workspace.reconcile failed") && log[0].contains("<outside-workspace>")
+    );
     assert!(log[1].contains("unknown command"));
 }
 

@@ -19,6 +19,7 @@ pub(crate) use self::core::{CoreMessage, CoreSetup, DispatchError, ServerCore};
 pub use self::error::report_to_error_info;
 pub(crate) use self::error::{
     ReportError, ServerError, describe_for_log, internal, is_retryable, redact_key_path,
+    replace_paths,
 };
 pub(crate) use self::event::{EventSink, ServerEvent};
 pub(crate) use self::output::{

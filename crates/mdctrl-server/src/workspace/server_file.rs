@@ -102,6 +102,11 @@ impl ServerFile {
         }
     }
 
+    /// Identifies this run of the server in its file and in its log.
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.content.instance_id
+    }
+
     /// Holder information of this server for `workspace.status`.
     pub(crate) fn lock_info(&self) -> LockInfo {
         LockInfo {

@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-13 已实现。监听提示的防抖与索引的批次写入尚无调用方。下一项是 SV-14，实现监听与对账 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-13、SV-17 已实现。监听提示的防抖与索引的批次写入尚无调用方。下一项是 SV-14，实现监听与对账 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 任务 2、3 的会话、请求表、取消与事件投递已实现，后续见 [clients 任务](design/clients/tasks.md) |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -37,7 +37,7 @@
 | FC-05、FC-07 | 无 | 未实现，属 FD-10 与 clients 4、5 | 尚未覆盖 |
 | SC-01 | `server/src/assembly/start.rs`、`options.rs`，`workspace/` | 实现 | `server/tests/public_api.rs`、`cli/tests/public_contract.rs`、`server/src/workspace/tests.rs` |
 | SC-02、SC-03 | `server/src/assembly/start.rs`，目录在 `catalog.rs` | 部分，`Inspect` 已可从公共入口启动，`Full` 仍返回 `internal`，见第 3 节 | `server/tests/public_api.rs`、`server/src/assembly/session_tests.rs`、`workspace_tests.rs`、`catalog.rs` |
-| SC-04、SX-08 | `server/src/assembly/shutdown.rs`、`transport/mod.rs` | 实现，包括线程、`server.json` 与工作区锁 | `server/src/assembly/session_tests.rs`、`tests.rs`、`workspace_tests.rs`、`transport/tests.rs` |
+| SC-04、SX-08 | `server/src/assembly/shutdown.rs`、`transport/mod.rs`、`logging/` | 实现，包括线程、`server.json`、日志与工作区锁 | `server/src/logging/tests.rs`、`server/src/assembly/session_tests.rs`、`tests.rs`、`workspace_tests.rs`、`transport/tests.rs` |
 | SC-05 | `server/src/transport/` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
 | SC-06、SC-07、SC-09 | `server/src/transport/embedded.rs`、`endpoint.rs` | 实现 | `transport/tests.rs`、`server/src/assembly/session_tests.rs`、`cli/tests/public_contract.rs` |
 | SC-08、SX-04 | `server/src/policy/mod.rs` | 实现，已由会话调用 | 同文件，`server/src/assembly/session_tests.rs` |

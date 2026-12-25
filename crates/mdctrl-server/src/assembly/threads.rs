@@ -48,6 +48,7 @@ struct Shared {
     entries: Mutex<Vec<Entry>>,
     changed: Condvar,
     workers: AtomicUsize,
+    log: Log,
 }
 
 impl Shared {
@@ -96,6 +97,14 @@ impl Drop for StopReport {
 }
 
 impl Threads {
+    /// Creates a register whose threads report panics to this log.
+    pub(crate) fn new(log: Log) -> Self {
+        Self(Arc::new(Shared {
+            log,
+            ..Shared::default()
+        }))
+    }
+
     /// Starts a thread and registers it.
     pub(crate) fn spawn(
         &self,
@@ -116,12 +125,14 @@ impl Threads {
             shared: Arc::clone(&self.0),
             index,
         };
+        let log = self.0.log.clone();
         // A failed start drops the closure and with it the guard.
         let handle = Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 // Declared first, so it is dropped after everything the body owns.
                 let _guard = guard;
+                log.watch_thread();
                 body();
             })
             .map_err(internal)?;
