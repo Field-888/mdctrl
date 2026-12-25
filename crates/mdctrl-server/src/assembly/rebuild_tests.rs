@@ -300,16 +300,17 @@ fn an_exchange_that_cannot_be_undone_loses_nothing() {
         let mut fixture = Fixture::start_indexed(directory, broken.host());
         fixture.finish_index();
         fixture.rest();
+        fixture.events.take();
         // The old one has got its other name, and the new one does not get the final one.
         broken.failing.store(3, Ordering::SeqCst);
         broken.is_lasting.store(true, Ordering::SeqCst);
         let job = fixture.begin_rebuild();
         assert!(matches!(fixture.finish_job(&job).0, JobOutcome::Failed(_)));
-        let is_over = |fixture: &Fixture| {
-            let found = shown(fixture);
-            found.state == IndexState::Error && found.task.is_none()
-        };
-        fixture.rest_until(is_over);
+        // The status tells the end of the next build earlier than the event. Only with the event, the
+        // time of the one after it is set.
+        assert_ne!(failure(&mut fixture).job_id, Some(job.job_id));
+        let found = shown(&fixture);
+        assert_eq!((found.state, found.task), (IndexState::Error, None));
         assert_eq!(rows(&fixture, "SELECT 1").unwrap_err(), "index.unavailable");
         if is_repaired {
             broken.is_lasting.store(false, Ordering::SeqCst);
