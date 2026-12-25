@@ -1,6 +1,4 @@
-//! Published document list, metadata, outline and views.
-//!
-//! SV-13 adds links.
+//! Published document list, metadata, outline, views and links.
 
 mod list;
 mod project;

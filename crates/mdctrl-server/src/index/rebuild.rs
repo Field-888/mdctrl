@@ -10,13 +10,16 @@ use mdctrl_render::DocModel;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use super::extract::extract;
+use super::links::Resolver;
 use super::open::{IndexStep, OpenedIndex, Unusable};
 use super::rows::{self, Content};
 use super::task::Phase;
 use super::writer::{IndexMessage, Worker};
 use crate::dispatch::{WorkerInbox, WorkerMessage};
 use crate::model::{ModelAnswer, ModelRequest};
-use crate::workspace::{PublishedDocument, ScanProgress, UnreadableReason, WorkspaceSnapshot};
+use crate::workspace::{
+    PublishedDocument, ScanProgress, UnreadableReason, WorkspaceHandle, WorkspaceSnapshot,
+};
 
 /// Largest transaction.
 const BATCH_DOCUMENTS: usize = 64;
@@ -63,8 +66,9 @@ impl Worker {
         &mut self,
         inbox: &WorkerInbox,
         snapshot: &WorkspaceSnapshot,
+        workspace: Arc<WorkspaceHandle>,
     ) -> Result<(OpenedIndex, IndexState), BuildError> {
-        let result = self.try_build(inbox, snapshot);
+        let result = self.try_build(inbox, snapshot, workspace);
         // An interrupted statement fails like any other.
         if self.cancel.is_cancelled() && result.is_err() {
             return Err(BuildError::Cancelled);
@@ -76,6 +80,7 @@ impl Worker {
         &mut self,
         inbox: &WorkerInbox,
         snapshot: &WorkspaceSnapshot,
+        workspace: Arc<WorkspaceHandle>,
     ) -> Result<(OpenedIndex, IndexState), BuildError> {
         let total = snapshot.documents().count();
         self.board.advance(Phase::Extracting, 0, total);
@@ -84,6 +89,10 @@ impl Worker {
         let cancel = self.cancel.clone();
         connection.progress_handler(STEPS, Some(move || cancel.is_cancelled()))?;
         let is_current = self.fill(&mut connection, inbox, snapshot, total)?;
+        // Only now it is known which documents and anchors exist.
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Resolver::new(&transaction, workspace, &self.cancel).resolve_all()?;
+        transaction.commit()?;
 
         self.board.advance(Phase::Verifying, total, total);
         (place.hook)(IndexStep::Verify)?;
@@ -236,6 +245,10 @@ impl Worker {
                 let version = document.version();
                 match (extract(&model), version) {
                     (Ok(texts), Some(version)) => {
+                        for defect in &texts.defects {
+                            let log = &self.place.log;
+                            log.error(&format!("a link of {path} is not indexed: {defect}"));
+                        }
                         let size = document.size().unwrap_or_default();
                         let content = Content {
                             fingerprint: version.fingerprint.clone(),

@@ -14,8 +14,8 @@ use mdctrl_render::{
 };
 
 use super::diagnostics::tag_conflict;
+use super::project;
 use super::viewport::{Locate, check_viewport, start_line};
-use super::{links, project};
 use crate::dispatch::report_to_error_info;
 use crate::media::placeholder_metrics;
 use crate::model::parse_document;
@@ -404,16 +404,4 @@ fn only_built_in_tags_that_are_ignored_are_reported() {
         assert_eq!(found(tags), None, "{tags}");
     }
     assert_eq!(tag_conflict(&model("text")).unwrap(), None);
-}
-
-#[test]
-fn markdown_files_are_recognized_by_their_extension() {
-    let is_markdown = |name: &str| links::is_markdown(&DocumentPath::new(name).unwrap());
-    assert!(
-        ["a.md", "docs/a.MD", "a.markdown"]
-            .into_iter()
-            .all(is_markdown)
-    );
-    let others = ["a.png", "md", "a.md/b", "a.mdx", "a.md.txt"];
-    assert!(!others.into_iter().any(is_markdown));
 }

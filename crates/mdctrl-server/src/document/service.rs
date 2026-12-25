@@ -1,37 +1,42 @@
 //! Document service.
 //!
 //! The list and the metadata show what is published. The outline and the view wait until the last
-//! content that was read is published, so the positions of one fit the other.
+//! content that was read is published, so the positions of one fit the other. Links come from the
+//! index, which may be behind.
 
 use std::rc::Rc;
 use std::sync::Arc;
 
-use mdctrl_core::{DocumentError, DocumentState, ErrorReport, WorkspaceError};
+use mdctrl_core::{BusError, DocumentError, DocumentState, ErrorReport, WorkspaceError};
 use mdctrl_protocol::domain::document::{
-    DocumentListPrimitive, DocumentMetadata, DocumentMetadataPrimitive, DocumentOutline,
-    DocumentOutlinePrimitive, DocumentViewPrimitive, DocumentViewRequest, topics,
+    DocumentBacklinksPrimitive, DocumentBacklinksRequest, DocumentLinksPrimitive,
+    DocumentLinksRequest, DocumentListPrimitive, DocumentMetadata, DocumentMetadataPrimitive,
+    DocumentOutline, DocumentOutlinePrimitive, DocumentViewPrimitive, DocumentViewRequest, topics,
 };
 use mdctrl_protocol::domain::view::View;
 use mdctrl_protocol::runtime::RuntimeLimits;
 use mdctrl_protocol::{DocumentPath, DocumentVersion, EventScope};
 use mdctrl_render::DocModel;
 
-use super::{list, project};
-use crate::assembly::{DocumentChanged, ServiceContext, ServiceSpec};
+use super::{check_page, list, project};
+use crate::assembly::{DocumentChanged, RegistrationScope, ServiceContext, ServiceSpec};
 use crate::dispatch::{
     Found, PathReady, QueryOutput, QueryTask, WorkerInbox, WorkerMessage, internal,
 };
 use crate::history::ObserveView;
+use crate::index::{IndexHandle, IndexSnapshot};
 use crate::model::ParseFailure;
 use crate::view::{LinkContext, Locate, ViewAssembler, ViewInputs, check_viewport};
 use crate::workspace::{Demand, PublishedDocument, SharedState};
 
-/// Describes the document service.
+/// Describes the document service. Without an index there are no answers about links.
 pub(crate) fn service(
     context: &ServiceContext,
     state: &SharedState,
     limits: &RuntimeLimits,
+    index: Option<IndexHandle>,
 ) -> ServiceSpec {
+    let is_indexed = index.is_some();
     let (state, links) = (Rc::clone(state), context.links.clone());
     let RuntimeLimits {
         max_results,
@@ -41,7 +46,7 @@ pub(crate) fn service(
     let models = Arc::clone(state.borrow().models());
     let views = ViewAssembler::new(models, context.host.log.clone());
     let inbox = context.inbox.clone();
-    ServiceSpec::new("document", move |scope| {
+    let spec = ServiceSpec::new("document", move |scope| {
         let shared = Rc::clone(&state);
         scope.query::<DocumentListPrimitive>(move |query| {
             let listing = shared.borrow().listing()?;
@@ -82,16 +87,22 @@ pub(crate) fn service(
                 resume: Box::new(resume_outline),
             })
         })?;
+        if let Some(index) = &index {
+            register_links(scope, &state, index, max_results)?;
+        }
         scope.query::<DocumentViewPrimitive>(move |query| {
             let request = query.payload;
             check_viewport(request.viewport, max_view_lines)?;
             let path = request.path.clone();
             demand(&path);
             let (state, views, inbox) = (Rc::clone(&state), views.clone(), inbox.clone());
+            let index = index.clone();
             Ok(QueryOutput::WaitForPath {
                 path,
                 need_model: true,
-                resume: Box::new(move |ready| resume_view(ready, request, &state, views, inbox)),
+                resume: Box::new(move |ready| {
+                    resume_view(ready, request, &state, index, views, inbox)
+                }),
             })
         })?;
         scope.event(topics::CHANGED.as_ref(), move |event: &DocumentChanged| {
@@ -104,7 +115,65 @@ pub(crate) fn service(
     .query::<DocumentListPrimitive>()
     .query::<DocumentMetadataPrimitive>()
     .query::<DocumentOutlinePrimitive>()
-    .query::<DocumentViewPrimitive>()
+    .query::<DocumentViewPrimitive>();
+    if is_indexed {
+        spec.query::<DocumentLinksPrimitive>()
+            .query::<DocumentBacklinksPrimitive>()
+    } else {
+        spec
+    }
+}
+
+fn register_links(
+    scope: &mut RegistrationScope<'_, '_>,
+    state: &SharedState,
+    index: &IndexHandle,
+    max_results: u32,
+) -> Result<(), BusError> {
+    let (shared, handle) = (Rc::clone(state), index.clone());
+    scope.query::<DocumentLinksPrimitive>(move |query| {
+        let DocumentLinksRequest { path, page } = query.payload;
+        check_page(page, max_results)?;
+        ask_index(&shared, &handle, path, move |snapshot, path| {
+            snapshot.links(path, page)
+        })
+    })?;
+    let (shared, handle) = (Rc::clone(state), index.clone());
+    scope.query::<DocumentBacklinksPrimitive>(move |query| {
+        let DocumentBacklinksRequest { path, page } = query.payload;
+        check_page(page, max_results)?;
+        ask_index(&shared, &handle, path, move |snapshot, path| {
+            snapshot.backlinks(path, page)
+        })
+    })
+}
+
+/// Asks the index about a document that exists. One that is not indexed yet has no links.
+fn ask_index<T: 'static>(
+    state: &SharedState,
+    index: &IndexHandle,
+    path: DocumentPath,
+    read: impl FnOnce(&IndexSnapshot<'_>, &DocumentPath) -> Result<T, ErrorReport> + Send + 'static,
+) -> Result<QueryOutput<T>, ErrorReport> {
+    let state = state.borrow();
+    let is_known = match state.document(&path) {
+        Some(published) if published.document.state() != DocumentState::Deleted => true,
+        // Only a complete scan proves that a document does not exist.
+        None if !state.snapshot().is_complete() => false,
+        Some(_) | None => return Err(ErrorReport::new(DocumentError::NotFound { path })),
+    };
+    let index = index.clone();
+    Ok(QueryOutput::Run(Box::new(move |context| {
+        let value = index.read(context, |snapshot| {
+            if !is_known && !snapshot.has_document(&path)? {
+                return Err(ErrorReport::new(DocumentError::NotFound {
+                    path: path.clone(),
+                }));
+            }
+            read(snapshot, &path)
+        })?;
+        Ok(value.into())
+    })))
 }
 
 fn resume_metadata(ready: PathReady) -> Result<QueryTask<DocumentMetadata>, ErrorReport> {
@@ -127,6 +196,7 @@ fn resume_view(
     ready: PathReady,
     request: DocumentViewRequest,
     state: &SharedState,
+    index: Option<IndexHandle>,
     views: ViewAssembler,
     inbox: WorkerInbox,
 ) -> Result<QueryTask<View>, ErrorReport> {
@@ -146,6 +216,7 @@ fn resume_view(
         links: LinkContext {
             snapshot: state.snapshot(),
             workspace: Arc::clone(state.workspace()),
+            index,
         },
     };
     Ok(Box::new(move |context| {

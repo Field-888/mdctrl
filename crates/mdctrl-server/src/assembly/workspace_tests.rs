@@ -10,10 +10,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mdctrl_core::Bus;
 use mdctrl_protocol::domain::document::{
-    self as document_domain, DocumentChangedEvent, DocumentLifecycleState, DocumentListPrimitive,
-    DocumentListReply, DocumentListRequest, DocumentMetadata, DocumentMetadataPrimitive,
-    DocumentMetadataRequest, DocumentOutline, DocumentOutlinePrimitive, DocumentOutlineRequest,
-    DocumentState, DocumentSummary, DocumentViewPrimitive,
+    self as document_domain, DocumentBacklinksPrimitive, DocumentChangedEvent,
+    DocumentLifecycleState, DocumentLinksPrimitive, DocumentListPrimitive, DocumentListReply,
+    DocumentListRequest, DocumentMetadata, DocumentMetadataPrimitive, DocumentMetadataRequest,
+    DocumentOutline, DocumentOutlinePrimitive, DocumentOutlineRequest, DocumentState,
+    DocumentSummary, DocumentViewPrimitive,
 };
 use mdctrl_protocol::domain::history::{self as history_domain, HistoryChangedEvent};
 use mdctrl_protocol::domain::index::{self as index_domain, IndexStatusPrimitive};
@@ -64,6 +65,8 @@ pub(super) fn catalog() -> PrimitiveRegistry {
     for descriptor in [
         SearchQueryPrimitive::descriptor(),
         SearchFindPrimitive::descriptor(),
+        DocumentLinksPrimitive::descriptor(),
+        DocumentBacklinksPrimitive::descriptor(),
     ] {
         catalog.register(descriptor.clone()).unwrap();
     }
@@ -213,7 +216,7 @@ impl Fixture {
         let handle = index.handle.clone();
         let mut services = vec![
             workspace::service(&context, &state),
-            document::service(&context, &state, &LIMITS),
+            document::service(&context, &state, &LIMITS, handle.clone()),
             history::service(&context, &state),
             index::service(index),
         ];

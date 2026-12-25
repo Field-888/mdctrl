@@ -156,6 +156,25 @@ pub(crate) fn classify_link(
     link: &LinkSource,
     evidence: &dyn TargetEvidence,
 ) -> DocumentLink {
+    resolve_link(source, link, evidence).link
+}
+
+/// A link with what is known about its target, also when it is broken.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedLink {
+    pub link: DocumentLink,
+    /// Decoded anchor, when the target is a document.
+    pub anchor: Option<AnchorId>,
+    /// Whether the document has the anchor. `None` without an anchor, and when it is not known.
+    pub anchor_exists: Option<bool>,
+}
+
+/// Same as [`classify_link`], with the facts behind the decision.
+pub(crate) fn resolve_link(
+    source: &DocumentPath,
+    link: &LinkSource,
+    evidence: &dyn TargetEvidence,
+) -> ResolvedLink {
     let (mut target, resolved_path) = match resolve_target(source, link) {
         TargetPath::External => (ResolvedTarget::External, None),
         TargetPath::Rejected(target) => (target, None),
@@ -172,30 +191,38 @@ pub(crate) fn classify_link(
         }
     };
     let mut anchor = None;
-    let mut anchor_exists = true;
+    let mut anchor_exists = None;
     if let (ResolvedTarget::Document, Some(path), Some(text)) =
         (target, &resolved_path, &link.anchor)
     {
         // No heading has an anchor that is not valid text.
         match percent_decode(text).map(AnchorId::new) {
             Some(Ok(decoded)) => {
-                anchor_exists = evidence.has_anchor(path, &decoded).unwrap_or(true);
+                anchor_exists = evidence.has_anchor(path, &decoded);
                 anchor = Some(decoded);
             }
-            _ => target = ResolvedTarget::Missing,
+            _ => {
+                anchor_exists = Some(false);
+                target = ResolvedTarget::Missing;
+            }
         }
     }
     let resolution = LinkResolution {
         target,
         resolved_path,
-        anchor_exists,
+        anchor_exists: anchor_exists.unwrap_or(true),
     };
-    DocumentLink::classify(
+    let link = DocumentLink::classify(
         link.raw_target.clone(),
-        anchor,
+        anchor.clone(),
         link.source_span,
         resolution,
-    )
+    );
+    ResolvedLink {
+        link,
+        anchor,
+        anchor_exists,
+    }
 }
 
 fn scheme(target: &str) -> Option<&str> {

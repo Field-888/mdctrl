@@ -93,6 +93,36 @@ fn check(source: &Lines, stored: &Lines, field: &FieldText) {
     assert!(!field.text.contains(is_forbidden), "{:?}", field.text);
 }
 
+/// What the index stores of a document with this source.
+pub(super) fn content(source: &str) -> Content {
+    Content {
+        fingerprint: source_of(source).fingerprint,
+        size: ByteSize(source.len() as u64),
+        title: model(source).metadata.title.clone(),
+        texts: checked(source),
+    }
+}
+
+/// F8: documents that refer to each other and to themselves. `img/p.png` belongs to them.
+pub(crate) const LINKED: [(&str, &str); 4] = [
+    (
+        "a.md",
+        "# 甲\n\n见[乙](b.md)、[乙的一节](b.md#第一节)和[自己](#甲)。\n\n![图](img/p.png) [图片](img/p.png)\n",
+    ),
+    (
+        "b.md",
+        "# 乙\n\n## 第一节\n\n回到[甲](a.md#%E7%94%B2)，看[丙](docs/c.md)。\n",
+    ),
+    (
+        "docs/c.md",
+        "# 丙\n\n[甲](../a.md) [丁][d] [上级图片](../img/p.png)\n\n[d]: d.md#丁\n",
+    ),
+    (
+        "docs/d.md",
+        "# 丁\n\n[[c.md]] [没有](c.md#没有) 再次[丙](./c.md)\n",
+    ),
+];
+
 pub(super) fn context(limit: Duration) -> QueryContext {
     QueryContext {
         clock: Arc::new(SystemClock),
@@ -253,15 +283,8 @@ impl Database {
         let place = database.place();
         let (candidate, mut connection) = place.create().unwrap();
         for (path, source) in documents {
-            let model = model(source);
-            let content = Content {
-                fingerprint: source_of(source).fingerprint,
-                size: ByteSize(source.len() as u64),
-                title: model.metadata.title.clone(),
-                texts: checked(source),
-            };
             let path = DocumentPath::new(*path).unwrap();
-            rows::insert_document(&connection, &path, Some(&content), 0).unwrap();
+            rows::insert_document(&connection, &path, Some(&content(source)), 0).unwrap();
         }
         place.seal(&mut connection, IndexVersion(1), true).unwrap();
         connection.close().unwrap();

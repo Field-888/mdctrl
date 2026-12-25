@@ -192,7 +192,12 @@ impl Builder {
             // Without the documents, an empty index would claim that there are none.
             return self.fail(Some(job_id), "the documents could not be listed", true);
         }
-        self.queue.send(IndexMessage::Build { job_id, snapshot });
+        let workspace = Arc::clone(self.state.borrow().workspace());
+        self.queue.send(IndexMessage::Build {
+            job_id,
+            snapshot,
+            workspace,
+        });
     }
 
     fn on_report(&mut self, report: IndexReport) {

@@ -4,12 +4,17 @@
 //! [`IndexHandle`]. Incremental updates, manual tasks and the exchange of a database in use follow
 //! with SV-15 and SV-16.
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by SV-15"))]
+mod batch;
 mod extract;
 mod find;
 #[cfg(test)]
 mod find_tests;
 mod frontmatter;
 mod gate;
+mod links;
+#[cfg(test)]
+mod links_tests;
 mod open;
 mod query;
 mod rebuild;
@@ -96,6 +101,16 @@ impl IndexHandle {
             };
             ErrorReport::new(ServerError::IndexUnavailable { state })
         })
+    }
+
+    /// Same without waiting for anybody. `None` when there is no database, while it is exchanged, and
+    /// while another version is published.
+    pub(crate) fn try_read<T>(
+        &self,
+        context: &QueryContext,
+        read: impl FnOnce(&IndexSnapshot<'_>) -> Result<T, ErrorReport>,
+    ) -> Option<Result<T, ErrorReport>> {
+        self.gate.try_read(context, read)
     }
 
     /// Current state. Does not touch the database.

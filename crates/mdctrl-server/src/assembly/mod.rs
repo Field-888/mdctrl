@@ -16,6 +16,8 @@ mod history_tests;
 #[cfg(test)]
 mod index_tests;
 #[cfg(test)]
+mod link_tests;
+#[cfg(test)]
 mod search_tests;
 #[cfg(test)]
 mod session_tests;

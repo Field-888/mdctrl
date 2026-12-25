@@ -102,7 +102,7 @@ pub(crate) enum JobOutcome {
 | `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
 | `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
 | `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | [视图](view.md) |
-| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found`、`path.rejected`、`protocol.limit_exceeded` | [链接图](search-links.md#5-链接图) |
+| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found`、`protocol.limit_exceeded` | [链接图](search-links.md#5-链接图) |
 | `document.backlinks` | 路径与分页 → `DocumentBacklinks` | 索引快照 | 否 | 同上 | 同上 |
 | `search.query` | `SearchQueryRequest` → `SearchQueryReply` | 索引快照 | 否 | `index.unavailable`、`path.rejected`、`protocol.limit_exceeded` | [全文检索](search-links.md#3-全文检索) |
 | `search.find` | `SearchFindRequest` → `SearchFindReply` | 索引快照的路径集合 | 否 | 同上 | [文件名查找](search-links.md#4-文件名查找) |

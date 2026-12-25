@@ -3,11 +3,14 @@
 use mdctrl_protocol::domain::index::IndexCoverage;
 use mdctrl_protocol::domain::workspace::ScanFailedRegion;
 use mdctrl_protocol::{
-    ByteSize, CoverageReason, DocumentFingerprint, DocumentPath, IndexVersion, Timestamp,
+    ByteSize, CoverageReason, DocumentFingerprint, DocumentPath, IndexVersion, SourcePosition,
+    SourceSpan, Timestamp,
 };
-use rusqlite::{Connection, params};
+use rusqlite::types::Type;
+use rusqlite::{Connection, Row, params};
 
 use super::extract::ExtractedDocument;
+use super::links;
 use super::schema::{parse_reason, reason_name};
 use super::text::FieldText;
 use super::{PathEntry, PathTable};
@@ -23,13 +26,13 @@ pub(super) struct Content {
 /// Adds a document that is not in the index yet. Without a content it can be found by its path
 /// only, and it counts as out of date.
 ///
-/// The rows of both tables have the same number.
+/// The rows of both tables have the same number, which is returned. Its links are not resolved.
 pub(super) fn insert_document(
     connection: &Connection,
     path: &DocumentPath,
     content: Option<&Content>,
     now: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     let mut insert = connection.prepare_cached(
         "INSERT INTO documents (path, fingerprint, title, size, source, indexed_at, stale)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -58,6 +61,77 @@ pub(super) fn insert_document(
         texts.body.text,
         texts.meta.text,
     ])?;
+    insert_parts(connection, id, path, texts)?;
+    Ok(id)
+}
+
+/// Replaces the content of a document, which keeps its number. Its links are not resolved.
+pub(super) fn update_document(
+    connection: &Connection,
+    id: i64,
+    path: &DocumentPath,
+    content: &Content,
+    now: i64,
+) -> rusqlite::Result<()> {
+    let texts = &content.texts;
+    let mut update = connection.prepare_cached(
+        "UPDATE documents SET fingerprint = ?2, title = ?3, size = ?4, source = ?5,
+           indexed_at = ?6, stale = 0 WHERE doc_id = ?1",
+    )?;
+    update.execute(params![
+        id,
+        content.fingerprint.as_str(),
+        content.title,
+        i64::try_from(content.size.0).unwrap_or(i64::MAX),
+        texts.source,
+        now,
+    ])?;
+    let mut update = connection.prepare_cached(
+        "UPDATE fts SET title = ?2, headings = ?3, body = ?4, meta = ?5 WHERE rowid = ?1",
+    )?;
+    update.execute(params![
+        id,
+        texts.title.text,
+        texts.headings.text,
+        texts.body.text,
+        texts.meta.text,
+    ])?;
+    for sql in [
+        "DELETE FROM text_segments WHERE doc_id = ?1",
+        "DELETE FROM anchors WHERE doc_id = ?1",
+        "DELETE FROM links WHERE src_doc_id = ?1",
+    ] {
+        connection.prepare_cached(sql)?.execute([id])?;
+    }
+    insert_parts(connection, id, path, texts)
+}
+
+/// Notes that the content of a document is out of date.
+pub(super) fn mark_stale(connection: &Connection, id: i64) -> rusqlite::Result<()> {
+    let sql = "UPDATE documents SET stale = 1 WHERE doc_id = ?1";
+    connection.prepare_cached(sql)?.execute([id])?;
+    Ok(())
+}
+
+/// Removes a document with everything that was taken out of it.
+pub(super) fn remove_document(connection: &Connection, id: i64) -> rusqlite::Result<()> {
+    // No foreign key leads from the full-text table to the document.
+    for sql in [
+        "DELETE FROM fts WHERE rowid = ?1",
+        "DELETE FROM documents WHERE doc_id = ?1",
+    ] {
+        connection.prepare_cached(sql)?.execute([id])?;
+    }
+    Ok(())
+}
+
+/// Adds the rows that belong to a document, which must not have any.
+fn insert_parts(
+    connection: &Connection,
+    id: i64,
+    path: &DocumentPath,
+    texts: &ExtractedDocument,
+) -> rusqlite::Result<()> {
     for (name, field) in [
         ("title", &texts.title),
         ("headings", &texts.headings),
@@ -66,7 +140,14 @@ pub(super) fn insert_document(
     ] {
         insert_segments(connection, id, name, field)?;
     }
-    Ok(())
+    let mut insert = connection.prepare_cached(
+        "INSERT INTO anchors (doc_id, anchor, block_id, line) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for anchor in &texts.anchors {
+        let text: &str = anchor.anchor.as_ref();
+        insert.execute(params![id, text, anchor.block.0, anchor.line])?;
+    }
+    links::insert(connection, id, path, &texts.links)
 }
 
 fn insert_segments(
@@ -96,6 +177,31 @@ fn insert_segments(
         ])?;
     }
     Ok(())
+}
+
+/// Reads the line and the column in two columns that follow each other.
+pub(super) fn position(row: &Row<'_>, column: usize) -> rusqlite::Result<SourcePosition> {
+    let position = SourcePosition::new(row.get(column)?, row.get(column + 1)?);
+    position.map_err(|error| invalid(column, Type::Integer, error))
+}
+
+/// Reads start and end from four columns that follow each other.
+pub(super) fn span(row: &Row<'_>, column: usize) -> rusqlite::Result<SourceSpan> {
+    let span = SourceSpan::new(position(row, column)?, position(row, column + 2)?);
+    span.map_err(|error| invalid(column + 2, Type::Integer, error))
+}
+
+pub(super) fn path(row: &Row<'_>, column: usize) -> rusqlite::Result<DocumentPath> {
+    let path = DocumentPath::new(row.get::<_, String>(column)?);
+    path.map_err(|error| invalid(column, Type::Text, error))
+}
+
+pub(super) fn invalid(
+    column: usize,
+    kind: Type,
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, kind, error.into())
 }
 
 /// Notes that a region is not indexed. The first reason of a region stays.

@@ -42,6 +42,7 @@ src/workspace/
   path.rs         WorkspaceHandle、ResolvedPath、边界校验、缺失确认
   read.rs         受控读取
   link_target.rs  链接目标解析，供 view 与 index 共用
+  resources.rs    非文档链接目标的探测与去重，供 view 与 index 共用
   rules.rs        include、exclude、硬排除与遍历过滤
   git_rules.rs    Git 忽略规则的读取与匹配
   scan.rs         扫描线程上的枚举与缺失说明

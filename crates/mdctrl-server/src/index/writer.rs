@@ -17,7 +17,7 @@ use super::task::StatusBoard;
 use crate::dispatch::{CancelToken, WorkerInbox, WorkerMessage};
 use crate::model::ModelAnswer;
 use crate::util::sqlite::describe;
-use crate::workspace::WorkspaceSnapshot;
+use crate::workspace::{WorkspaceHandle, WorkspaceSnapshot};
 
 /// How long the end of the thread waits for queries that still read.
 const CLOSE_LIMIT: Duration = Duration::from_secs(10);
@@ -27,6 +27,8 @@ pub(super) enum IndexMessage {
     Build {
         job_id: JobId,
         snapshot: WorkspaceSnapshot,
+        /// Access to the files that links lead to.
+        workspace: Arc<WorkspaceHandle>,
     },
     /// The database is damaged. Close and remove it.
     Discard,
@@ -157,8 +159,12 @@ impl Worker {
                 .warn(&format!("cannot check index.db: {reason}"));
         }
         while let Ok(message) = self.receiver.recv() {
-            let (job_id, snapshot) = match message {
-                IndexMessage::Build { job_id, snapshot } => (job_id, snapshot),
+            let (job_id, snapshot, workspace) = match message {
+                IndexMessage::Build {
+                    job_id,
+                    snapshot,
+                    workspace,
+                } => (job_id, snapshot, workspace),
                 // Belongs to a build that has failed.
                 IndexMessage::Model { .. } => continue,
                 IndexMessage::Discard => {
@@ -173,7 +179,7 @@ impl Worker {
                 }
                 IndexMessage::Stop => return,
             };
-            let report = match self.build(inbox, &snapshot) {
+            let report = match self.build(inbox, &snapshot, workspace) {
                 Ok((opened, state)) => IndexReport::Built(Box::new(self.publish(opened, state))),
                 Err(BuildError::Cancelled) => return,
                 Err(BuildError::Failed(reason)) => IndexReport::Failed { job_id, reason },

@@ -14,6 +14,7 @@ use mdctrl_protocol::{
 };
 use mdctrl_render::{ByteSpan, layout};
 
+use super::index_tests::{indexed, workspace};
 use super::workspace_tests::{
     Fixture, Gate, gated, init, path, result, scan_only, value, with_parser, with_slow_parser,
     with_text,
@@ -502,6 +503,7 @@ fn a_view_that_nobody_waits_for_is_not_finished() {
             links: LinkContext {
                 snapshot: state.snapshot(),
                 workspace: Arc::clone(state.workspace()),
+                index: None,
             },
         };
         let context = QueryContext {
@@ -524,25 +526,35 @@ fn a_view_that_nobody_waits_for_is_not_finished() {
 
 // Links.
 
-/// V-10 without an index.
+/// V-10. The index adds nothing but the anchors of documents that are not loaded.
 #[test]
 fn visible_links_lead_to_what_the_workspace_contains() {
     let text = "# 开始\n\n[b](b.md) [part](b.md#part) [none](b.md#none) [self](#开始) [lost](#lost) \
                 [up](../x.md) [dir](docs) [js](javascript:x) [web](https://example.org) \
                 [case](B.md) [gone](gone.md) [bad](bad.md) [empty](b.md#) [image](docs/i.png)\n\n\
-                [hidden](hidden.md) [text](docs/t.txt) [no](docs/no.txt) [[b.md|wiki]]\n";
-    let mut fixture = started(&[
+                [hidden](hidden.md) [text](docs/t.txt) [no](docs/no.txt) [[b.md|wiki]] \
+                [bad part](bad.md#part)\n";
+    let files = [
         ("a.md", text),
         ("b.md", "# Part\n\n[a](a.md)"),
         ("docs/i.png", "i"),
         ("docs/t.txt", "t"),
         ("hidden.md", ""),
         (".gitignore", ".mdctrl/\nhidden.md\n"),
-    ]);
-    fixture.directory.write("bad.md", [0xff]);
-    fixture.reconcile();
+    ];
     let resource = |name: &str| (LinkKind::Resource, Some(name.to_owned()));
-    for is_cached in [true, false] {
+    let mut fixtures = [false, true].map(|has_index| {
+        let directory = workspace(&files);
+        directory.write("bad.md", [0xff]);
+        if has_index {
+            return indexed(directory);
+        }
+        let mut fixture = Fixture::start(directory);
+        fixture.settle();
+        fixture
+    });
+    for (number, is_cached) in [(0, true), (0, false), (1, true), (1, false)] {
+        let fixture = &mut fixtures[number];
         if is_cached {
             fixture.view("b.md").unwrap();
         } else {
@@ -563,6 +575,8 @@ fn visible_links_lead_to_what_the_workspace_contains() {
             ("gone.md", UNRESOLVED),
             // It exists, and opening it explains the problem.
             ("bad.md", document("bad.md")),
+            // Nobody knows its anchors.
+            ("bad.md#part", document("bad.md")),
             ("docs/i.png", resource("docs/i.png")),
             // It is no document of this workspace, so it cannot be opened.
             ("hidden.md", UNRESOLVED),
@@ -580,13 +594,32 @@ fn visible_links_lead_to_what_the_workspace_contains() {
         assert_eq!(anchor("b.md#part").as_deref(), Some("part"));
         assert_eq!(anchor("b.md#"), None);
         // Without the outline of the target nothing proves that the anchor is missing.
-        let expected = if is_cached {
+        let expected = if is_cached || fixture.index.is_some() {
             UNRESOLVED
         } else {
             document("b.md")
         };
         assert_eq!(leads_to(&view, "b.md#none"), expected);
     }
+}
+
+/// The index is behind the document, so it knows nothing about its present anchors.
+#[test]
+fn anchors_of_another_content_are_no_evidence() {
+    let files = [("a.md", "[b](b.md#one) [c](b.md#two)"), ("b.md", "# One")];
+    let mut fixture = indexed(workspace(&files));
+    fixture.drop_models();
+    let view = fixture.view("a.md").unwrap();
+    assert_eq!(leads_to(&view, "b.md#one"), document("b.md"));
+    assert_eq!(leads_to(&view, "b.md#two"), UNRESOLVED);
+    fixture.directory.write("b.md", "# Two");
+    fixture.reconcile();
+    fixture.drop_models();
+    let view = fixture.view("a.md").unwrap();
+    for target in ["b.md#one", "b.md#two"] {
+        assert_eq!(leads_to(&view, target), document("b.md"), "{target}");
+    }
+    fixture.stop();
 }
 
 #[test]

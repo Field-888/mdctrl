@@ -307,11 +307,13 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 
 `links.target_path` 保存解析出的工作区路径，即使链接当前是断链。目标出现、消失或锚点变化时，可以据此找到全部受影响的边。一个批次的事务按以下顺序执行：
 
-1. 对本批新路径先写入 `documents(path, indexed_at)`，时间取本批索引时间，`fingerprint` 暂为空。取得 `doc_id` 后立即插入对应的 `fts` 行，`rowid` 取该 `doc_id`，`path` 取实际路径，其余字段为空串。这样同批文档可以互相引用。
-2. 写入本批文档的内容和锚点，按 `rowid` 更新对应的 FTS 行。无可用内容的新文档保留占位行。移除文档时显式删除对应的 FTS 行，再删除 `documents` 行。
+1. 逐篇写入本批文档的 `documents` 行、对应的 `fts` 行、源码映射、锚点和链接，`fts.rowid` 取 `doc_id`。已有路径沿用原 `doc_id`。无可用内容的新文档只写路径，其余字段为空。移除文档时显式删除对应的 FTS 行，再删除 `documents` 行。
+2. 链接写入时只确定 `target_path`，指向工作区路径的边先记为 `Unresolved`。全部文档写完之后再判断目标，所以同批文档可以互相引用。
 3. 解析本批文档的全部出链。
-4. 重新解析指向下列路径的边：新增或移除的文档、锚点集合发生变化的文档、资源提示中的路径。
+4. 重新解析指向下列路径的边：新增或移除的文档、锚点集合发生变化的文档、从没有内容变为有内容的文档、资源提示中的路径。
 5. 提交。
+
+重解析只读取库中保存的原始目标，锚点取第一个 `#` 之后的文本，不需要来源文档的模型。目标为断链时，`target_anchor` 仍保存解码后的锚点，只有目标文档不存在或锚点不合法时为空。同一事务中每个资源文件最多探测一次。停止时在两条边之间中断，事务回滚。
 
 | 变化 | 受影响的边 |
 | --- | --- |
@@ -332,14 +334,14 @@ SELECT d.path, l.target_anchor,
 FROM links AS l JOIN documents AS d ON d.doc_id = l.src_doc_id
 WHERE l.target_path = :path AND l.kind = 'Document'
 ORDER BY d.path ASC, l.seq ASC
-LIMIT :limit + 1 OFFSET :offset;
+LIMIT :limit OFFSET :offset;
 ```
 
 - `document.links` 返回该文档的全部出链，包括断链。断链保留原始目标，不返回 `resolved_path`。
 - `document.backlinks` 只包含 `kind = Document` 的边。锚点失效的链接属于断链，不出现在反链中。
 - 同一文档多次引用目标时逐条返回，文档对自身的引用也保留。
-- 文档不在清单中时返回 `document.not_found`。已在清单中但尚未索引时返回空列表，client 通过 `index.status` 的 `state` 与 `coverage` 判断结果是否完整。
-- 两者都返回 `total`。
+- 文档已删除，或扫描完整而清单中没有该路径时，返回 `document.not_found`，不访问文件。扫描尚未完整时改查索引，索引中也没有才返回 `document.not_found`。已在清单中但尚未索引时返回空列表，client 通过 `index.status` 的 `state` 与 `coverage` 判断结果是否完整。
+- 两者都返回 `total`，在同一快照中用 `count(*)` 取得。
 
 跳转到反链时，client 用 `Backlink.source` 和 `source_span` 请求 View，定位到引用所在行。来源文档可能已经改动，核对方法见[定位的可靠程度](view.md#43-各类跳转)。
 

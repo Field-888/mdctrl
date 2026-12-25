@@ -7,49 +7,69 @@ use std::sync::Arc;
 use mdctrl_core::{DocumentLink, DocumentState, ErrorReport, LinkKind};
 use mdctrl_protocol::domain::common::LinkKind as WireLinkKind;
 use mdctrl_protocol::domain::view::ViewLink;
-use mdctrl_protocol::{AnchorId, DocumentPath};
+use mdctrl_protocol::{AnchorId, DocumentFingerprint, DocumentPath};
 use mdctrl_render::{DocModel, LinkId, RenderView};
 
 use crate::dispatch::{QueryContext, describe_for_log};
+use crate::index::IndexHandle;
 use crate::logging::Log;
 use crate::model::{ModelCache, model_key};
 use crate::workspace::{
-    LinkSource, TargetEvidence, TargetPath, WorkspaceHandle, WorkspaceSnapshot, classify_link,
-    materialize_link, resolve_target,
+    LinkSource, Resources, TargetEvidence, TargetPath, WorkspaceHandle, WorkspaceSnapshot,
+    classify_link, materialize_link, resolve_target,
 };
 
 /// What the links of a view are compared with.
-///
-/// There is no index yet. SV-13 adds its anchors for documents whose models are not loaded.
 pub(crate) struct LinkContext {
     pub snapshot: WorkspaceSnapshot,
     pub workspace: Arc<WorkspaceHandle>,
+    /// Knows the anchors of documents whose models are not loaded. Missing in inspection.
+    pub index: Option<IndexHandle>,
 }
 
-/// Knowledge about link targets for one view. Looks up every file at most once.
+/// Knowledge about link targets for one view. Looks up everything at most once.
 struct Evidence<'a> {
     source: &'a DocumentPath,
     model: &'a DocModel,
-    context: &'a LinkContext,
+    links: &'a LinkContext,
     models: &'a ModelCache,
     /// Documents that the scan has not met yet.
     unmet: BTreeSet<DocumentPath>,
-    files: RefCell<BTreeMap<DocumentPath, bool>>,
+    resources: Resources,
+    /// Answers of the index.
+    anchors: RefCell<BTreeMap<(DocumentPath, AnchorId), Option<bool>>>,
+    context: &'a QueryContext,
+}
+
+impl Evidence<'_> {
+    /// Asks the index, unless that would mean to wait. It may have an older content.
+    fn is_indexed(
+        &self,
+        path: &DocumentPath,
+        fingerprint: &DocumentFingerprint,
+        anchor: &AnchorId,
+    ) -> Option<bool> {
+        let index = self.links.index.as_ref()?;
+        let ask = || {
+            let found = index.try_read(self.context, |snapshot| {
+                snapshot.has_anchor(path, fingerprint, anchor)
+            });
+            // The view does without an index that cannot be read.
+            found?.ok()?
+        };
+        let mut anchors = self.anchors.borrow_mut();
+        let key = (path.clone(), anchor.clone());
+        *anchors.entry(key).or_insert_with(ask)
+    }
 }
 
 impl TargetEvidence for Evidence<'_> {
     fn has_document(&self, path: &DocumentPath) -> bool {
-        self.context.snapshot.get(path).is_some() || self.unmet.contains(path)
+        self.links.snapshot.get(path).is_some() || self.unmet.contains(path)
     }
 
-    /// A Markdown file that is not in the list cannot be opened, so it does not count either.
     fn has_resource(&self, path: &DocumentPath) -> bool {
-        if is_markdown(path) {
-            return false;
-        }
-        let mut files = self.files.borrow_mut();
-        let look = || self.context.workspace.has_file(path);
-        *files.entry(path.clone()).or_insert_with(look)
+        self.resources.has(path)
     }
 
     fn has_anchor(&self, path: &DocumentPath, anchor: &AnchorId) -> Option<bool> {
@@ -57,23 +77,16 @@ impl TargetEvidence for Evidence<'_> {
         if path == self.source {
             return Some(contains(self.model));
         }
-        let published = self.context.snapshot.get(path)?;
+        let published = self.links.snapshot.get(path)?;
         if published.document.state() != DocumentState::Present {
             return None;
         }
         let version = published.document.version()?;
-        let model = self.models.get(&model_key(&version.fingerprint))?;
-        Some(contains(&model))
+        match self.models.get(&model_key(&version.fingerprint)) {
+            Some(model) => Some(contains(&model)),
+            None => self.is_indexed(path, &version.fingerprint, anchor),
+        }
     }
-}
-
-pub(super) fn is_markdown(path: &DocumentPath) -> bool {
-    let extension = path.file_name().rsplit_once('.');
-    extension.is_some_and(|(_, extension)| {
-        ["md", "markdown"]
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
 }
 
 /// Resolves the links of the visible lines. A link that cannot be read because of a defect is
@@ -98,10 +111,12 @@ pub(super) fn visible(
     let evidence = Evidence {
         source: &view.document,
         model,
-        context: links,
+        links,
         models,
         unmet: find_unmet(&view.document, &sources, links),
-        files: RefCell::default(),
+        resources: Resources::new(Arc::clone(&links.workspace)),
+        anchors: RefCell::default(),
+        context,
     };
     let mut found = BTreeMap::new();
     for (id, source) in sources {

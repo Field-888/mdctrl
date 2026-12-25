@@ -16,6 +16,7 @@ use super::rows;
 use super::schema::{meta, write_meta};
 use super::testing::{Database, context, long};
 use super::{IndexSnapshot, PathTable};
+use crate::assembly::QUERY_THREADS;
 use crate::dispatch::QueryContext;
 use crate::util::{Clock, SystemClock};
 
@@ -91,6 +92,46 @@ fn a_reader_waits_until_paths_and_rows_have_the_same_version() {
     gate.publish(paths);
     let version = reader.join().unwrap().unwrap();
     assert_eq!(version, Some(IndexVersion(2)));
+}
+
+/// I-20.
+#[test]
+fn a_reader_that_must_not_wait_gives_up() {
+    let database = Database::new(&["a.md"]);
+    let (gate, mut writer) = opened(&database);
+    let count_now = |gate: &Gate| gate.try_read(&long(), count).transpose().unwrap();
+    assert_eq!(count_now(&gate), Some(1));
+    for version in [2, 3] {
+        let paths = commit(&mut writer, &format!("{version}.md"), version);
+        let mut calls = 0;
+        let result = gate.try_read(&long(), |_| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_none());
+        assert_eq!(calls, 0);
+        gate.publish(paths);
+        assert_eq!(count_now(&gate), Some(i64::try_from(version).unwrap()));
+    }
+    // Every connection is in use.
+    assert_eq!(QUERY_THREADS, 2);
+    let nested = gate.read(&long(), |_| {
+        gate.read(&long(), |_| Ok(gate.try_read(&long(), count).is_none()))
+    });
+    assert_eq!(nested.unwrap().flatten(), Some(true));
+
+    // Nobody is left behind by a reader that came too late.
+    let late = gate.try_read(&context(Duration::ZERO), |snapshot| {
+        let result = snapshot.transaction.query_row(ENDLESS, [], |_| Ok(()));
+        result.map_err(failed)
+    });
+    assert_eq!(code(&late.unwrap().unwrap_err()), "runtime.timeout");
+    assert_eq!(count_now(&gate), Some(3));
+    gate.close(Duration::from_secs(20));
+    assert!(gate.try_read(&long(), count).is_none());
+    // The last connection of the database removes its log.
+    writer.close().unwrap();
+    assert_eq!(database.names(), ["index.db", "tmp"]);
 }
 
 const ENDLESS: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)

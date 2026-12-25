@@ -5,11 +5,12 @@ use mdctrl_core::workspace::Tokenizer;
 use mdctrl_protocol::domain::search::{
     SearchHit, SearchQueryReply, SearchQueryRequest, SearchSnippet,
 };
-use mdctrl_protocol::{DocumentPath, PageInfo, PageRequest, SourcePosition, SourceSpan};
+use mdctrl_protocol::{DocumentPath, PageInfo, PageRequest, SourcePosition};
 use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
 
 use super::IndexSnapshot;
 use super::gate::failed;
+use super::rows;
 use super::schema::{meta, read_meta, tokenizer_name};
 use super::snippet::{HIT_END, HIT_START, Marked, build_snippet, first_line};
 use super::text::{FieldText, SEPARATOR, TextSegment};
@@ -138,14 +139,11 @@ pub(super) fn rank(
 }
 
 fn ranked(row: &Row<'_>) -> rusqlite::Result<Ranked> {
-    let path: String = row.get(1)?;
     // Extreme weights lead to numbers that cannot be sent.
     let score: Option<f64> = row.get(3)?;
     Ok(Ranked {
         id: row.get(0)?,
-        path: DocumentPath::new(path).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, error.into())
-        })?,
+        path: rows::path(row, 1)?,
         title: row.get(2)?,
         score: score.filter(|score| score.is_finite()).unwrap_or_default(),
     })
@@ -225,8 +223,7 @@ fn segments(connection: &Connection, id: i64, field: &str) -> rusqlite::Result<V
     let segments = statement.query_map(params![id, field], |row| {
         Ok(TextSegment {
             text: row.get(0)?..row.get(1)?,
-            source: SourceSpan::new(position(row, 2)?, position(row, 4)?)
-                .map_err(|error| invalid(4, error))?,
+            source: rows::span(row, 2)?,
             is_linear: row.get(6)?,
         })
     })?;
@@ -239,15 +236,7 @@ fn first_text(connection: &Connection, id: i64) -> rusqlite::Result<Option<Sourc
         "SELECT src_start_line, src_start_col FROM text_segments
          WHERE doc_id = ?1 AND field IN ('headings', 'body') ORDER BY 1, 2 LIMIT 1",
     )?;
-    statement.query_row([id], |row| position(row, 0)).optional()
-}
-
-fn position(row: &Row<'_>, column: usize) -> rusqlite::Result<SourcePosition> {
-    let position = SourcePosition::new(row.get(column)?, row.get(column + 1)?);
-    position.map_err(|error| invalid(column, error))
-}
-
-fn invalid(column: usize, error: mdctrl_protocol::ValidationError) -> rusqlite::Error {
-    let kind = rusqlite::types::Type::Integer;
-    rusqlite::Error::FromSqlConversionFailure(column, kind, error.into())
+    statement
+        .query_row([id], |row| rows::position(row, 0))
+        .optional()
 }

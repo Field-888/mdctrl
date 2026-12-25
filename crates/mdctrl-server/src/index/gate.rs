@@ -134,64 +134,89 @@ impl Gate {
             let Some(mut reader) = self.borrow(context)? else {
                 return Ok(None);
             };
-            let paths = Arc::clone(&reader.paths);
-            let Some(connection) = &mut reader.connection else {
-                return Ok(None);
-            };
-            let (clock, cancel) = (Arc::clone(&context.clock), context.cancel.clone());
-            let deadline = context.deadline;
-            let is_late = move || cancel.is_cancelled() || clock.instant() >= deadline;
-            connection
-                .progress_handler(STEPS, Some(is_late))
-                .map_err(failed)?;
-            let result = snapshot(connection, paths).and_then(|snapshot| {
-                let Some(snapshot) = snapshot else {
-                    return Ok(None);
-                };
-                // Taken only here, and this ends the loop.
-                read.take().map(|read| read(&snapshot)).transpose()
-            });
-            connection
-                .progress_handler(0, None::<fn() -> bool>)
-                .map_err(failed)?;
-            match result {
-                Ok(Some(value)) => return Ok(Some(value)),
-                // Another version was committed and is about to be published.
-                Ok(None) => drop(reader),
-                Err(report) => {
-                    // An interrupted statement fails like any other.
-                    context.check()?;
-                    if report.primary().code() == errors::UNAVAILABLE {
-                        self.damaged(reader.generation);
-                    }
-                    return Err(report);
-                }
+            if let Some(value) = self.attempt(context, &mut reader, &mut read)? {
+                return Ok(Some(value));
             }
+            // Another version was committed and is about to be published.
+            drop(reader);
             let waited = self.changed.wait_timeout(self.inner(), PAUSE);
             drop(waited);
         }
     }
 
-    /// Takes a connection and the table that was published last.
+    /// Same without waiting for anybody. `None` also when no connection is free, or when another
+    /// version is about to be published.
+    pub(super) fn try_read<T>(
+        &self,
+        context: &QueryContext,
+        read: impl FnOnce(&IndexSnapshot<'_>) -> Result<T, ErrorReport>,
+    ) -> Option<Result<T, ErrorReport>> {
+        let mut reader = self.take(&mut self.inner())?;
+        self.attempt(context, &mut reader, &mut Some(read))
+            .transpose()
+    }
+
+    /// Runs `read` and takes it, unless the database has another version than the table of paths.
+    fn attempt<T, F: FnOnce(&IndexSnapshot<'_>) -> Result<T, ErrorReport>>(
+        &self,
+        context: &QueryContext,
+        reader: &mut Reader<'_>,
+        read: &mut Option<F>,
+    ) -> Result<Option<T>, ErrorReport> {
+        let paths = Arc::clone(&reader.paths);
+        let Some(connection) = &mut reader.connection else {
+            return Ok(None);
+        };
+        let (clock, cancel) = (Arc::clone(&context.clock), context.cancel.clone());
+        let deadline = context.deadline;
+        let is_late = move || cancel.is_cancelled() || clock.instant() >= deadline;
+        connection
+            .progress_handler(STEPS, Some(is_late))
+            .map_err(failed)?;
+        let result = snapshot(connection, paths).and_then(|snapshot| {
+            let Some(snapshot) = snapshot else {
+                return Ok(None);
+            };
+            read.take().map(|read| read(&snapshot)).transpose()
+        });
+        connection
+            .progress_handler(0, None::<fn() -> bool>)
+            .map_err(failed)?;
+        result.or_else(|report| {
+            // An interrupted statement fails like any other.
+            context.check()?;
+            if report.primary().code() == errors::UNAVAILABLE {
+                self.damaged(reader.generation);
+            }
+            Err(report)
+        })
+    }
+
+    /// Waits for a connection.
     fn borrow(&self, context: &QueryContext) -> Result<Option<Reader<'_>>, ErrorReport> {
         let mut inner = self.inner();
         loop {
-            let Some(paths) = inner.paths.clone() else {
-                return Ok(None);
-            };
-            if let Some(connection) = inner.idle.pop() {
-                inner.readers += 1;
-                return Ok(Some(Reader {
-                    gate: self,
-                    connection: Some(connection),
-                    paths,
-                    generation: inner.generation,
-                }));
+            let reader = self.take(&mut inner);
+            if reader.is_some() || inner.paths.is_none() {
+                return Ok(reader);
             }
             let waited = self.changed.wait_timeout(inner, PAUSE);
             inner = waited.unwrap_or_else(PoisonError::into_inner).0;
             context.check()?;
         }
+    }
+
+    /// Takes a free connection and the table that was published last.
+    fn take(&self, inner: &mut Inner) -> Option<Reader<'_>> {
+        let paths = inner.paths.clone()?;
+        let connection = inner.idle.pop()?;
+        inner.readers += 1;
+        Some(Reader {
+            gate: self,
+            connection: Some(connection),
+            paths,
+            generation: inner.generation,
+        })
     }
 }
 

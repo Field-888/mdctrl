@@ -20,6 +20,7 @@ mod path;
 mod read;
 #[cfg(all(test, unix))]
 mod replacement_tests;
+mod resources;
 mod root;
 mod rules;
 mod scan;
@@ -41,13 +42,15 @@ pub(crate) use changes::{ChangeError, Changes};
 pub(crate) use config::ConfigStore;
 pub(crate) use fs::{Fs, FsKind, probe};
 pub(crate) use link_target::{
-    LinkSource, TargetEvidence, TargetPath, classify_link, materialize_link, resolve_target,
+    LinkSource, TargetEvidence, TargetPath, classify_link, materialize_link, resolve_link,
+    resolve_target,
 };
 pub(crate) use lock::WorkspaceLock;
 pub(crate) use meta::{random_hex, state_invalid};
 pub(crate) use open::{Host, OpenedWorkspace, initialize, open};
 pub(crate) use path::WorkspaceHandle;
 pub(crate) use read::{SourceBytes, UnreadableReason};
+pub(crate) use resources::Resources;
 pub(crate) use server_file::{ServerFile, ServerState};
 pub(crate) use service::{SharedState, handle, service, start};
 #[cfg(test)]

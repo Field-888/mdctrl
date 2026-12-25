@@ -4,12 +4,22 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use mdctrl_core::EffectiveConfig;
 use mdctrl_protocol::{ByteSize, DocumentFingerprint};
 
 pub(crate) use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::read::SourceBytes;
+use super::rules::ScanRules;
 use super::scan::FileStamp;
+use super::{Anchor, WorkspaceHandle};
 use crate::util::{Fallback, fingerprint};
+
+/// Access to the files of a directory with the default rules.
+pub(crate) fn workspace_of(root: &Path, fs: Arc<dyn Fs>) -> Arc<WorkspaceHandle> {
+    let rules = ScanRules::new(root, &EffectiveConfig::default()).unwrap();
+    let anchor = Anchor::without_lock(fs.as_ref(), root).unwrap();
+    Arc::new(WorkspaceHandle::new(fs, anchor, rules))
+}
 
 /// Content of a file with this text.
 pub(crate) fn source(text: &str) -> SourceBytes {

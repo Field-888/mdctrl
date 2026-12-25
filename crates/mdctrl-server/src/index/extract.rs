@@ -1,6 +1,6 @@
-//! Texts of a document as they are searched.
+//! Texts of a document as they are searched, its anchors and its links.
 
-use mdctrl_protocol::Value;
+use mdctrl_protocol::{AnchorId, Value};
 use mdctrl_render::source::text::{code_span_text, plain_text};
 use mdctrl_render::{
     BlockContent, BlockId, BlockKind, ByteSpan, DocBlock, DocModel, InlineItem, InlineKind,
@@ -9,10 +9,12 @@ use mdctrl_render::{
 
 use super::frontmatter;
 use super::text::{Container, FieldBuilder, FieldText};
+use crate::dispatch::describe_for_log;
+use crate::workspace::{LinkSource, materialize_link};
 
 /// Has to grow with every change of what [`extract`] returns, because it decides whether an index
 /// is up to date.
-pub(super) const EXTRACT_VERSION: u32 = 2;
+pub(super) const EXTRACT_VERSION: u32 = 3;
 
 /// The lines after the first one are indented by four spaces.
 const FOOTNOTE: Container = Container::Indented(4);
@@ -28,6 +30,20 @@ pub(super) struct ExtractedDocument {
     /// Source without a byte order mark and with LF as line ending. Lines and columns are those of
     /// the original.
     pub source: String,
+    /// Headings, each with another anchor.
+    pub anchors: Vec<Anchor>,
+    /// In the order of the source.
+    pub links: Vec<LinkSource>,
+    /// Why links are missing in `links`. Only a defect of the model leads to that.
+    pub defects: Vec<String>,
+}
+
+/// Heading that a link can lead to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Anchor {
+    pub anchor: AnchorId,
+    pub block: BlockId,
+    pub line: u32,
 }
 
 /// Fails only when the model is defective.
@@ -58,13 +74,39 @@ pub(super) fn extract(model: &DocModel) -> Result<ExtractedDocument, SourceError
     let mut meta = FieldBuilder::new(source);
     let title_field = has_title.then_some(&mut title);
     frontmatter::extract(source, &model.metadata, title_field, &mut meta)?;
+    let anchors = model.outline.iter().map(|heading| {
+        Ok(Anchor {
+            anchor: heading.anchor.clone(),
+            block: heading.block_id,
+            line: source.position(heading.span.start())?.line(),
+        })
+    });
+    let (links, defects) = links(model);
     Ok(ExtractedDocument {
         title: title.finish()?,
         headings: headings.finish()?,
         body: body.finish()?,
         meta: meta.finish()?,
         source: normalized(source),
+        anchors: anchors.collect::<Result<_, _>>()?,
+        links,
+        defects,
     })
+}
+
+/// Reads every link. One that cannot be read does not keep the others out of the index.
+fn links(model: &DocModel) -> (Vec<LinkSource>, Vec<String>) {
+    // The model has those of footnotes at the end.
+    let mut sorted: Vec<_> = model.links.iter().collect();
+    sorted.sort_by_key(|link| link.source_span.start());
+    let (mut links, mut defects) = (Vec::with_capacity(sorted.len()), Vec::new());
+    for link in sorted {
+        match materialize_link(&model.source_map, link) {
+            Ok(link) => links.push(link),
+            Err(report) => defects.push(describe_for_log(&report)),
+        }
+    }
+    (links, defects)
 }
 
 fn normalized(source: &SourceMap) -> String {
