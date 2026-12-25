@@ -55,7 +55,6 @@ impl ServiceSpec {
     }
 
     /// Adds the route of an `Execution::Job` primitive.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-15"))]
     pub(crate) fn job<P: Primitive + 'static>(mut self) -> Self {
         let route = Box::new(JobRoute::<P>::new());
         self.routes.push((P::descriptor().id.clone(), route));
@@ -88,7 +87,6 @@ impl RegistrationScope<'_, '_> {
     }
 
     /// Handles a job primitive. The handler queues the work and returns at once.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by index jobs, SV-15"))]
     pub(crate) fn job<P: Primitive + 'static>(
         &mut self,
         mut handler: impl FnMut(ProtocolJob<P>) -> Result<P::Reply, ErrorReport> + 'static,
@@ -121,7 +119,6 @@ impl RegistrationScope<'_, '_> {
     }
 
     /// Subscribes to an event of any service.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by the pipeline, SV-05"))]
     pub(crate) fn event<E: BusEvent + 'static>(
         &mut self,
         topic: &str,
@@ -132,7 +129,6 @@ impl RegistrationScope<'_, '_> {
     }
 
     /// Returns a handle that publishes events after the current command succeeded.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by the pipeline, SV-05"))]
     pub(crate) fn publisher(&self) -> EventPublisher {
         self.registrar.publisher()
     }

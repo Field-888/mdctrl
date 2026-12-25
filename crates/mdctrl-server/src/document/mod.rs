@@ -1,10 +1,8 @@
-//! Published document list, metadata and outline.
-//!
-//! `document.list` is available. The other queries need parsed documents (SV-05).
+//! Published document list, metadata, outline, views and links.
 
 mod list;
 mod project;
+mod service;
 
-#[cfg(test)]
-pub(crate) use list::check_prefix;
-pub(crate) use list::service;
+pub(crate) use list::{check_page, check_prefix};
+pub(crate) use service::service;

@@ -41,11 +41,13 @@ src/workspace/
   fs.rs           Fs trait 与标准实现
   path.rs         WorkspaceHandle、ResolvedPath、边界校验、缺失确认
   read.rs         受控读取
-  link_target.rs  链接目标解析，供 view 与 index 共用（SV-06）
+  link_target.rs  链接目标解析，供 view 与 index 共用
+  resources.rs    非文档链接目标的探测与去重，供 view 与 index 共用
   rules.rs        include、exclude、硬排除与遍历过滤
   git_rules.rs    Git 忽略规则的读取与匹配
   scan.rs         扫描线程上的枚举与缺失说明
-  watch.rs        监听线程与提示合并（SV-14）
+  watch.rs        监听的建立、监听线程与提示归类
+  refresh.rs      分派线程上的防抖、对账时机与轮询
   catalog.rs      已发布清单与扫描摘要
 ```
 
@@ -190,18 +192,25 @@ impl ConfigStore {
 
 每层文件上限 1 MiB，必须是 UTF-8。用 `toml` 解析后转换为 protocol 的 `Value`，TOML 日期时间转成字符串，再交给 core 的 `assemble_config`。配置指纹是原始字节的 SHA-256。层约束、默认值、未知键和凭据规则都由 core 决定，server 不重复定义。
 
-core 目前还不能映射配置分区，会拒绝任何条目，包括模板中的空 `[workspace]` 表。在 core 补齐映射之前，server 只去掉空的 `[workspace]` 表，因此默认模板可以启动。其他分区即使为空也交给 core，未知分区不会被静默忽略。FD-04 完成后删除这一处理，并重新验证新建工作区能够打开。含有实际键的配置仍返回 `workspace.config_invalid`，不会被静默忽略。
+server 把所有分区原样交给 core，包括空表。未知分区与未知键不阻止启动，core 为它们生成 `UnknownKey` 警告，server 去除键路径中的绝对路径后放入 `WorkspaceStatus.config_summary.warnings`。类型或值域非法时返回 `workspace.config_invalid`，启动失败。
 
 ### 4.2 热加载
 
-监听提示或对账发现任一文件指纹变化后，重新读取两层并组装。成功才替换 `active` 并发布 `workspace.config_changed`。失败时继续使用旧快照，写日志，并把原因放进 `WorkspaceStatus.config_summary.warnings`，文件修好后自动恢复。启动时没有旧快照可用，直接返回错误。
+收到配置文件的监听提示后等待 150 ms，再由扫描线程读取两层、组装并编译扫描规则。每次扫描开始时也核对一次，发现差异时同样等待 150 ms 后重新读取才生效，避免采用正在写入的内容。因此没有收到提示的变化由下一次对账发现。分派线程只接收结果，不访问文件：
+
+- 任一文件的指纹变化且配置合法时，替换 `active`。`ConfigStore` 的所有副本共用同一份快照，替换后立即对全部服务可见。
+- 按层比较解析后的值，每个有变化的层发布一条 `workspace.config_changed`。只改注释或排版时没有变化的键，不发布事件。`changed_paths` 超过 256 项时留空。
+- 配置不合法时继续使用旧快照，写日志，并把原因放进 `WorkspaceStatus.config_summary.warnings`，类型为 `ReloadFailed`。同一原因只记一次日志。文件修好后警告自动消失。错误没有指明层时，归到定义了该键的优先级最高的一层。
+- 读取期间根不可用时不作任何判断，否则会把两个文件都当作已删除。
+
+启动时没有旧快照可用，直接返回错误。`Inspect` 只使用启动时读到的配置。
 
 | 变化的键 | 动作 |
 | --- | --- |
-| `workspace.*`、`index.include_ignored` | 重建扫描规则，执行一次完整对账 |
+| `workspace.*`、`index.include_ignored` | 换用新的扫描规则，取消进行中的扫描并重新开始。正在读取的文档按新规则重读，旧结果丢弃 |
 | `history.series.*` | 从下一次观察起使用新边界 |
-| `index.weights.*` | 索引发布新的排序版本 |
-| `index.tokenizer` | 索引调度重建 |
+| `index.weights.*` | 索引[发布新的排序版本](index.md#7-配置变化) |
+| `index.tokenizer` | 索引[调度重建](index.md#7-配置变化) |
 | `index.pinyin` | 只更新提示，不重建 |
 | `logging.*` | 日志线程重新加载 |
 | 其余分区 | MVP1 不使用，仅校验并保留 |
@@ -310,6 +319,8 @@ pub(crate) struct Coverage {
 | `Listed` | 遍历经过之后又出现 | 读取一次 |
 | `Unknown` | 途中有目录无法检查 | 形成 `Unknown` 观察 |
 
+历史中有记录、本次启动还没有见到的路径同样参加缺失确认。结果为 `Unknown` 时不建立清单条目，留待以后的扫描。
+
 读取与扫描并行，两者结果的先后无法确定。扫描期间读过或正在读取的路径，不直接采用上表的 `Deleted` 或 `Unknown`，而是再读取一次，以最后一次读取为准。移出清单的路径丢弃仍在进行的读取。
 
 ### 5.4 覆盖与完成
@@ -325,7 +336,7 @@ pub(crate) struct ScanProgress {
 
 等待首个观察的路径由进行中的扫描记录，不属于对外状态。首次扫描结束后，后续扫描期间保持上一次的状态，不回到 `Scanning`。
 
-文档在自己的首个观察发布后才出现在清单中。一次扫描在枚举结束，且本次新发现的路径都有了首个观察时才算完成。有失败区域时为 `Incomplete`，根目录无法枚举时为 `Error`，其余为 `Ready`。`complete` 只在 `Ready` 时为 `true`，因此它为 `true` 就表示文件树已经完整。
+文档在自己的首个观察发布后才出现在清单中。一次扫描在枚举结束、本次新发现的路径都有了首个观察，且本次得出的 `Unknown` 与 `Deleted` 都已发布时才算完成。发布要等待[历史结果](document-model.md#42-历史结果)，不等待会使清单先出现新的扫描状态，后出现文档状态。有失败区域时为 `Incomplete`，根目录无法枚举时为 `Error`，其余为 `Ready`。`complete` 只在 `Ready` 时为 `true`，因此它为 `true` 就表示文件树已经完整。
 
 失败区域在后续成功枚举同一目录后清除，相关路径重新读取，从 `Unknown` 恢复。历史中有记录、本次启动又一直没能枚举到的路径，也在这时[确认是否已被删除](document-model.md#44-离线期间的删除)。
 
@@ -338,33 +349,55 @@ pub(crate) struct ScanProgress {
 | Windows | 对根目录建立一个递归监听 |
 | Linux | 对每个已枚举的目录建立非递归监听，不监听被排除的目录，避免 `target/`、`node_modules/` 耗尽 inotify 配额 |
 
-Linux 上出现新目录时，先对它建立监听，再对该子树执行一次枚举。这样在建立监听之前写入的文件也能被发现。`.mdctrl/config/` 单独监听，`.mdctrl/` 其余内容的事件直接丢弃。
+`.mdctrl/config/` 单独监听，`.mdctrl/` 其余内容的事件直接丢弃。嵌套工作区不进入，但监听它的根目录，标记消失时才能重新列出其中的文档。
+
+Linux 上的监听由扫描线程在枚举时建立，因为只有枚举知道哪些目录属于工作区：
+
+- 每次扫描都对遇到的目录重新建立监听。系统按目录本身而不是路径记住监听，目录被移动或替换后，原路径上可能已经没有监听。
+- 完整扫描没有遇到的目录取消监听。
+- 出现、移动或删除目录时执行一次完整对账，不单独枚举子树。对账只读取文件属性，代价与子树枚举同一量级，又不需要另一套差分规则。
+- 目录与忽略规则引起的对账至少等待 150 ms，并且与上次扫描结束的间隔不小于上次枚举的耗时。扫描期间收到的提示在扫描结束后按同一规则安排，不会紧接着再扫一次。
+
+`follow_symlinks` 打开时，同一目录可能有多个路径，而系统只按其中一个报告事件，所以这时文档的提示还会引起一次对账。
+
+以下变化不在监听范围内，由定时对账发现：`.git/info/exclude`，以及根目录之上的 `.gitignore`。
 
 ### 6.2 先监听，再扫描
 
-启动时先建立监听并缓冲提示，再开始初扫。Linux 的初扫边枚举边加监听，每个目录先加监听再列出内容。初扫期间提示照常进入防抖。扫描、监听与交互读取共用[按路径分配的读取代次](document-model.md#41-三个步骤)，过期结果不能覆盖新目标。
+根目录与 `.mdctrl/config/` 在枚举之前加监听，其余目录在进入时加监听。遍历库返回目录项时已经列出了它的内容，所以首次监听一个目录之后检查它的修改时间：如果晚于扫描开始前 2 s，列出与监听之间可能有新增或删除，需要再执行一次。初扫之后立即执行，其余情形按上述间隔安排。文件属性在加监听之后才读取，内容的修改不会漏掉。初扫期间提示照常进入防抖。扫描、监听与交互读取共用[按路径分配的读取代次](document-model.md#41-三个步骤)，过期结果不能覆盖新目标。
 
 ```mermaid
 flowchart LR
   E["系统事件"] --> W["监听线程：归一化为路径集合"]
-  W -->|"每 50 ms 一批"| D["分派线程分类"]
+  W -->|"每 50 ms 一批，按路径归类"| D["分派线程"]
   D -->|"文档"| B["按路径防抖：安静 150 ms，最迟 1 s"]
   B --> R["受控读取"]
-  D -->|"目录"| S["子树对账"]
-  D -->|"忽略规则、嵌套根标记"| F["完整对账"]
+  D -->|"目录、忽略规则、嵌套根标记"| F["完整对账"]
   D -->|"配置文件"| C["重新加载配置"]
   D -->|"其他文件增删"| L["通知索引复查资源链接"]
   W -->|"溢出或错误"| F
 ```
 
 ```rust
-pub(crate) enum WatchMessage {
-    Hints { paths: BTreeSet<PathBuf>, directories: BTreeSet<PathBuf> },
-    /// The backend lost events or the bounded buffer overflowed.
-    Overflow,
-    Failed { recoverable: bool },
+pub(super) struct WatchHints {
+    /// Files that are or could be documents.
+    pub documents: BTreeSet<DocumentPath>,
+    /// Paths where nothing is now. Documents may have been below them.
+    pub gone: BTreeSet<DocumentPath>,
+    /// Files that are no documents. Links may lead to them.
+    pub files: BTreeSet<DocumentPath>,
+    /// Directories or rules have changed.
+    pub must_scan: bool,
+    /// A configuration file has changed.
+    pub must_reload: bool,
+    /// Events are missing, so everything may have changed.
+    pub is_overflow: bool,
+    /// The watcher has ended for this reason.
+    pub failure: Option<String>,
 }
 ```
+
+系统回调只把路径放进有上限的集合，从不等待。归类需要查看文件属性与忽略规则，在监听线程上完成。只读访问产生的事件直接忽略，否则 server 自己的读取也会引起提示。`gone` 中的路径只有在其下有已知文档时才引起对账。`files` 与 `gone` 都交给索引，由它复查指向这些路径的链接，不读取文件内容。
 
 提示只说明“这里可能变了”，不携带结论。事件种类、顺序和改名配对都不作为依据，实际变化以重新读取或枚举为准：
 
@@ -379,15 +412,19 @@ pub(crate) enum WatchMessage {
 | 触发 | 读取方式 |
 | --- | --- |
 | 初扫 | 全部读取 |
-| 监听溢出、监听从失败中恢复 | 全部重新读取并比较指纹，因为丢失的事件可能对应相同的时间戳和大小 |
+| 监听溢出、监听从失败中恢复 | 全部重新读取并比较指纹，因为丢失的事件可能对应相同的时间戳和大小。恢复时先由一次普通扫描建好全部监听，再全部读取 |
 | 定时对账，监听正常时每 5 min 一次 | 只读取 `FileStamp` 变化的路径 |
 | 忽略规则、配置或嵌套根变化 | 同上 |
 
 ### 6.4 轮询
 
-监听建立失败、运行中失效，或根位于网络文件系统、WSL 的 `/mnt/<盘符>` 时启用轮询。间隔取 10 s 与上次枚举耗时 20 倍中的较大值，避免持续占用磁盘。监听失败后每 60 s 尝试重建，成功后执行一次完整读取并恢复正常间隔。网络盘和 WSL 挂载盘上监听与轮询同时使用。
+监听建立失败、运行中失效，或根位于网络文件系统、WSL 的 `/mnt/<盘符>` 时启用轮询。间隔取 10 s 与上次枚举耗时 20 倍中的较大值，避免持续占用磁盘。监听失败 60 s 之后的第一次轮询尝试重建，成功后执行一次完整读取并恢复正常间隔。监听配额用尽时放弃全部监听改用轮询，不留下只覆盖一部分目录的监听。单个目录没有权限或已经消失时只跳过该目录。根不可用时停止监听，按轮询间隔检查它是否恢复。网络盘和 WSL 挂载盘上监听与轮询同时使用。
 
-Linux 通过 `/proc/self/mountinfo` 判断文件系统类型。无法判断时按本地盘处理，定时对账仍然兜底。
+Linux 通过 `/proc/self/mounts` 判断文件系统类型，与索引库共用同一判断。无法判断时按本地盘处理，定时对账仍然兜底。
+
+WSL 的 `/mnt/<盘符>` 上可以建立监听，但子目录中的变化不产生事件，根目录中的文件也不保证有。这类位置的变化主要由轮询发现，通常在 10 s 左右可见。
+
+读取全部文档本身也会产生系统事件。为避免溢出引起的读取再次造成溢出，两次溢出之间的完整读取至少相隔一个轮询间隔。等待期间收到的目录提示仍按通常的间隔引起对账。
 
 ## 7 路径与受控读取
 
@@ -426,7 +463,7 @@ impl WorkspaceHandle {
 
 硬链接数为 0 表示查到的文件刚被删除或替换，例如编辑器用改名覆盖保存，它不是别名。此时按路径最多查看 3 次；仍为 0 时，请求返回 `document.state_unknown`，扫描把该路径记为 `read_failed` 的未覆盖区域。
 
-文档读取与资源探测都要[核验文件身份和别名](../../../crates/mdctrl-server/workspace.md#实现验证)。按已打开的句柄检查文件身份和硬链接数，不能仅靠规范化路径判定。若存在多个硬链接，只有能确认全部别名均在允许范围内时才按各自路径处理。发现指向内部文件的别名或无法确认边界时返回 `path.rejected`，扫描跳过该项，资源探测不把它当作有效目标。
+文档读取与资源探测都要[核验文件身份和别名](../../../crates/mdctrl-server/workspace.md#实现验证)。读取时按已打开的句柄检查文件身份和硬链接数，不能仅靠规范化路径判定。资源探测不打开文件：校验边界后查看元数据，再校验一次边界和根目录，两次结果一致才算有效。若存在多个硬链接，只有能确认全部别名均在允许范围内时才按各自路径处理。发现指向内部文件的别名或无法确认边界时返回 `path.rejected`，扫描跳过该项，资源探测不把它当作有效目标。
 
 ### 7.2 读取
 
@@ -450,6 +487,8 @@ pub(crate) enum ReadOutcome {
     Excluded,
     /// The file kept changing while it was being read.
     Unstable,
+    /// Another program holds the file. Try again later.
+    Busy,
     /// The file is larger than the space reserved for it.
     Larger,
 }
@@ -457,7 +496,7 @@ pub(crate) enum ReadOutcome {
 
 读取时间在打开文件之前取得，因此之后的修改不会早于观察时间。打开前先确认目标是普通文件，避免在管道上等待。
 
-枚举与读取之间规则可能变化，所以打开前按当前规则再检查一次路径。被排除的文件不打开，得到 `Excluded` 并移出清单；规则文件无法打开时得到 `Unknown`。检查之后才发生的规则变化由下一次对账发现，SV-14 负责及时触发它。
+枚举与读取之间规则可能变化，所以打开前按当前规则再检查一次路径。被排除的文件不打开，得到 `Excluded` 并移出清单；规则文件无法打开时得到 `Unknown`。检查之后才发生的规则变化由下一次对账发现，规则文件的监听提示会立即触发它。
 
 非 Unix 平台的标准库不提供硬链接数，因此无法证明文件没有别名，所有文档都会被跳过。MVP1 在 Ubuntu 24.04 上验收，其他平台需要先补充取得链接数的方法。
 
@@ -474,16 +513,14 @@ pub(crate) enum ReadOutcome {
 | 文件不存在 | 执行缺失确认，得到 `Missing` 或继续按其他结果处理 |
 | 没有读取权限 | `Unreadable`，原因为 `permission_denied` |
 | 父目录无法访问 | `Unknown` |
-| Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Unstable`。累计 2 s 后返回 `Unreadable` 的规则随 SV-05 的防抖实现 |
+| Windows 共享冲突 | 间隔 50 ms 重试 5 次，仍失败返回 `Busy`，500 ms 后重试。从首次发现冲突起累计 2 s 仍冲突时，按 `Unreadable` 发布，原因为 `permission_denied`，并继续重试 |
 | 其他 I/O 错误 | `Unknown`，原因为 `read_failed` |
 
-后台读取合计不超过 64 MiB。已知大小的文件按枚举时的大小预留，重试等大小未知的读取按 8 MiB 预留。预留从开始读取一直保持到分派线程取走结果，因此排在队列中的内容也计算在内。转换为共享字符串时会短暂多占一份内容，每个 `mdctrl-io` 线程最多 8 MiB，不计入上限。
+后台读取合计不超过 64 MiB，用户请求的读取另有 64 MiB，并且先执行。已知大小的文件按枚举时的大小预留，重试等大小未知的读取按 8 MiB 预留。预留从开始读取一直保持到分派线程取走结果，因此排在队列中的内容也计算在内。转换为共享字符串时会短暂多占一份内容，每个 `mdctrl-io` 线程最多 8 MiB，不计入上限。
 
 读取在 `mdctrl-io` 线程执行，结果以消息送回分派线程。之后的处理见[发布时序](document-model.md#4-发布时序)。
 
 ## 8 已发布清单与状态
-
-以下为完成 SV-05 后的结构。SV-04 只实现 `document`、`observed_at`、`stamp` 与不可读原因，清单为按路径排序的数组，替换时复制一次引用；历史、解析状态、`WorkspaceSnapshot` 与 `Arc::make_mut` 随 SV-05 加入。在此之前 `document.list` 中的标题、标签和生命周期为空。
 
 ```rust
 pub(crate) struct Catalog {
@@ -496,7 +533,8 @@ pub(crate) struct Catalog {
 }
 
 pub(crate) struct Listing {
-    pub documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
+    /// Visible documents in byte order of their paths.
+    pub documents: Vec<Arc<PublishedDocument>>,
     pub summary: ScanSummary,
     /// Strictly increasing within one server lifetime.
     pub updated_at: Timestamp,
@@ -505,18 +543,26 @@ pub(crate) struct Listing {
 pub(crate) struct PublishedDocument {
     /// Aggregated core document: state, version, size, metadata.
     pub document: Document,
+    /// Time of the observation that led to this state.
+    pub changed_at: Timestamp,
+    /// When the state was seen the last time.
     pub observed_at: Timestamp,
     pub stamp: Option<FileStamp>,
+    pub unreadable: Option<UnreadableReason>,
     pub history: HistoryState,
-    pub parse: ParseState,      // Parsed, or Failed with a reason
+    pub parse: Result<(), ParseFailure>,
+    /// Last state other than `Unknown`. Decides whether a change is announced.
+    pub last_known: Option<DocumentState>,
 }
 
 pub(crate) struct WorkspaceSnapshot {
-    pub documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
-    pub scan: ScanSummary,
-    pub config: Arc<ActiveConfig>,
+    documents: Arc<BTreeMap<DocumentPath, Arc<PublishedDocument>>>,
+    /// Whether the scan has met every document.
+    pub is_complete: bool,
 }
 ```
+
+`Listing` 只含可见文档，使用数组，按偏移分页不必从头遍历。`WorkspaceSnapshot` 目前只有 View 使用，`is_complete` 取自实时进度，不受 `Listing` 最多 250 ms 的滞后影响。索引需要的配置由 SV-10 加入。
 
 清单只由分派线程修改。修改前使用 `Arc::make_mut`，只有查询仍持有旧快照时才复制映射，文档本身始终共享。快照由分派线程创建，随任务传给其他线程，因此不需要全局锁，同一任务看到的内容也不会变化。
 

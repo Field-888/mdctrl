@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -17,7 +18,7 @@ use mdctrl_core::{
 use mdctrl_protocol::domain::workspace::WorkspaceState;
 use mdctrl_protocol::{ErrorInfo, Value};
 
-use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
+use super::fs::{Appending, Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::lock::{LockError, WorkspaceLock};
 use super::open::{Host, OpenedWorkspace, initialize, open};
 use super::root::discover_root;
@@ -26,7 +27,7 @@ use super::testing::{Access, HookedFs, isolated};
 use crate::assembly::{InitItem, InitOptions, InitReport, StartupMode};
 use crate::dispatch::report_to_error_info;
 use crate::logging::Log;
-use crate::util::testing::TempDir;
+use crate::util::testing::{TempDir, TestChild, child_task};
 use crate::util::{Fallback, ManualClock, create_with};
 
 const ALL_ITEMS: [InitItem; 5] = [
@@ -36,6 +37,8 @@ const ALL_ITEMS: [InitItem; 5] = [
     InitItem::SharedConfig,
     InitItem::MetaFile,
 ];
+/// Test that a second process runs.
+const CHILD: &str = "workspace::tests::child_process";
 pub(super) const META: &str = ".mdctrl/meta.toml";
 
 pub(super) fn init_with(host: &Host, root: &Path) -> Result<InitReport, ErrorInfo> {
@@ -321,8 +324,14 @@ impl Fs for AbortingFs {
     fn append(&self, path: &Path, expected: &FsMetadata, bytes: &[u8]) -> io::Result<()> {
         self.count(RealFs.append(path, expected, bytes))
     }
+    fn open_append(&self, path: &Path, found: Option<&FsMetadata>) -> io::Result<Appending> {
+        RealFs.open_append(path, found)
+    }
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         RealFs.remove_file(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        RealFs.rename(from, to)
     }
 }
 
@@ -333,7 +342,8 @@ fn an_interrupted_initialization_can_be_completed() {
         let directory = TempDir::new();
         directory.write(".gitignore", "target/");
         directory.write("docs/a.md", "# A");
-        let mut child = TestChild::spawn(directory.path(), &format!("abort {}", aborted + 1));
+        let mut child =
+            TestChild::spawn(CHILD, directory.path(), &format!("abort {}", aborted + 1));
         let success = child.process.wait().unwrap().success();
         let before = files(directory.path());
         let report = init(directory.path()).unwrap();
@@ -366,7 +376,7 @@ fn an_initialization_can_be_completed_after_every_step_of_a_creation() {
             let directory = TempDir::new();
             directory.write(".gitignore", "target/");
             let action = format!("abort-{links} {steps}");
-            let mut child = TestChild::spawn(directory.path(), &action);
+            let mut child = TestChild::spawn(CHILD, directory.path(), &action);
             let success = child.process.wait().unwrap().success();
             let meta = directory.path().join(META);
             // The identity is missing or complete, never empty.
@@ -667,7 +677,6 @@ fn invalid_configuration_stops_the_start_and_names_its_layer() {
     }
 }
 
-/// Only the empty section of the template is left out until FD-04. Core decides about the rest.
 #[test]
 fn a_syntax_error_names_its_line() {
     let directory = TempDir::new();
@@ -737,7 +746,7 @@ fn a_key_with_an_absolute_path_is_not_sent_to_clients() {
     }
 }
 
-/// Stands in for the section mapping of FD-04 and understands one key.
+/// Stands in for the section mapping of core and understands one key.
 fn assemble_exclude(
     layers: &[ConfigLayer],
     _: &ConfigOverrides,
@@ -874,7 +883,7 @@ fn exactly_one_of_two_processes_opens_the_workspace() {
     for _ in 0..5 {
         let directory = TempDir::new();
         init(directory.path()).unwrap();
-        let mut children = [(); 2].map(|()| TestChild::spawn(directory.path(), "hold"));
+        let mut children = [(); 2].map(|()| TestChild::spawn(CHILD, directory.path(), "hold"));
         for child in &mut children {
             child.send("go");
         }
@@ -888,7 +897,7 @@ fn exactly_one_of_two_processes_opens_the_workspace() {
 fn a_killed_holder_does_not_block_the_next_start() {
     let directory = TempDir::new();
     init(directory.path()).unwrap();
-    let mut child = TestChild::spawn(directory.path(), "hold");
+    let mut child = TestChild::spawn(CHILD, directory.path(), "hold");
     child.send("go");
     assert_eq!(child.result(), "opened");
     let info = start(directory.path(), StartupMode::Full).err().unwrap();
@@ -909,64 +918,12 @@ fn a_killed_holder_does_not_block_the_next_start() {
 
 // Second process.
 
-const CHILD_ROOT: &str = "MDCTRL_TEST_ROOT";
-const CHILD_ACTION: &str = "MDCTRL_TEST_ACTION";
-
-struct TestChild {
-    process: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
-}
-
-impl TestChild {
-    fn spawn(root: &Path, action: &str) -> Self {
-        let mut process = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "workspace::tests::child_process", "--nocapture"])
-            .env(CHILD_ROOT, root)
-            .env(CHILD_ACTION, action)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        Self {
-            input: process.stdin.take().unwrap(),
-            output: BufReader::new(process.stdout.take().unwrap()),
-            process,
-        }
-    }
-
-    fn send(&mut self, line: &str) {
-        writeln!(self.input, "{line}").unwrap();
-    }
-
-    fn result(&mut self) -> String {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            assert_ne!(self.output.read_line(&mut line).unwrap(), 0);
-            if let Some((_, result)) = line.split_once("RESULT ") {
-                return result.trim_end().to_owned();
-            }
-        }
-    }
-}
-
-impl Drop for TestChild {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
-}
-
 /// Does nothing in a normal run. [`TestChild`] runs it with an action.
 #[test]
 fn child_process() {
-    let (Some(root), Ok(action)) = (std::env::var_os(CHILD_ROOT), std::env::var(CHILD_ACTION))
-    else {
+    let Some((root, action)) = child_task() else {
         return;
     };
-    let root = PathBuf::from(root);
     if let Some((action, steps)) = action.split_once(' ') {
         let links = match action {
             "abort-linked" => Some(true),

@@ -1491,6 +1491,20 @@ fn dropping_the_event_sink_reports_closed_and_then_disconnects() {
 }
 
 #[test]
+fn dropping_the_event_sink_while_draining_is_no_failure() {
+    let server = TestCore::new(StartupMode::Full, 16);
+    let (handle, mut client, sink, _welcome) = start_ready(&server);
+    handle.begin_drain();
+    drop(sink);
+    assert!(client.poll(Duration::ZERO).unwrap().is_none());
+    handle.stop(Instant::now()).unwrap();
+    assert!(matches!(
+        client.poll(Duration::ZERO),
+        Err(ClientError::Disconnected)
+    ));
+}
+
+#[test]
 fn subscribe_rejects_empty_and_duplicate_filters() {
     let server = TestCore::new(StartupMode::Full, 16);
     let (_handle, mut client, _sink, _welcome) = start_ready(&server);

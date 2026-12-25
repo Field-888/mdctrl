@@ -45,13 +45,11 @@ impl FollowUpQueue {
     }
 
     /// Queues a command that concerns the whole workspace.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the watcher, SV-14"))]
     pub(crate) fn push(&self, command: impl CommandBody) {
         self.insert(None, Box::new(command));
     }
 
     /// Queues a command that concerns one document.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by the pipeline, SV-05"))]
     pub(crate) fn push_for(&self, path: DocumentPath, command: impl CommandBody) {
         self.insert(Some(path), Box::new(command));
     }
@@ -144,7 +142,6 @@ impl TimerQueue {
 pub(crate) struct PathSignals(Rc<RefCell<Vec<PathReady>>>);
 
 impl PathSignals {
-    #[cfg_attr(not(test), expect(dead_code, reason = "sent by the pipeline, SV-05"))]
     pub(crate) fn send(&self, ready: PathReady) {
         self.0.borrow_mut().push(ready);
     }

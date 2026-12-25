@@ -529,7 +529,7 @@ pub fn decode_job_result<P: JobPrimitive>(job: &JobInfo) -> Result<P::Result, Pr
 
 定义 `Unknown` 的兼容枚举（例如 `DocumentState`、`DocumentLifecycleState`、`ThemeMode`）在反序列化时把未识别的 wire 值映射为 `Unknown`；未定义 `Unknown` 的固定枚举拒绝未知字符串。开放字符串类型 `PrimitiveId`、`EventTopic`、`CapabilityId`、`ErrorCode` 与 `StyleToken` 通过构造校验接受扩展值，其中 `StyleToken` 遇到未知 token 由客户端回退到 `text` 并记录诊断，不使整个 View 解码失败。`Value` 的反序列化检查数值范围与合法 JSON 结构；嵌套深度、字符串字节数与集合长度由 server 提供 `ValueLimits` 并经 `validate::check_value` 校验。`ProtocolError` 保留底层错误源，同时只把稳定错误码与可公开的 `details` 投影到 `ErrorInfo`。
 
-**文本字段的原文与显示**。协议按原文传递文本。以下字段来自工作区文件或系统错误，可能含有终端控制字符，server 不替换，client 在写入终端前处理：`SearchSnippet.text`，各类 `title`、标签、`owner` 与 `frontmatter` 字符串，`DocumentPath`，`DocumentLink.target` 与 `ViewLink` 的原始目标，`ErrorInfo`、`Warning`、诊断和 `last_error` 中的消息。在协议层替换会让片段不再等于源码切片，也会让路径无法用于后续请求。`Span.text` 是例外，它是布局结果，已由 [render](render.md#61-宽度字素簇与断行) 完成替换。JSON 编码会转义 C0 控制字符，其余字符保持原样，机器消费方得到的始终是原文。
+**文本字段的原文与显示**。协议按原文传递文本。以下字段来自工作区文件或系统错误，可能含有终端控制字符，server 不替换，client 在写入终端前处理：`SearchSnippet.text`，各类 `title`、标签、`owner` 与 `frontmatter` 字符串，`DocumentPath`，`DocumentLink.target` 与 `ViewLink` 的原始目标，`ErrorInfo`、`Warning`、诊断和 `last_error` 中的消息。在协议层替换会让片段不再等于源码切片，也会让路径无法用于后续请求。`Span.text` 是例外，它是布局结果，已由 [render](render.md#61-宽度字素簇与断行) 完成替换。JSON 编码会转义 C0 控制字符，其余字符保持原样，机器消费方得到的始终是原文。链接目标过长时例外，由 server 截短，见 [search-links](../server/search-links.md#53-查询)。
 
 显示时的替换规则与 render 相同：控制字符逐个标量换为 `U+FFFD`，行分隔符换为空格。替换前后的标量数不变，因此依据原文换算出的高亮位置仍然有效。
 

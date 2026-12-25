@@ -102,7 +102,7 @@ pub(crate) enum JobOutcome {
 | `document.metadata` | 路径 → `DocumentMetadata` | 已发布观察 | 初扫未到达该路径时等待 | `document.*`、`path.rejected` | 同上 |
 | `document.outline` | 路径 → `DocumentOutline` | 已发布版本的模型 | 等待路径稳定 | 同上，另有 `runtime.timeout` | 同上 |
 | `document.view` | `DocumentViewRequest` → `View` | 已发布版本的模型与布局 | 等待路径稳定 | 同上，另有 `document.version_mismatch`、`protocol.invalid_message` | [视图](view.md) |
-| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found`、`path.rejected`、`protocol.limit_exceeded` | [链接图](search-links.md#5-链接图) |
+| `document.links` | 路径与分页 → `DocumentLinks` | 索引快照 | 否 | `index.unavailable`、`document.not_found`、`protocol.limit_exceeded` | [链接图](search-links.md#5-链接图) |
 | `document.backlinks` | 路径与分页 → `DocumentBacklinks` | 索引快照 | 否 | 同上 | 同上 |
 | `search.query` | `SearchQueryRequest` → `SearchQueryReply` | 索引快照 | 否 | `index.unavailable`、`path.rejected`、`protocol.limit_exceeded` | [全文检索](search-links.md#3-全文检索) |
 | `search.find` | `SearchFindRequest` → `SearchFindReply` | 索引快照的路径集合 | 否 | 同上 | [文件名查找](search-links.md#4-文件名查找) |
@@ -123,7 +123,7 @@ pub(crate) enum JobOutcome {
 | `document.changed` | `document(path)` | 新观察发布后 | 本次启动中首次出现、且内容与历史记录一致的文档不发布，见[发布规则](document-model.md#43-是否发布-documentchanged) |
 | `workspace.scan_updated` | `workspace` | 扫描完成、状态或覆盖变化、清单成员变化 | 从首次变化起最多合并 250 ms，文档数不变的改名也触发（P7） |
 | `workspace.config_changed` | `workspace` | 配置热加载生效后 | `sections` 只列出有变化的分区 |
-| `index.updated` | `workspace` | 索引批次提交、重建切换完成、权重变化 | — |
+| `index.updated` | `workspace` | 索引批次提交、重建切换完成、权重变化、对账后变为 `ready` | 最后一种情况版本可以不变 |
 | `index.failed` | `workspace` | 构建、更新或重建失败 | 自动任务没有会话 Job，`job_id` 填 server 分配的标识 |
 | `history.changed` | `workspace` | 新节点或 change 提交 | clients 在 MVP1 不使用 |
 

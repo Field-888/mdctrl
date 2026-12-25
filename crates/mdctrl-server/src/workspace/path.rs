@@ -13,7 +13,7 @@ use mdctrl_protocol::{CoverageReason, DocumentPath};
 use super::anchor::Anchor;
 use super::fs::{Fs, FsEntry, FsKind, current_metadata};
 use super::rules::{ScanRules, gap_reason, is_nested_root, leads_inside};
-use super::scan::find_listed;
+use super::scan::{find_listed, walk_to};
 
 /// Access to the files of an opened workspace.
 #[derive(Clone)]
@@ -61,8 +61,22 @@ impl WorkspaceHandle {
         }
     }
 
+    /// Access to the same directory with other rules.
+    pub(super) fn with_rules(&self, rules: ScanRules) -> Self {
+        Self {
+            rules: Arc::new(rules),
+            ..self.clone()
+        }
+    }
+
     /// Checks a path from a request. Only a path of the document list passes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "called by views, SV-06"))]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "every request reads its document, which checks more"
+        )
+    )]
     pub(crate) fn resolve(&self, path: &DocumentPath) -> Result<ResolvedPath, ErrorReport> {
         let resolved = self.resolve_here(path);
         // Asked at the end, because nothing that was found in another directory counts.
@@ -110,6 +124,38 @@ impl WorkspaceHandle {
             Some(_) => Err(not_found()),
             None => Err(unknown()),
         }
+    }
+
+    /// Returns those of the paths that lead to documents, also when no scan has met them yet.
+    pub(crate) fn existing_documents(
+        &self,
+        paths: &BTreeSet<DocumentPath>,
+    ) -> BTreeSet<DocumentPath> {
+        if paths.is_empty() {
+            return BTreeSet::new();
+        }
+        let (listed, _) = walk_to(self, paths);
+        // Asked at the end, because nothing that was found in another directory counts.
+        if self.is_root_available() {
+            listed
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// Returns whether a path leads to a file that may be accessed. The file is not opened.
+    ///
+    /// The scan rules do not matter, because they are about documents only.
+    pub(crate) fn has_file(&self, path: &DocumentPath) -> bool {
+        let Ok(resolved) = self.check_boundary(path) else {
+            return false;
+        };
+        let found = current_metadata(self.fs.as_ref(), &resolved.real, false);
+        // Another name of the file may lie outside of the workspace.
+        found.is_ok_and(|found| found.kind == FsKind::File && found.links == Some(1))
+            // Nothing counts that was found while the way to the file changed.
+            && self.check_boundary(path).as_ref() == Ok(&resolved)
+            && self.is_root_available()
     }
 
     /// Checks that a path stays inside the workspace on the way to its real location.

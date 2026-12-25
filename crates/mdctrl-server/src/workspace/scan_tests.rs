@@ -13,13 +13,14 @@ use mdctrl_protocol::{CoverageReason, DocumentPath};
 
 use super::anchor::Anchor;
 use super::boundary_tests::git;
-use super::fs::{Fs, FsEntry, FsFile, FsMetadata, RealFs};
+use super::fs::{Appending, Fs, FsEntry, FsFile, FsMetadata, RealFs};
 use super::path::{Listings, Presence, WorkspaceHandle};
-use super::read::{MAX_DOCUMENT_BYTES, ReadOutcome, SourceBytes, UnreadableReason};
+use super::read::{ReadOutcome, SourceBytes, UnreadableReason};
 use super::rules::ScanRules;
 use super::scan::{Absence, Coverage, ScanEntry, confirm, enumerate, find_listed};
 use crate::dispatch::{CancelToken, report_to_error_info};
 use crate::logging::Log;
+use crate::model::MAX_DOCUMENT_BYTES;
 use crate::util::testing::TempDir;
 use crate::util::{Fallback, ManualClock, SystemClock};
 
@@ -60,7 +61,7 @@ fn following(directory: &TempDir) -> WorkspaceHandle {
 
 fn scan(workspace: &WorkspaceHandle) -> (Vec<String>, Coverage) {
     let mut found = Vec::new();
-    let coverage = enumerate(workspace, &Log::default(), &mut |batch| {
+    let coverage = enumerate(workspace, &Log::default(), None, &mut |batch| {
         found.extend(batch.into_iter().map(|entry| entry.path.to_string()));
         true
     });
@@ -457,6 +458,45 @@ fn documents_are_visible_exactly_when_git_does_not_ignore_them() {
     assert_eq!(wrong, [""; 0]);
 }
 
+/// The list must not depend on who starts the server. The rules come from the environment, so the
+/// test runs itself again in a second process.
+#[test]
+fn global_git_rules_have_no_effect() {
+    const WORKSPACE: &str = "MDCTRL_TEST_GLOBAL_RULES";
+    if let Some(root) = std::env::var_os(WORKSPACE) {
+        let root = PathBuf::from(root);
+        let status = std::process::Command::new("git")
+            .args(["check-ignore", "-q", "a.md"])
+            .current_dir(&root)
+            .status();
+        assert!(status.unwrap().success(), "git does not know the rules");
+        let rules = ScanRules::new(&root, &EffectiveConfig::default()).unwrap();
+        let workspace = WorkspaceHandle::new(Arc::new(RealFs), anchor(&root), rules);
+        assert!(is_document(&workspace, "a.md"));
+        return;
+    }
+    let (home, directory) = (TempDir::new(), workspace());
+    home.write("git/ignore", "*.md\n");
+    directory.write("a.md", "");
+    assert!(git(directory.path(), &["init", "-q"]).success());
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "workspace::scan_tests::global_git_rules_have_no_effect",
+        ])
+        .env(WORKSPACE, directory.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}"
+    );
+}
+
 /// The rules of the workspace decide about the directory of a repository, and the repository about
 /// what is in it.
 #[test]
@@ -506,13 +546,13 @@ fn batches_are_bounded_and_can_stop_the_walk() {
         names.extend(batch.into_iter().map(|entry| entry.path));
         true
     };
-    enumerate(&workspace, &Log::default(), &mut collect).unwrap();
+    enumerate(&workspace, &Log::default(), None, &mut collect).unwrap();
     assert!(sizes.iter().all(|size| *size <= 256), "{sizes:?}");
     assert_eq!(names.len(), 600);
     assert!(names.is_sorted());
 
     let mut calls = 0;
-    let stopped = enumerate(&workspace, &Log::default(), &mut |_| {
+    let stopped = enumerate(&workspace, &Log::default(), None, &mut |_| {
         calls += 1;
         false
     });
@@ -766,7 +806,13 @@ impl Fs for Unsteady {
     fn append(&self, _: &Path, _: &FsMetadata, _: &[u8]) -> io::Result<()> {
         panic!("a read must not change anything")
     }
+    fn open_append(&self, _: &Path, _: Option<&FsMetadata>) -> io::Result<Appending> {
+        panic!("a read must not change anything")
+    }
     fn remove_file(&self, _: &Path) -> io::Result<()> {
+        panic!("a read must not change anything")
+    }
+    fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
         panic!("a read must not change anything")
     }
 }
@@ -966,7 +1012,13 @@ mod unix {
         fn append(&self, _: &Path, _: &FsMetadata, _: &[u8]) -> io::Result<()> {
             panic!("a lookup must not change anything")
         }
+        fn open_append(&self, _: &Path, _: Option<&FsMetadata>) -> io::Result<Appending> {
+            panic!("a lookup must not change anything")
+        }
         fn remove_file(&self, _: &Path) -> io::Result<()> {
+            panic!("a lookup must not change anything")
+        }
+        fn rename(&self, _: &Path, _: &Path) -> io::Result<()> {
             panic!("a lookup must not change anything")
         }
     }
@@ -1022,7 +1074,7 @@ mod unix {
         fs::write(directory.path().join(invalid), "").unwrap();
         let (log, messages) = Log::recording();
         let mut found = Vec::new();
-        enumerate(&handle(&directory), &log, &mut |batch| {
+        enumerate(&handle(&directory), &log, None, &mut |batch| {
             found.extend(batch);
             true
         });
@@ -1305,4 +1357,45 @@ mod unix {
             ReadOutcome::Unreadable(UnreadableReason::PermissionDenied)
         );
     }
+}
+
+/// W-22, W-08: a link may lead to any file inside the boundary, and to nothing else.
+#[cfg(unix)]
+#[test]
+fn only_plain_files_inside_the_workspace_are_resources() {
+    use std::os::unix::fs::symlink;
+    let directory = workspace();
+    let outside = TempDir::new();
+    let secret = outside.write("secret.png", "s");
+    directory.write("img/a.png", "a");
+    directory.write("img/ignored.png", "i");
+    directory.write(".gitignore", "ignored.png\n");
+    directory.write("nested/.mdctrl/meta.toml", "");
+    directory.write("nested/b.png", "b");
+    let root = directory.path();
+    fs::hard_link(root.join(".gitignore"), root.join("alias.png")).unwrap();
+    symlink(&secret, root.join("out.png")).unwrap();
+    symlink(root.join("img/a.png"), root.join("in.png")).unwrap();
+    symlink(root.join("img"), root.join("dir")).unwrap();
+    let found = |workspace: &WorkspaceHandle| {
+        let names = [
+            "img/a.png",
+            "img/ignored.png",
+            "img",
+            "img/none.png",
+            "img/a.png/x",
+            "nested/b.png",
+            "alias.png",
+            "out.png",
+            "in.png",
+            "dir/a.png",
+        ];
+        let is_file = |name: &&str| workspace.has_file(&path(name));
+        names.into_iter().filter(is_file).collect::<Vec<_>>()
+    };
+    assert_eq!(found(&handle(&directory)), ["img/a.png", "img/ignored.png"]);
+    assert_eq!(
+        found(&following(&directory)),
+        ["img/a.png", "img/ignored.png", "in.png", "dir/a.png"]
+    );
 }

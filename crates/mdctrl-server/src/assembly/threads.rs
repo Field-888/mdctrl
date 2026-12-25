@@ -23,9 +23,19 @@ pub(crate) const CORE_CAPACITY: usize = 1024;
 pub(crate) const FOLLOW_UPS_PER_ROUND: usize = 256;
 /// Name of the dispatcher thread.
 pub(crate) const DISPATCH_THREAD: &str = "mdctrl-dispatch";
+/// Threads that read documents.
+pub(crate) const READ_THREADS: usize = 2;
+/// Most threads that parse documents. One processor is left for the dispatcher.
+const MAX_PARSE_THREADS: usize = 4;
 /// Threads for layout, slicing and read-only database queries.
 pub(crate) const QUERY_THREADS: usize = 2;
 pub(crate) const QUERY_CAPACITY: usize = 64;
+
+/// Number of threads that parse documents on this computer.
+pub(crate) fn parse_threads() -> usize {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    processors.saturating_sub(1).clamp(1, MAX_PARSE_THREADS)
+}
 
 struct Entry {
     name: String,
@@ -38,6 +48,7 @@ struct Shared {
     entries: Mutex<Vec<Entry>>,
     changed: Condvar,
     workers: AtomicUsize,
+    log: Log,
 }
 
 impl Shared {
@@ -86,6 +97,14 @@ impl Drop for StopReport {
 }
 
 impl Threads {
+    /// Creates a register whose threads report panics to this log.
+    pub(crate) fn new(log: Log) -> Self {
+        Self(Arc::new(Shared {
+            log,
+            ..Shared::default()
+        }))
+    }
+
     /// Starts a thread and registers it.
     pub(crate) fn spawn(
         &self,
@@ -106,12 +125,14 @@ impl Threads {
             shared: Arc::clone(&self.0),
             index,
         };
+        let log = self.0.log.clone();
         // A failed start drops the closure and with it the guard.
         let handle = Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                 // Declared first, so it is dropped after everything the body owns.
                 let _guard = guard;
+                log.watch_thread();
                 body();
             })
             .map_err(internal)?;
@@ -249,6 +270,155 @@ impl<T: Send + 'static> WorkerPool<T> {
     #[cfg(test)]
     pub(crate) fn backlog(&self) -> usize {
         self.backlog.len()
+    }
+}
+
+/// How urgent a task is.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Priority {
+    /// Scans and other work that nobody waits for.
+    #[default]
+    Background,
+    /// A request waits for the result.
+    Interactive,
+}
+
+struct Tasks<T> {
+    interactive: VecDeque<T>,
+    background: VecDeque<T>,
+    /// Background tasks that threads work on now.
+    running: usize,
+    is_closed: bool,
+}
+
+struct Queues<T> {
+    tasks: Mutex<Tasks<T>>,
+    changed: Condvar,
+}
+
+impl<T> Queues<T> {
+    fn tasks(&self) -> MutexGuard<'_, Tasks<T>> {
+        // The queues stay consistent, because no code of a task runs while they are locked.
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for a task. `None` when the pool is gone.
+    fn next(&self, max_background: usize) -> Option<(T, Priority)> {
+        let mut tasks = self.tasks();
+        loop {
+            if tasks.is_closed {
+                return None;
+            }
+            if let Some(task) = tasks.interactive.pop_front() {
+                return Some((task, Priority::Interactive));
+            }
+            if tasks.running < max_background
+                && let Some(task) = tasks.background.pop_front()
+            {
+                tasks.running += 1;
+                return Some((task, Priority::Background));
+            }
+            let waited = self.changed.wait(tasks);
+            tasks = waited.unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn end(&self, priority: Priority) {
+        if priority == Priority::Background {
+            self.tasks().running -= 1;
+            self.changed.notify_one();
+        }
+    }
+}
+
+/// Threads that take urgent tasks first.
+///
+/// The rules of [`WorkerPool`] apply to `work` as well. The queues have no limit of their own, so
+/// the owner decides how much it submits.
+pub(crate) struct PriorityPool<T>(Arc<Queues<T>>);
+
+impl<T> Drop for PriorityPool<T> {
+    fn drop(&mut self) {
+        let mut tasks = self.0.tasks();
+        tasks.is_closed = true;
+        tasks.interactive.clear();
+        tasks.background.clear();
+        drop(tasks);
+        self.0.changed.notify_all();
+    }
+}
+
+impl<T: Send + 'static> PriorityPool<T> {
+    /// At most `max_background` threads work on background tasks at the same time.
+    pub(crate) fn start(
+        threads: &Threads,
+        name: &str,
+        count: usize,
+        max_background: usize,
+        inbox: &WorkerInbox,
+        work: impl Fn(T, &WorkerInbox) + Send + Sync + 'static,
+    ) -> Result<Self, ErrorReport> {
+        let pool = Self(Arc::new(Queues {
+            tasks: Mutex::new(Tasks {
+                interactive: VecDeque::new(),
+                background: VecDeque::new(),
+                running: 0,
+                is_closed: false,
+            }),
+            changed: Condvar::new(),
+        }));
+        let work = Arc::new(work);
+        for number in 1..=count {
+            let (queues, work) = (Arc::clone(&pool.0), Arc::clone(&work));
+            threads.spawn_worker(&format!("{name}-{number}"), inbox.clone(), move |inbox| {
+                while let Some((task, priority)) = queues.next(max_background) {
+                    let _ = catch_unwind(AssertUnwindSafe(|| work(task, inbox)));
+                    queues.end(priority);
+                }
+            })?;
+        }
+        Ok(pool)
+    }
+
+    pub(crate) fn submit(&self, task: T, priority: Priority) {
+        let mut tasks = self.0.tasks();
+        match priority {
+            Priority::Interactive => tasks.interactive.push_back(task),
+            Priority::Background => tasks.background.push_back(task),
+        }
+        drop(tasks);
+        // The thread that wakes up may not be allowed to take a background task, but then all
+        // threads that are allowed to are busy and look again when they are done.
+        self.0.changed.notify_one();
+    }
+
+    /// Makes a background task urgent, unless it was started already.
+    pub(crate) fn promote(&self, matches: impl Fn(&T) -> bool) {
+        let mut tasks = self.0.tasks();
+        if let Some(index) = tasks.background.iter().position(matches)
+            && let Some(task) = tasks.background.remove(index)
+        {
+            tasks.interactive.push_back(task);
+            drop(tasks);
+            self.0.changed.notify_one();
+        }
+    }
+
+    /// Removes a task that was not started yet. Returns whether there was one.
+    pub(crate) fn cancel(&self, matches: impl Fn(&T) -> bool) -> bool {
+        let mut tasks = self.0.tasks();
+        let before = tasks.interactive.len() + tasks.background.len();
+        tasks.interactive.retain(|task| !matches(task));
+        tasks.background.retain(|task| !matches(task));
+        tasks.interactive.len() + tasks.background.len() < before
+    }
+
+    /// Takes the next task away from the threads. For pools without threads.
+    #[cfg(test)]
+    pub(crate) fn take(&self) -> Option<T> {
+        let mut tasks = self.0.tasks();
+        let urgent = tasks.interactive.pop_front();
+        urgent.or_else(|| tasks.background.pop_front())
     }
 }
 

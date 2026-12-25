@@ -96,7 +96,7 @@ pub struct Span {
 /// Link target of a span.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ViewLink {
-    /// Target as written in the source.
+    /// Target as written in the source. The server cuts a very long one, which then ends with `…`.
     pub target: String,
     /// Resolved kind.
     pub kind: LinkKind,

@@ -883,10 +883,6 @@ impl Endpoint {
         self.ready.notify_all();
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through EventSink by the dispatcher, SV-03"
-    )]
     pub(super) fn publish_event(&self, event: ServerEvent) {
         let mut shared = self.lock();
         if shared.session.state != SessionState::Active {
@@ -902,7 +898,11 @@ impl Endpoint {
 
     pub(super) fn server_ended(&self) {
         let mut shared = self.lock();
-        if shared.session.state == SessionState::Closed {
+        // A server that drains ends as planned, and its handle closes the channel afterwards.
+        if matches!(
+            shared.session.state,
+            SessionState::Draining | SessionState::Closed
+        ) {
             return;
         }
         shared.session.state = SessionState::Closed;
@@ -916,10 +916,6 @@ impl Endpoint {
         self.ready.notify_all();
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through JobSink by the index service, SV-15"
-    )]
     pub(super) fn job_running(&self, job_id: &JobId) {
         let mut shared = self.lock();
         if shared.session.state == SessionState::Closed {
@@ -928,10 +924,6 @@ impl Endpoint {
         shared.jobs.running(job_id);
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through JobSink by the index service, SV-15"
-    )]
     pub(super) fn job_progress(&self, job_id: &JobId, progress: JobProgress) {
         let mut shared = self.lock();
         if shared.session.state == SessionState::Closed {
@@ -944,10 +936,6 @@ impl Endpoint {
         self.ready.notify_all();
     }
 
-    #[allow(
-        dead_code,
-        reason = "called through JobSink by the index service, SV-15"
-    )]
     pub(super) fn job_finish(&self, job_id: &JobId, outcome: JobOutcome) {
         let mut shared = self.lock();
         if shared.session.state == SessionState::Closed {
@@ -988,6 +976,13 @@ impl Endpoint {
             if let Ok(id) = SubscriptionId::new(format!("sub-{number}")) {
                 return id;
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_principal(&self, principal: Principal) {
+        if let Some(context) = &mut self.lock().session.context {
+            context.principal = principal;
         }
     }
 
