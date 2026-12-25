@@ -22,7 +22,9 @@ use crate::dispatch::{ServerError, report_to_error_info};
 use crate::logging::Log;
 use crate::model::rules_version;
 use crate::util::Clock;
-use crate::util::sqlite::{COMPANIONS, describe, open_with_tokenizer, supports_shared_memory};
+use crate::util::sqlite::{
+    COMPANIONS, describe, is_damage, open_with_tokenizer, supports_shared_memory,
+};
 use crate::workspace::{Anchor, ChangeError, Changes, Fs, FsKind, Host, probe};
 
 const ACTIVE: &str = ".mdctrl/cache/index.db";
@@ -35,6 +37,8 @@ const SWITCH_RECORD: &str = ".mdctrl/cache/index.switch.json";
 pub(crate) enum IndexStep {
     /// Before the existing database is opened.
     Open,
+    /// Before the whole database is read.
+    Examine,
     Create,
     /// Before one document is written.
     Write,
@@ -290,6 +294,11 @@ impl IndexPlace {
         }
     }
 
+    /// Removes the closed database that was in use.
+    pub(super) fn discard(&self) -> Result<(), Unusable> {
+        self.remove(ACTIVE)
+    }
+
     /// Removes a database and what SQLite keeps next to it.
     fn remove(&self, name: &str) -> Result<(), Unusable> {
         // The database goes first. Without it, the others have no meaning.
@@ -354,12 +363,9 @@ impl Candidate<'_> {
     }
 }
 
-/// Checks that a file is a complete index that this version can read.
+/// Checks that a file looks like an index that this version can read. Takes the same time for every
+/// size. [`is_intact`] reads the whole file.
 fn check(connection: &Connection) -> Result<(), Unusable> {
-    let verdict: String = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-    if verdict != "ok" {
-        return Err(Unusable("the check of the file failed".to_owned()));
-    }
     let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version != schema::VERSION {
         return Err(Unusable("it has another version".to_owned()));
@@ -377,6 +383,16 @@ fn check(connection: &Connection) -> Result<(), Unusable> {
         return Err(Unusable("the weights are missing".to_owned()));
     }
     Ok(())
+}
+
+/// Reads the whole database and returns whether it is consistent. Takes seconds for a large one.
+pub(super) fn is_intact(connection: &Connection) -> rusqlite::Result<bool> {
+    let verdict = connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0));
+    match verdict {
+        Ok(verdict) => Ok(verdict == "ok"),
+        Err(error) if is_damage(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Reads what clients see of a checked database.

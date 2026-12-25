@@ -10,8 +10,8 @@ use mdctrl_protocol::domain::index::{IndexState, IndexStatus};
 use rusqlite::Connection;
 
 use super::gate::Gate;
-use super::open::{IndexPlace, OpenedIndex};
-use super::rebuild::BuildError;
+use super::open::{IndexPlace, IndexStep, OpenedIndex, Unusable, is_intact};
+use super::rebuild::{BuildError, STEPS};
 use super::service::IndexReport;
 use super::task::StatusBoard;
 use crate::dispatch::{CancelToken, WorkerInbox, WorkerMessage};
@@ -28,6 +28,8 @@ pub(super) enum IndexMessage {
         job_id: JobId,
         snapshot: WorkspaceSnapshot,
     },
+    /// The database is damaged. Close and remove it.
+    Discard,
     /// Answer to the model request with this number.
     Model {
         request: u64,
@@ -66,6 +68,8 @@ pub(super) struct Worker {
     /// Stays open as long as there are readers, because it has recovered the database for them.
     connection: Option<Connection>,
     pub(super) last_request: u64,
+    /// Newest version that was published since the start.
+    pub(super) last_version: u64,
 }
 
 impl Worker {
@@ -90,6 +94,7 @@ impl Worker {
             cancel: queue.cancel.clone(),
             connection: None,
             last_request: 0,
+            last_version: 0,
         };
         if let Some(opened) = opened {
             worker.open(opened);
@@ -98,12 +103,15 @@ impl Worker {
     }
 
     fn open(&mut self, opened: OpenedIndex) {
+        self.last_version = opened.published.version.0;
         self.connection = Some(opened.writer);
         self.gate.open(opened.readers, opened.paths);
     }
 
     pub(super) fn run(mut self, inbox: &WorkerInbox) {
         let ended = catch_unwind(AssertUnwindSafe(|| self.work(inbox)));
+        // After that, no reader reports damage to a thread that has ended.
+        self.close();
         if ended.is_err() {
             self.place
                 .log
@@ -111,6 +119,9 @@ impl Worker {
             let report = IndexReport::Panicked;
             inbox.send(WorkerMessage::Command(Box::new(report)));
         }
+    }
+
+    fn close(&mut self) {
         self.gate.close(CLOSE_LIMIT);
         if let Some(Err((_, error))) = self.connection.take().map(Connection::close) {
             let reason = describe(&error);
@@ -120,12 +131,46 @@ impl Worker {
         }
     }
 
+    /// Reads the whole database once. The start of the server did not wait for that.
+    fn examine(&mut self) -> rusqlite::Result<()> {
+        let Some(connection) = &mut self.connection else {
+            return Ok(());
+        };
+        (self.place.hook)(IndexStep::Examine)?;
+        let cancel = self.cancel.clone();
+        connection.progress_handler(STEPS, Some(move || cancel.is_cancelled()))?;
+        let is_intact = is_intact(connection);
+        connection.progress_handler(0, None::<fn() -> bool>)?;
+        if !is_intact? {
+            self.gate.report_damage();
+        }
+        Ok(())
+    }
+
     fn work(&mut self, inbox: &WorkerInbox) {
+        if let Err(error) = self.examine()
+            && !self.cancel.is_cancelled()
+        {
+            let reason = describe(&error);
+            self.place
+                .log
+                .warn(&format!("cannot check index.db: {reason}"));
+        }
         while let Ok(message) = self.receiver.recv() {
             let (job_id, snapshot) = match message {
                 IndexMessage::Build { job_id, snapshot } => (job_id, snapshot),
                 // Belongs to a build that has failed.
                 IndexMessage::Model { .. } => continue,
+                IndexMessage::Discard => {
+                    self.close();
+                    if let Err(Unusable(reason)) = self.place.discard() {
+                        // The next database replaces it.
+                        self.place
+                            .log
+                            .warn(&format!("cannot remove the damaged index.db: {reason}"));
+                    }
+                    continue;
+                }
                 IndexMessage::Stop => return,
             };
             let report = match self.build(inbox, &snapshot) {

@@ -385,6 +385,74 @@ fn a_build_that_fails_is_repeated_with_growing_pauses() {
     }
 }
 
+/// Overwrites the page with the positions of the texts. Nothing reads it when the index is opened.
+pub(super) fn damage_positions(path: &Path) {
+    let sql = "SELECT rootpage FROM sqlite_schema WHERE name = 'text_segments'";
+    let connection = Connection::open(path).unwrap();
+    let page: usize = connection
+        .query_row(sql, [], |row| row.get::<_, u32>(0))
+        .unwrap() as usize;
+    let size: usize = connection
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, u32>(0))
+        .unwrap() as usize;
+    connection.close().unwrap();
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[(page - 1) * size..page * size].fill(0xff);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The start does not wait until the whole file was read.
+#[test]
+fn hidden_damage_is_found_after_the_start() {
+    let directory = indexed(workspace(&[("a.md", "甲")])).stop();
+    damage_positions(&directory.path().join(DATABASE));
+    let gate = Arc::new(Gate::default());
+    gate.set(Some("mdctrl-index"));
+    let shared = Arc::clone(&gate);
+    let host = hooked(move |step| {
+        if step == IndexStep::Examine {
+            shared.pass();
+        }
+        Ok(())
+    });
+    let mut fixture = Fixture::start_indexed(directory, host);
+    fixture.settle();
+    let found = status(&mut fixture);
+    assert_eq!((found.state, found.index_version.0), (IndexState::Stale, 1));
+    assert_eq!(
+        rows(&fixture, "SELECT path FROM documents").unwrap(),
+        ["a.md"]
+    );
+    gate.set(None);
+    assert_eq!(fixture.finish_index().topic, index_domain::topics::UPDATED);
+    let found = status(&mut fixture);
+    // No version is used twice.
+    assert_eq!((found.state, found.index_version.0), (IndexState::Ready, 2));
+    assert_eq!(rows(&fixture, "PRAGMA quick_check").unwrap(), ["ok"]);
+    // An intact index stays.
+    let mut fixture = Fixture::start_indexed(fixture.stop(), Host::default());
+    fixture.settle();
+    let found = status(&mut fixture);
+    assert_eq!((found.state, found.index_version.0), (IndexState::Stale, 2));
+    fixture.stop();
+}
+
+#[test]
+fn a_thread_that_panics_leaves_no_index() {
+    let directory = indexed(workspace(&[("a.md", "甲")])).stop();
+    let host = hooked(|step| {
+        assert!(step != IndexStep::Examine, "a test panics");
+        Ok(())
+    });
+    let mut fixture = Fixture::start_indexed(directory, host);
+    assert_eq!(fixture.finish_index().topic, index_domain::topics::FAILED);
+    let found = status(&mut fixture);
+    assert_eq!((found.state, found.task), (IndexState::Error, None));
+    assert!(found.last_error.is_some());
+    assert_eq!(rows(&fixture, "SELECT 1").unwrap_err(), "index.unavailable");
+    fixture.stop();
+}
+
 /// An index that cannot be opened now may be a good one, but nobody can tell.
 #[test]
 fn an_index_that_cannot_be_opened_does_not_stop_the_server() {

@@ -38,7 +38,7 @@ impl Library {
             paths,
             ..
         } = database.open().unwrap();
-        let gate = Gate::default();
+        let gate = Gate::new(|| {});
         gate.open(readers, paths);
         let owned = |(path, source): &(&str, &str)| ((*path).to_owned(), (*source).to_owned());
         Self {

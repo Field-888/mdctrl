@@ -204,9 +204,7 @@ fn snippet(connection: &Connection, id: i64, row: &Row<'_>) -> Result<SearchSnip
     let misplaced = || internal("the index has positions outside of a document");
     for (column, name) in (1..).zip(FIELDS) {
         let marked = row.get_ref(column).map_err(failed)?;
-        let marked = marked
-            .as_str()
-            .map_err(|_| internal("the index has a text that cannot be read"))?;
+        let marked = marked.as_str().map_err(|error| failed(error.into()))?;
         let Some(Marked { text, hits }) = Marked::parse(marked) else {
             continue;
         };

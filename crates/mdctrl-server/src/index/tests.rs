@@ -1,7 +1,7 @@
 //! The files and the readers of the index, without the services.
 
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -46,7 +46,7 @@ fn opened(database: &Database) -> (Arc<Gate>, Connection) {
         paths,
         ..
     } = database.open().unwrap();
-    let gate = Arc::new(Gate::default());
+    let gate = Arc::new(Gate::new(|| {}));
     gate.open(readers, paths);
     (gate, writer)
 }
@@ -120,6 +120,38 @@ fn a_statement_ends_when_nobody_waits_for_it() {
     });
     assert_eq!(code(&result.unwrap_err()), "runtime.cancelled");
     assert_eq!(gate.read(&long(), count).unwrap(), Some(1));
+}
+
+#[test]
+fn damage_is_reported_once_for_each_database() {
+    let database = Database::new(&["a.md"]);
+    let count = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::clone(&count);
+    let gate = Gate::new(move || {
+        shared.fetch_add(1, Ordering::SeqCst);
+    });
+    let error = |code| {
+        let error = rusqlite::ffi::Error::new(code);
+        failed(rusqlite::Error::SqliteFailure(error, None))
+    };
+    let read = |code| {
+        let result = gate.read(&long(), |_| -> Result<(), ErrorReport> { Err(error(code)) });
+        result.map_err(|report| self::code(&report))
+    };
+    for expected in 1..=2 {
+        let opened = database.open().unwrap();
+        gate.open(opened.readers, opened.paths);
+        // Another attempt can succeed.
+        assert_eq!(read(rusqlite::ffi::SQLITE_IOERR).unwrap_err(), "internal");
+        assert_eq!(count.load(Ordering::SeqCst), expected - 1);
+        let damaged = read(rusqlite::ffi::SQLITE_CORRUPT_VTAB);
+        assert_eq!(damaged.unwrap_err(), "index.unavailable");
+        // Nobody reads it any more.
+        assert_eq!(read(rusqlite::ffi::SQLITE_CORRUPT_VTAB), Ok(None));
+        gate.report_damage();
+        assert_eq!(count.load(Ordering::SeqCst), expected);
+        gate.close(Duration::from_secs(20));
+    }
 }
 
 #[test]
@@ -248,7 +280,7 @@ fn an_inspection_reads_the_state_and_nothing_else() {
 
 #[test]
 fn clocks_are_compared_without_a_database() {
-    let gate = Gate::default();
+    let gate = Gate::new(|| {});
     assert_eq!(gate.read(&long(), count).unwrap(), None);
     let late = QueryContext {
         deadline: SystemClock.instant(),

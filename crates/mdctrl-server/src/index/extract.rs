@@ -8,11 +8,14 @@ use mdctrl_render::{
 };
 
 use super::frontmatter;
-use super::text::{FieldBuilder, FieldText};
+use super::text::{Container, FieldBuilder, FieldText};
 
 /// Has to grow with every change of what [`extract`] returns, because it decides whether an index
 /// is up to date.
-pub(super) const EXTRACT_VERSION: u32 = 1;
+pub(super) const EXTRACT_VERSION: u32 = 2;
+
+/// The lines after the first one are indented by four spaces.
+const FOOTNOTE: Container = Container::Indented(4);
 
 /// Everything that the index stores of a readable document.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -44,7 +47,7 @@ pub(super) fn extract(model: &DocModel) -> Result<ExtractedDocument, SourceError
     };
     extractor.blocks(&model.blocks)?;
     for footnote in &model.footnotes {
-        extractor.blocks(&footnote.blocks)?;
+        extractor.inside(FOOTNOTE, &footnote.blocks)?;
     }
     let Extractor {
         mut title,
@@ -85,6 +88,17 @@ impl Extractor<'_> {
         blocks.iter().try_for_each(|block| self.block(block))
     }
 
+    fn inside(&mut self, container: Container, blocks: &[DocBlock]) -> Result<(), SourceError> {
+        for field in [&mut self.title, &mut self.headings, &mut self.body] {
+            field.enter(container);
+        }
+        self.blocks(blocks)?;
+        for field in [&mut self.title, &mut self.headings, &mut self.body] {
+            field.leave();
+        }
+        Ok(())
+    }
+
     fn block(&mut self, block: &DocBlock) -> Result<(), SourceError> {
         if let BlockKind::Heading { .. } = block.kind {
             if let BlockContent::Inlines(items) = &block.content {
@@ -109,12 +123,46 @@ impl Extractor<'_> {
                     let text = plain_text(&self.model.source_map, span)?;
                     self.body.decoded(&text, span)?;
                 }
-                self.blocks(blocks)?;
+                let container = match kind {
+                    BlockKind::BlockQuote | BlockKind::Callout { .. } => Some(Container::Quote),
+                    BlockKind::ListItem { .. } => {
+                        // The range can begin with the spaces in front of the mark.
+                        let raw = self.model.source_map.slice(block.span)?;
+                        let item = raw.trim_start_matches(' ');
+                        let spaces = u32::try_from(raw.len() - item.len()).unwrap_or_default();
+                        let indentation = self.body.indentation(block.span.start() + spaces)?;
+                        Some(Container::Indented(indentation + item_width(item)))
+                    }
+                    BlockKind::FootnoteDefinition { .. } => Some(FOOTNOTE),
+                    _ => None,
+                };
+                match container {
+                    Some(container) => self.inside(container, blocks)?,
+                    None => self.blocks(blocks)?,
+                }
             }
             (_, BlockContent::None) => {}
         }
         Ok(())
     }
+}
+
+/// Width of the mark of a list item, which is also the indentation of its content.
+fn item_width(item: &str) -> usize {
+    let digits = item.len()
+        - item
+            .trim_start_matches(|found: char| found.is_ascii_digit())
+            .len();
+    let rest = item.get(digits + 1..).unwrap_or_default();
+    let spaces = rest.len() - rest.trim_start_matches(' ').len();
+    // More than four belong to indented code, and an item can begin with an empty line.
+    let is_mark_only = rest[spaces..].starts_with(['\r', '\n']);
+    let spaces = if spaces > 4 || is_mark_only {
+        1
+    } else {
+        spaces.max(1)
+    };
+    digits + 1 + spaces
 }
 
 fn inlines(

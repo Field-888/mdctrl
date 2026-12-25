@@ -7,12 +7,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use mdctrl_core::ErrorReport;
+use mdctrl_protocol::domain::index::{IndexState, errors};
 use rusqlite::{Connection, TransactionBehavior};
 
 use super::schema::{decode_weights, meta, read_meta};
 use super::{IndexSnapshot, PathTable};
-use crate::dispatch::{QueryContext, internal};
-use crate::util::sqlite::describe;
+use crate::dispatch::{QueryContext, ServerError, internal};
+use crate::util::sqlite::{describe, is_damage};
 
 /// How long a reader sleeps before it looks at its deadline again.
 const PAUSE: Duration = Duration::from_millis(20);
@@ -26,12 +27,15 @@ struct Inner {
     readers: usize,
     /// Missing as long as there is no database to read.
     paths: Option<Arc<PathTable>>,
+    /// Number of databases so far.
+    generation: u64,
 }
 
-#[derive(Default)]
 pub(super) struct Gate {
     inner: Mutex<Inner>,
     changed: Condvar,
+    /// Runs once for a database that turns out to be damaged.
+    on_damage: Box<dyn Fn() + Send + Sync>,
 }
 
 /// Borrowed connection. Goes back when it is dropped, also after a panic.
@@ -39,6 +43,7 @@ struct Reader<'a> {
     gate: &'a Gate,
     connection: Option<Connection>,
     paths: Arc<PathTable>,
+    generation: u64,
 }
 
 impl Drop for Reader<'_> {
@@ -55,6 +60,35 @@ impl Drop for Reader<'_> {
 }
 
 impl Gate {
+    /// `on_damage` must not wait.
+    pub(super) fn new(on_damage: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            inner: Mutex::default(),
+            changed: Condvar::new(),
+            on_damage: Box::new(on_damage),
+        }
+    }
+
+    /// Reports that the database in use is damaged. Nobody can read it any more.
+    pub(super) fn report_damage(&self) {
+        let generation = self.inner().generation;
+        self.damaged(generation);
+    }
+
+    fn damaged(&self, generation: u64) {
+        let mut inner = self.inner();
+        // A late reader can still have the one before.
+        let is_news = inner.generation == generation && inner.paths.is_some();
+        if is_news {
+            inner.paths = None;
+            inner.idle.clear();
+        }
+        drop(inner);
+        if is_news {
+            (self.on_damage)();
+        }
+    }
+
     fn inner(&self) -> MutexGuard<'_, Inner> {
         // Every change is complete before anything can panic.
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -65,6 +99,7 @@ impl Gate {
         let mut inner = self.inner();
         inner.idle = connections;
         inner.paths = Some(paths);
+        inner.generation += 1;
         drop(inner);
         self.changed.notify_all();
     }
@@ -126,6 +161,9 @@ impl Gate {
                 Err(report) => {
                     // An interrupted statement fails like any other.
                     context.check()?;
+                    if report.primary().code() == errors::UNAVAILABLE {
+                        self.damaged(reader.generation);
+                    }
                     return Err(report);
                 }
             }
@@ -147,6 +185,7 @@ impl Gate {
                     gate: self,
                     connection: Some(connection),
                     paths,
+                    generation: inner.generation,
                 }));
             }
             let waited = self.changed.wait_timeout(inner, PAUSE);
@@ -180,7 +219,12 @@ fn snapshot(
     }))
 }
 
-/// Error of a statement, without paths and values.
+/// Error of a statement, without paths and values. A damaged database cannot be used any more.
 pub(super) fn failed(error: rusqlite::Error) -> ErrorReport {
+    if is_damage(&error) {
+        return ErrorReport::new(ServerError::IndexUnavailable {
+            state: IndexState::Missing,
+        });
+    }
     internal(format!("cannot read the index: {}", describe(&error)))
 }

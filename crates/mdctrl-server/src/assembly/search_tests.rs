@@ -12,7 +12,7 @@ use mdctrl_protocol::domain::view::View;
 use mdctrl_protocol::domain::workspace::{WorkspaceStatusPrimitive, WorkspaceStatusRequest};
 use mdctrl_protocol::{PageRequest, Reply, SourcePosition, SourceSpan, Value, Viewport, codec};
 
-use super::index_tests::{DATABASE, Fault, Pause, indexed, status, workspace};
+use super::index_tests::{DATABASE, Fault, Pause, damage_positions, indexed, status, workspace};
 use super::session_tests::export_corpus;
 use super::workspace_tests::{Fixture, path, result, value};
 use crate::index::IndexStep;
@@ -127,6 +127,19 @@ fn searches_need_a_database_but_no_scan() {
     let mut fixture = Fixture::start_indexed(fixture.stop(), Host::default());
     assert_eq!(status(&mut fixture).state, IndexState::Stale);
     assert_eq!(search(&mut fixture, "检索"), first);
+    fixture.stop();
+}
+
+/// A search that meets damage starts the repair.
+#[test]
+fn a_damaged_index_is_replaced_while_the_server_runs() {
+    let mut fixture = indexed(workspace(&[("a.md", "中文检索")]));
+    damage_positions(&fixture.path(DATABASE));
+    assert_eq!(unavailable(&mut fixture).0, "missing");
+    assert_eq!(fixture.finish_index().topic, index_domain::topics::UPDATED);
+    let found = search(&mut fixture, "检索");
+    assert_eq!((found.index_version.0, found.hits.len()), (2, 1));
+    assert_eq!(status(&mut fixture).state, IndexState::Ready);
     fixture.stop();
 }
 

@@ -119,6 +119,60 @@ graph TD
     assert_eq!(parts, expected);
 }
 
+/// The marks of a quote and the indentation of a list are no part of the lines inside.
+#[test]
+fn lines_do_not_contain_the_marks_of_their_containers() {
+    for (source, expected) in [
+        (
+            "> ```\n> 第一\n> 第二\n> ```\n",
+            ["第一@2:3-2:5", "第二@3:3-3:5"],
+        ),
+        (
+            "> [!tip]\n> ```\n> 第一\n>第二\n> ```\n",
+            ["第一@3:3-3:5", "第二@4:2-4:4"],
+        ),
+        (
+            "> $$\n> 第一\n> 第二\n> $$\n",
+            ["第一@2:3-2:5", "第二@3:3-3:5"],
+        ),
+        ("> 看 `第一\n> 第二`\n", ["第一@1:6-1:8", "第二@2:3-2:5"]),
+        (
+            "> ![第一\n> 第二](x.png)\n",
+            ["第一@1:5-1:7", "第二@2:3-2:5"],
+        ),
+        (
+            "- ```\n  第一\n  第二\n  ```\n",
+            ["第一@2:3-2:5", "第二@3:3-3:5"],
+        ),
+        (
+            "10. > - ```\n    >   第一\n    >   第二\n    >   ```\n",
+            ["第一@2:9-2:11", "第二@3:9-3:11"],
+        ),
+        (
+            " - ```\n   第一\n   第二\n   ```\n",
+            ["第一@2:4-2:6", "第二@3:4-3:6"],
+        ),
+        (
+            "- a\n    - b\n        - > ```\n          > 第一\n          > 第二\n",
+            ["第一@4:13-4:15", "第二@5:13-5:15"],
+        ),
+        (
+            "见[^1]\n\n[^1]: a\n\n    > $$\n    > 第一\n    > 第二\n    > $$\n",
+            ["第一@6:7-6:9", "第二@7:7-7:9"],
+        ),
+        ("> > 第一\n> 第二\n", ["第一@1:5-1:7", "第二@2:3-2:5"]),
+    ] {
+        let field = body(source);
+        let mut found = segments(&field);
+        found.retain(|segment| segment.contains('第'));
+        assert_eq!(found, expected, "{source:?}");
+        assert!(!field.text.contains('>'), "{source:?}");
+    }
+    // These belong to the content.
+    let field = body("> ```\n> > 甲\n>   乙\n> ```\n\n- ```\n  > 丙\n  ```\n\n```\n> 丁\n```\n");
+    assert_eq!(text(&field).trim_end(), "> 甲   乙 |> 丙 |> 丁");
+}
+
 /// Words are found across a soft line break, but never across two blocks.
 #[test]
 fn blocks_are_separated_and_lines_are_not() {

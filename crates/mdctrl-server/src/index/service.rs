@@ -18,7 +18,9 @@ use super::open::IndexAccess;
 use super::task::StatusBoard;
 use super::writer::{IndexMessage, IndexQueue, Worker};
 use crate::assembly::{ServiceContext, ServiceLinks, ServiceSpec};
-use crate::dispatch::{CommandBody, QueryOutput, ServerError, internal, report_to_error_info};
+use crate::dispatch::{
+    CommandBody, QueryOutput, ServerError, WorkerMessage, internal, report_to_error_info,
+};
 use crate::util::{Clock, IdSource};
 use crate::workspace::{Reconcile, ScanCompleted, SharedState};
 
@@ -34,6 +36,8 @@ pub(super) enum IndexReport {
         job_id: JobId,
         reason: String,
     },
+    /// The database in use cannot be read any more.
+    Damaged,
     /// The thread has ended because of a defect.
     Panicked,
 }
@@ -93,7 +97,11 @@ pub(crate) fn start(
     let published = opened.as_ref().map(|opened| opened.published.clone());
     let is_missing = published.is_none();
     let board = Arc::new(StatusBoard::new(Arc::clone(&clock), published));
-    let gate = Arc::new(Gate::default());
+    let (inbox, log) = (context.inbox.clone(), context.host.log.clone());
+    let gate = Arc::new(Gate::new(move || {
+        log.warn("index.db is damaged and is built again");
+        inbox.send(WorkerMessage::Command(Box::new(IndexReport::Damaged)));
+    }));
     let (worker, queue) = Worker::new(place, opened, Arc::clone(&gate), Arc::clone(&board));
     let mut builder = Builder {
         state: Rc::clone(state),
@@ -160,6 +168,11 @@ impl Builder {
     fn begin(&mut self) {
         let job_id = self.ids.next_job_id();
         self.board.begin(IndexTaskKind::Building, job_id.clone());
+        self.build(job_id);
+    }
+
+    /// Starts a registered task as soon as the documents are known.
+    fn build(&mut self, job_id: JobId) {
         let scan = self.state.borrow().snapshot().progress.state;
         self.waiting = Some(job_id);
         match scan {
@@ -177,7 +190,7 @@ impl Builder {
         let snapshot = self.state.borrow().snapshot();
         if snapshot.progress.state == ScanState::Error {
             // Without the documents, an empty index would claim that there are none.
-            return self.fail(job_id, "the documents could not be listed", true);
+            return self.fail(Some(job_id), "the documents could not be listed", true);
         }
         self.queue.send(IndexMessage::Build { job_id, snapshot });
     }
@@ -195,16 +208,24 @@ impl Builder {
                 let events = &self.links.events;
                 events.publish(topics::UPDATED, EventScope::Workspace, &event);
             }
-            IndexReport::Failed { job_id, reason } => self.fail(job_id, &reason, true),
+            IndexReport::Failed { job_id, reason } => self.fail(Some(job_id), &reason, true),
+            IndexReport::Damaged => {
+                let job_id = self.ids.next_job_id();
+                // Nobody sees a missing index without a task.
+                self.board.lose(Some(job_id.clone()));
+                self.queue.send(IndexMessage::Discard);
+                self.build(job_id);
+            }
             IndexReport::Panicked => {
-                if let Some(task) = self.board.status().task {
-                    self.fail(task.job_id, "the index thread ended unexpectedly", false);
-                }
+                let task = self.board.status().task;
+                self.board.lose(None);
+                let job_id = task.map(|task| task.job_id);
+                self.fail(job_id, "the index thread ended unexpectedly", false);
             }
         }
     }
 
-    fn fail(&mut self, job_id: JobId, reason: &str, can_retry: bool) {
+    fn fail(&mut self, job_id: Option<JobId>, reason: &str, can_retry: bool) {
         let error = report_to_error_info(ErrorReport::new(ServerError::IndexFailed {
             reason: reason.to_owned(),
         }));
@@ -215,10 +236,7 @@ impl Builder {
             let at: Instant = self.clock.instant() + Duration::from_secs(pause * 60);
             self.links.timers.set(at, RetryBuild);
         }
-        let event = IndexFailedEvent {
-            job_id: Some(job_id),
-            error,
-        };
+        let event = IndexFailedEvent { job_id, error };
         let events = &self.links.events;
         events.publish(topics::FAILED, EventScope::Workspace, &event);
     }

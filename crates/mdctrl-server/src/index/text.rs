@@ -29,6 +29,29 @@ pub(super) struct TextSegment {
     pub is_linear: bool,
 }
 
+/// Block whose lines begin with marks or spaces that do not belong to its content.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Container {
+    Quote,
+    /// List item or footnote whose content is indented by this many spaces.
+    Indented(usize),
+}
+
+impl Container {
+    /// Length of what the container adds in front of a line.
+    fn prefix(self, line: &str) -> usize {
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        match self {
+            Self::Indented(width) => spaces.min(width),
+            Self::Quote if spaces > 3 => 0,
+            // Without a mark, the line continues a paragraph.
+            Self::Quote => line[spaces..].strip_prefix('>').map_or(0, |rest| {
+                spaces + 1 + usize::from(rest.starts_with([' ', '\t']))
+            }),
+        }
+    }
+}
+
 /// Collects the text of one field.
 pub(super) struct FieldBuilder<'a> {
     source: &'a SourceMap,
@@ -38,6 +61,18 @@ pub(super) struct FieldBuilder<'a> {
     /// Source start and end of the linear segment that can still grow.
     open: Option<(u32, u32)>,
     cursor: Option<Cursor>,
+    /// From the outermost to the innermost.
+    containers: Vec<Container>,
+    line: Option<Line>,
+}
+
+/// Line that was looked at last.
+#[derive(Clone, Copy)]
+struct Line {
+    start: u32,
+    /// First byte that the containers leave over.
+    content: u32,
+    end: u32,
 }
 
 /// Position that was computed last. Texts mostly go forward, so the next one is near.
@@ -56,7 +91,61 @@ impl<'a> FieldBuilder<'a> {
             is_separated: false,
             open: None,
             cursor: None,
+            containers: Vec::new(),
+            line: None,
         }
+    }
+
+    /// Everything up to [`leave`](Self::leave) is inside of this container.
+    pub(super) fn enter(&mut self, container: Container) {
+        self.containers.push(container);
+        self.line = None;
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.containers.pop();
+        self.line = None;
+    }
+
+    /// Number of spaces between the containers and a block that begins at `offset`.
+    pub(super) fn indentation(&mut self, offset: u32) -> Result<usize, SourceError> {
+        let content = self.content(offset)?;
+        if offset <= content {
+            return Ok(0);
+        }
+        let between = self.source.slice(ByteSpan::new(content, offset)?)?;
+        // Otherwise the line also begins the block around this one.
+        let is_blank = between.bytes().all(|byte| byte == b' ');
+        Ok(if is_blank { between.len() } else { 0 })
+    }
+
+    /// Returns whether something at `offset` belongs to a container and not to its content.
+    fn is_prefix(&mut self, offset: u32) -> Result<bool, SourceError> {
+        Ok(!self.containers.is_empty() && offset < self.content(offset)?)
+    }
+
+    /// First byte that the containers leave over in the line of `offset`.
+    fn content(&mut self, offset: u32) -> Result<u32, SourceError> {
+        let known = self.line;
+        let known = known.filter(|line| line.start <= offset && offset <= line.end);
+        let line = if let Some(line) = known {
+            line
+        } else {
+            let number = self.source.position(offset)?.line();
+            let range = self.source.line_range(number);
+            let range = range.ok_or(SourceError::OutOfBounds { offset })?;
+            let mut rest = self.source.slice(range)?;
+            for container in &self.containers {
+                rest = &rest[container.prefix(rest)..];
+            }
+            let line = Line {
+                start: range.start(),
+                content: range.end() - u32::try_from(rest.len()).unwrap_or_default(),
+                end: range.end(),
+            };
+            *self.line.insert(line)
+        };
+        Ok(line.content)
     }
 
     /// Starts a text that has nothing to do with the one before.
@@ -139,6 +228,9 @@ impl<'a> FieldBuilder<'a> {
         if matches!(raw, "\n" | "\r\n") {
             // The lines of a text are separate segments.
             return self.space();
+        }
+        if self.is_prefix(span.start())? {
+            return Ok(());
         }
         let mut characters = text.chars();
         let is_single = characters.next().is_some_and(|only| clean(only) == only)

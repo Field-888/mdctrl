@@ -124,6 +124,22 @@ impl StatusBoard {
         });
     }
 
+    /// The database cannot be read any more. `task` builds another one, if there is one.
+    pub(super) fn lose(&self, task: Option<JobId>) {
+        self.change(|status| {
+            status.state = IndexState::Missing;
+            status.task = task.map(|job_id| IndexTask {
+                kind: IndexTaskKind::Building,
+                job_id,
+                progress: progress(Phase::Scanning, 0, None),
+            });
+            status.index_version = IndexVersion(0);
+            status.documents = 0;
+            status.coverage.complete = false;
+            status.coverage.failed_regions.clear();
+        });
+    }
+
     /// Ends the task, if there is one. What could be read before still can.
     pub(super) fn fail(&self, error: ErrorInfo) {
         self.change(|status| {

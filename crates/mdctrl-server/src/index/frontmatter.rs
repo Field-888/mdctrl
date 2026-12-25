@@ -314,18 +314,33 @@ impl Token<'_> {
             meanings.push(Meaning::Null);
         }
         match self.text.to_ascii_lowercase().as_str() {
-            "true" => meanings.push(Meaning::Bool(true)),
-            "false" => meanings.push(Meaning::Bool(false)),
+            "true" | "yes" | "y" | "on" => meanings.push(Meaning::Bool(true)),
+            "false" | "no" | "n" | "off" => meanings.push(Meaning::Bool(false)),
             _ => {}
         }
-        if let Ok(number) = self.text.parse::<i64>() {
-            meanings.push(Meaning::Integer(number));
-        }
+        meanings.extend(integer(self.text).map(Meaning::Integer));
         if let Ok(number) = self.text.parse::<f64>() {
             meanings.push(Meaning::Float(number.to_bits()));
         }
         meanings
     }
+}
+
+/// Reads a whole number like the YAML parser does, for example `0x1F` or `1_000`.
+fn integer(text: &str) -> Option<i64> {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let prefix = unsigned.get(..2).unwrap_or_default().to_ascii_lowercase();
+    let (radix, digits) = match prefix.as_str() {
+        "0x" => (16, &unsigned[2..]),
+        "0o" => (8, &unsigned[2..]),
+        "0b" => (2, &unsigned[2..]),
+        _ => (10, unsigned),
+    };
+    if digits.split('_').any(str::is_empty) || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let sign = if text.starts_with('-') { "-" } else { "" };
+    i64::from_str_radix(&format!("{sign}{}", digits.replace('_', "")), radix).ok()
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -352,7 +367,9 @@ fn is_same(tokens: &[Token<'_>], leaves: &[&Value]) -> bool {
         };
         *missing.entry(meaning).or_default() += 1;
     }
-    for token in tokens {
+    // A quoted value has only one meaning, so it comes first.
+    let (quoted, plain): (Vec<_>, Vec<_>) = tokens.iter().partition(|token| token.is_quoted);
+    for token in quoted.into_iter().chain(plain) {
         let found = token.meanings().into_iter().find_map(|meaning| {
             let count = missing.get_mut(&meaning).filter(|count| **count > 0)?;
             *count -= 1;
@@ -569,6 +586,36 @@ mod tests {
         assert_eq!(toml(source), expected);
         let expected = ["1.50@2:4-2:8", "2026-12-25@3:4-3:14", "true@4:4-4:8"];
         assert_eq!(yaml("a: 1.50\nb: 2026-12-25\nc: true\n"), expected);
+    }
+
+    #[test]
+    fn yaml_values_keep_their_spelling() {
+        for value in [
+            "0x1F",
+            "0o17",
+            "-0b11",
+            "1_000",
+            "+5",
+            "yes",
+            "No",
+            "y",
+            "on",
+            "OFF",
+            "TRUE",
+            "1.50",
+            "1e3",
+            "017",
+            "2026-12-25",
+        ] {
+            let end = 4 + value.len();
+            assert_eq!(
+                yaml(&format!("k: {value}\n")),
+                [format!("{value}@2:4-2:{end}")]
+            );
+        }
+        // Only one of these is a text.
+        let expected = ["yes@2:5-2:8", "yes@2:11-2:14"];
+        assert_eq!(yaml("k: [yes, \"yes\"]\n"), expected);
     }
 
     #[test]

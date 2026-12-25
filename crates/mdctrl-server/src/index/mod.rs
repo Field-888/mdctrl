@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use mdctrl_core::ErrorReport;
 use mdctrl_core::workspace::IndexWeights;
-use mdctrl_protocol::domain::index::IndexStatus;
+use mdctrl_protocol::domain::index::{IndexState, IndexStatus};
 use mdctrl_protocol::{DocumentPath, IndexVersion};
 use rusqlite::Transaction;
 
@@ -88,9 +88,12 @@ impl IndexHandle {
     ) -> Result<T, ErrorReport> {
         let result = self.gate.read(context, read)?;
         result.ok_or_else(|| {
-            ErrorReport::new(ServerError::IndexUnavailable {
-                state: self.board.status().state,
-            })
+            let state = match self.board.status().state {
+                IndexState::Error => IndexState::Error,
+                // The status follows soon after the database was closed.
+                _ => IndexState::Missing,
+            };
+            ErrorReport::new(ServerError::IndexUnavailable { state })
         })
     }
 

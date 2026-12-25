@@ -26,7 +26,7 @@ const MAX_REQUESTS: usize = 8;
 /// Documents that are looked up in the finished database.
 const SAMPLES: usize = 16;
 /// Steps of the database engine between two looks at the cancellation.
-const STEPS: i32 = 10_000;
+pub(super) const STEPS: i32 = 10_000;
 
 pub(super) enum BuildError {
     /// The server is about to end.
@@ -89,7 +89,9 @@ impl Worker {
         (place.hook)(IndexStep::Verify)?;
         verify(&connection, total)?;
         let is_covered = snapshot.is_complete();
-        place.seal(&mut connection, IndexVersion(1), is_covered)?;
+        // Clients compare versions, so none is used twice.
+        let version = IndexVersion(self.last_version + 1);
+        place.seal(&mut connection, version, is_covered)?;
         connection
             .close()
             .map_err(|(_, error)| Unusable::from(error))?;
@@ -210,8 +212,8 @@ impl Worker {
                 }
                 Ok(())
             }
-            // The dispatcher starts no second build.
-            Ok(IndexMessage::Build { .. }) => Ok(()),
+            // The dispatcher starts no second build, and there is no other database.
+            Ok(IndexMessage::Build { .. } | IndexMessage::Discard) => Ok(()),
             Ok(IndexMessage::Stop) | Err(_) => {
                 self.cancel.cancel();
                 Err(BuildError::Cancelled)

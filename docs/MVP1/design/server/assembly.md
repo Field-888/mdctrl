@@ -221,7 +221,7 @@ pub(crate) struct ServiceContext {
 | 有历史库却没有 `meta.toml`，或元数据损坏 | `workspace.state_invalid`，与 `Full` 相同 |
 | 工作区被其他进程占用 | `workspace.locked`，与 `Full` 相同 |
 | 没有 `index.db`，或只有未完成切换的候选库 | `index.status` 的 `state` 为 `missing`，`index_version` 为 0，没有 `task` |
-| `index.db` 损坏或结构版本不支持 | `state` 为 `error`，`last_error` 说明原因，文件保持不变 |
+| `index.db` 无法读取或结构版本不支持 | `state` 为 `error`，`last_error` 说明原因，文件保持不变。不执行耗时的完整性检查，所以局部损坏可能仍报告为 `stale` |
 | `index.db` 可读 | `state` 为 `stale`，返回库中记录的版本、文档数和覆盖。`stale` 表示尚未与当前文件核对，不表示已经发现差异 |
 | 历史库缺失、损坏或曾经滞后 | 不检查，`workspace.status` 不带 `history.lagged` 警告 |
 
