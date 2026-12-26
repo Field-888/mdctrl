@@ -618,7 +618,7 @@ W-25 按 [TBC-03](interfaces.md#82-接口与依赖决策)检查上限前后两�
 | `cargo check --workspace` | 快速检查能否编译 | 开发中随时运行 | 没有单独执行，`clippy` 已包含编译检查 |
 | `cargo fmt --all --check` | 格式 | 提交前 | 已执行 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 静态检查，警告视为失败 | 提交前 | 已执行 |
-| `cargo test --workspace` | 全部自动化测试 | 提交前 | 已执行，目前只有脚手架，没有业务测试 |
+| `cargo test --workspace` | 全部自动化测试 | 提交前 | 已执行，含各 crate 自动化测试与 CLI 进程契约 |
 | `cargo doc --workspace --no-deps` | 公共 API 文档能否生成 | 公共 API 变更与提交前 | 已执行 |
 
 当前 CI 见 [ci.yml](../../.github/workflows/ci.yml)，在 `push` 与 `pull_request` 时运行。
@@ -627,14 +627,14 @@ W-25 按 [TBC-03](interfaces.md#82-接口与依赖决策)检查上限前后两�
 
 | 类别 | 内容 | 状态 |
 | --- | --- | --- |
-| 当前 CI 已执行 | 上表后四条命令 | 已接入。通过只说明脚手架可以构建 |
+| 当前 CI 已执行 | 上表后四条命令、固定语料回归 | `cargo test --workspace` 含 CLI 进程契约；通过只说明对应自动化检查通过 |
 | 开发者本地 | 五条命令，以及依赖固定语料的测试 | 随任务执行 |
-| 计划接入 CI | CLI 进程契约、`scripts/check_docs.py`、版本 smoke、MSRV 1.92 检查、`INSTA_UPDATE=no`、固定 `ubuntu-24.04` | **尚未接入**，由 clients 任务 10 完成，见[新增检查](design/clients/ci-testing.md#12-现有检查与-mvp1-新增检查) |
+| 已接入 CI | CLI 进程契约、`scripts/check_docs.py`（含 `--self-test`）、版本 smoke、MSRV 1.92 独立 job、`INSTA_UPDATE=no`、固定 `ubuntu-24.04` | 已接入，见 [ci.yml](../../.github/workflows/ci.yml) 与[新增检查](design/clients/ci-testing.md#12-现有检查与-mvp1-新增检查) |
 | 仅人工执行 | 真实终端、输入法、颜色与背景、终端恢复、代表性演示 | 阶段验收 |
 | 不进入常规 CI | 性能测量、SV-09 报告 | release 构建，单独记录 |
-| 阶段验收 | 五条命令、计划接入的检查、168 个用例、K 组、clients 矩阵、[第 7 节](#7-端到端验收流程) | 未执行 |
+| 阶段验收 | 五条命令、已接入的检查、168 个用例、K 组、clients 矩阵、[第 7 节](#7-端到端验收流程) | 未执行 |
 
-计划接入的检查在合并前，相应内容由负责人在本地执行并附上命令与输出，不得写成“CI 已验证”。
+新增检查（`check_docs.py`、版本 smoke 与 MSRV 独立 job）已接入 [ci.yml](../../.github/workflows/ci.yml)；合并前仍须在本地执行并在 PR 附上命令与输出，CI 结果以工作流实际运行日志为准。
 
 ## 10 性能与技术验证
 
@@ -676,10 +676,10 @@ SV-09 在 Ubuntu 24.04 LTS 的独立工程中执行[验证步骤](design/server/
 | 轮询降级 | 间隔为 10 s 与上次枚举耗时 20 倍中的较大值 | W-16 | ylgd0915 · SV-14 | 待验证 |
 | 索引构建与重建 | 没有耗时阈值，重建期间可以继续检索 | I-01、I-23，记录耗时与峰值磁盘占用 | ylgd0915 · SV-10、SV-16 | 待建立基线 |
 | CLI 首次检索 | 30 s 总时限。超过时提示用 `mdctrl open` 建库 | E-16 | silkage15 · clients 8 | 待验证 |
-| 大型工作区与文件树 | 上限 50,000 篇，分页期间输入不受影响，没有加载耗时阈值 | TUI“文件树”，记录加载耗时 | silkage15 · clients 6、9 | 待建立基线 |
+| 大型工作区与文件树 | 上限 50,000 篇，分页期间输入不受影响，没有加载耗时阈值 | TUI“文件树”，记录加载耗时 | silkage15 · clients 6、9 | 自动用例已覆盖 50,000 篇截断、分页与重启；加载耗时待测 |
 | 大文档解析 | 8 MiB、100 万节点、嵌套 128 层以内 | D-14、foundation 4.3 | ylgd0915、Field-888 · SV-05 | 待验证 |
-| 布局与 TUI 响应 | 只有[策略要求](design/clients/tui-rendering.md#7-性能预算)，如搜索去抖 150 ms，没有帧时间阈值 | TUI“事件循环”，记录基线 | silkage15 · clients 9 | 待建立基线 |
-| CLI release 体积 | 没有阈值，记录体积与 `cargo bloat` 的主要来源 | release 构建 | silkage15 · clients 1，SV-09 后更新 | 待建立基线 |
+| 布局与 TUI 响应 | 只有[策略要求](design/clients/tui-rendering.md#7-性能预算)，如搜索去抖 150 ms，没有帧时间阈值 | TUI“事件循环”，记录基线 | silkage15 · clients 9 | 策略用例已覆盖 resize 50 ms 合并、搜索去抖 150 ms、40～120 列与颜色矩阵；帧时间待测 |
+| CLI release 体积 | 没有阈值，记录体积与 `cargo bloat` 的主要来源 | release 构建 | silkage15 · clients 1，SV-09 后更新 | 已记录：11,948,656 B（约 11.39 MiB），见[会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
 
 测量报告注明机器、系统、编译配置、程序提交与语料提交。没有基线的项目在首次测量后由负责人提出阈值，经确认再写入本表。
 
@@ -783,9 +783,9 @@ SV-09 在 Ubuntu 24.04 LTS 的独立工程中执行[验证步骤](design/server/
 | 检索性能 | — | — | 初始目标 | 待验证 | — |
 | GAP-07 前十精确率 | — | — | 初始目标 0.8，附逐条标注与零结果清单 | 待验证 | — |
 | 扫描、建库与重建基线 | — | — | 待建立基线 | 待验证 | — |
-| TUI 与文件树基线 | — | — | 待建立基线 | 待验证 | — |
-| CLI release 体积 | — | — | 待建立基线 | 待验证 | — |
-| TV-04 信号依赖与 MSRV | — | — | clients 1，Rust 1.92 与版本复用 | 待验证 | — |
+| TUI 与文件树基线 | 2026-12-26 | TUI 125 项单元测试通过；50,000 篇截断、分页与重启用例通过；未测真实加载耗时 | 待建立基线 | 待验证 | [会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
+| CLI release 体积 | 2026-12-26 | `target/release/mdctrl` = 11,948,656 B（11,668.6 KiB / 11.39 MiB），`strip=true` | 待建立基线 | 通过（已记录体积；`cargo bloat` 未运行） | [会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
+| TV-04 信号依赖与 MSRV | 2026-12-26 | `cargo +1.92.0 check --workspace` 通过；`signal-hook` 0.3 与版本复用保持 | clients 1，Rust 1.92 与版本复用 | 通过 | [会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
 | TBC-14 YAML 解析与体积 | — | — | FD-09、K-02、F6 | 待验证 | — |
 | TV-06 真实终端宽度 | — | — | 第 6.2 节与手工矩阵 | 待验证 | — |
 
