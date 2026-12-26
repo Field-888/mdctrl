@@ -26,7 +26,7 @@ use mdctrl_protocol::domain::workspace::{
 };
 use mdctrl_protocol::{
     ByteSize, CoverageReason, DocumentPath, EventScope, JobId, PageRequest, Primitive,
-    PrimitiveRegistry, Reply, Value, WireRequest, codec, runtime,
+    PrimitiveRegistry, Reply, Timestamp, Value, WireRequest, codec, runtime,
 };
 
 use super::catalog::{build_catalog, register_services};
@@ -750,6 +750,76 @@ fn pages_are_stable_and_complete() {
         assert!(beyond.documents.is_empty() && !beyond.page.truncated);
         assert_eq!(beyond.page.total, Some(29));
     }
+}
+
+/// W-25. The last timestamp belongs to one list only, and the next run starts again.
+#[test]
+fn a_list_without_a_later_time_is_refused_until_the_next_run() {
+    const LAST: i64 = 253_402_300_799_999;
+    // Reads a new document shortly before the end. Afterwards the clock is back, because there is
+    // no time after the last one.
+    fn add(fixture: &mut Fixture, name: &str) {
+        fixture.directory.write(name, "# New\n");
+        fixture.clock.advance(Duration::from_secs(10));
+        fixture.clock.set_wall(LAST - 1);
+        fixture.links.follow_ups.push(Reconcile);
+        fixture.drain();
+        fixture.clock.set_wall(LAST - 60_000);
+        fixture.settle();
+    }
+    let millis = |time: &Timestamp| time.unix_millis().unwrap();
+    let times = |fixture: &Fixture| -> Vec<_> {
+        let events = fixture.scan_events();
+        events
+            .iter()
+            .map(|event| millis(&event.updated_at))
+            .collect()
+    };
+    let code = |fixture: &mut Fixture, offset| {
+        let request = DocumentListRequest {
+            prefix: None,
+            page: page(offset, 2),
+        };
+        result::<DocumentListPrimitive>(&fixture.ask::<DocumentListPrimitive>(request))
+            .map(|reply| names(&reply))
+    };
+
+    let mut fixture = Fixture::with(&["a.md", "b.md", "c.md"]);
+    add(&mut fixture, "d.md");
+    assert_eq!(millis(&fixture.list().scan_updated_at), LAST - 1);
+    add(&mut fixture, "e.md");
+    let first = fixture.list_page(None, page(0, 2));
+    assert_eq!(
+        (millis(&first.scan_updated_at), first.page.total),
+        (LAST, Some(5))
+    );
+    assert_eq!(times(&fixture), [LAST - 1, LAST]);
+
+    // Neither the next page nor the first one mixes with the list that cannot be published.
+    add(&mut fixture, "f.md");
+    for offset in [2, 0] {
+        assert_eq!(code(&mut fixture, offset), Err("internal".to_owned()));
+    }
+    add(&mut fixture, "g.md");
+    assert_eq!(code(&mut fixture, 0), Err("internal".to_owned()));
+    assert!(times(&fixture).is_empty());
+    for name in ["f.md", "g.md"] {
+        let found = fixture.metadata(name).unwrap().summary;
+        assert_eq!(found.title.as_deref(), Some("New"));
+    }
+    assert_eq!(millis(&fixture.status().scan_summary.updated_at), LAST);
+
+    let mut fixture = Fixture::start(fixture.stop());
+    fixture.settle();
+    let first = fixture.list_page(None, page(0, 2));
+    assert!(millis(&first.scan_updated_at) < LAST - 60_000);
+    let second = fixture.list_page(None, page(2, 5));
+    assert_eq!(second.scan_updated_at, first.scan_updated_at);
+    let all = [names(&first), names(&second)].concat();
+    assert_eq!(
+        all,
+        ["a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md"]
+    );
 }
 
 #[test]

@@ -1575,7 +1575,9 @@ fn a_client_learns_the_end_of_its_job_whenever_it_looks() {
 /// The second part of E-15: a client that has missed events finds out what is true.
 #[test]
 fn a_client_that_missed_events_recovers() {
-    let (prepared, gate) = prepare_index(IndexStep::Commit);
+    let (mut prepared, gate) = prepare_index(IndexStep::Commit);
+    let scan = Arc::new(Gate::default());
+    prepared.host.fs = gated(&scan);
     let names: Vec<_> = (0..10).map(|number| format!("d{number}.md")).collect();
     for name in &names {
         prepared.directory.write(name, "# 从前");
@@ -1586,6 +1588,8 @@ fn a_client_that_missed_events_recovers() {
     handle.shutdown().unwrap();
     prepared.directory.write("b.md", "# 任务");
 
+    // The request has to be first, or the server begins an update of its own after the scan.
+    scan.set(Some("mdctrl-scan"));
     gate.set(Some(INDEX_THREAD));
     let limits = RuntimeLimits {
         max_event_queue: 8,
@@ -1595,6 +1599,7 @@ fn a_client_that_missed_events_recovers() {
     let started = start_limited(&prepared.host, &options, limits, catalog(), build_services);
     let (handle, mut client, _) = connect(started);
     let job = update(&mut client, None).into_data().unwrap().job_id;
+    scan.set(None);
     let document = |name: &String| EventScope::Document(DocumentPath::new(name.clone()).unwrap());
     let mut scopes = vec![
         EventScope::Job(job.clone()),
