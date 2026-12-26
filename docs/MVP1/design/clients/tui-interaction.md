@@ -501,7 +501,7 @@ pub struct IndexTaskView {
 | `runtime.job.progress` | 更新 `done`/`total`/`message`，节流重绘 |
 | `runtime.job.cancelling` | 显示取消中，禁用重复操作 |
 | `runtime.job.completed` | 读取 `JobInfo.result`（`IndexJobResult`），刷新索引状态/搜索/反链 |
-| `runtime.job.failed` | 显示 `ErrorInfo`，保留旧索引语义，刷新状态 |
+| `runtime.job.failed` | 只提示任务失败并保留旧索引语义；失败详情从 `index.failed` 或 `IndexStatus.last_error` 获取，无法确认归属当前任务时只提示任务失败，刷新状态 |
 | `runtime.job.cancelled` | 提示已取消，刷新状态并允许再次操作 |
 | `index.updated` / `index.failed` | 更新 `IndexStatus`，使搜索/反链过期，必要时重取当前 View；自动任务完成也通过这里收敛 |
 

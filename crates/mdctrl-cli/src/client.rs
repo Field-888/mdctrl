@@ -68,10 +68,6 @@ impl EmbeddedClientAdapter {
     }
 
     /// Sends a request and waits for its reply, at most until `deadline`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by commands, clients task 4")
-    )]
     pub(crate) fn wait<P: Primitive>(
         &mut self,
         request: P::Request,
@@ -84,6 +80,11 @@ impl EmbeddedClientAdapter {
             ..RequestMeta::default()
         };
         self.inner.request_wait::<P>(request, meta, local_limit)
+    }
+
+    /// Largest number of results the server allows in one page.
+    pub(crate) fn max_results(&self) -> u32 {
+        self.limits.max_results
     }
 
     /// Ends the session. The server keeps running.

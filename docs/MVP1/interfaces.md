@@ -984,6 +984,7 @@ TBC-01～14 已于 2026-12-23 获人工批准，复审结论为**已确认**。�
 | DIFF-12 | [clients 的 CI 约定](design/clients/ci-testing.md#11-运行环境)为 `ubuntu-24.04`，现有工作流使用 `ubuntu-latest`，也没有 MSRV 检查 | CI 环境可能与验收平台不同 | 由 clients 任务 10 处理，在此之前不把 CI 结果当作平台验收 | silkage15 |
 | DIFF-13 | [开发模式](../devMode.md)要求非作者评审，MVP1 约定不强制交叉审批 | 合并流程理解不一 | 以 [MVP1 协作约定](README.md#5-开发与协作流程)为准，接口变更仍需双方确认 | 三人 |
 | DIFF-14 | V-15 与 K-04 对单标量转换的断言不同 | 合法 Tab 和控制字符替换可能误判 | 两者按[片段规则](#74-坐标片段与显示)验证唯一位置与转换结果，生成片段无源码区间 | Field-888、ylgd0915、silkage15 |
+| DIFF-15 | [tui-interaction](design/clients/tui-interaction.md) 要求收到 `runtime.job.failed` 时显示 `ErrorInfo`，但 [protocol 5.6](design/foundation/protocol.md#56-index) 的 Job 事件只携带 `JobInfo`，没有错误字段 | 无法从 Job 事件直接取得失败原因 | 已确认：`runtime.job.failed` 保持只携带 `JobInfo`，不扩展协议字段；失败详情从 `index.failed` 或 `IndexStatus.last_error` 获取，无法确认错误归属当前任务时 TUI 只提示任务失败 | Field-888、ylgd0915、silkage15 |
 
 ## 9 开发依赖与接口交付顺序
 

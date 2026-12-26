@@ -1,22 +1,26 @@
 //! Synchronous event loop, protocol message handling and frame composition.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
+use mdctrl_protocol::domain::common::{HistoryState, LinkKind};
 use mdctrl_protocol::domain::document::{
-    self, DocumentListReply, DocumentListRequest, DocumentViewRequest,
+    self, DocumentBacklinks, DocumentListReply, DocumentListRequest, DocumentMetadata,
+    DocumentOutline, DocumentSummary, DocumentViewRequest,
 };
-use mdctrl_protocol::domain::index::{self, IndexState};
+use mdctrl_protocol::domain::index::{
+    self, IndexRebuildPrimitive, IndexState, IndexUpdatePrimitive,
+};
 use mdctrl_protocol::domain::search::{
     SearchFindReply, SearchFindRequest, SearchQueryReply, SearchQueryRequest,
 };
 use mdctrl_protocol::domain::workspace;
-use mdctrl_protocol::runtime::{JobInfo, ThemeMode};
+use mdctrl_protocol::runtime::{JobInfo, JobState, ThemeMode};
 use mdctrl_protocol::{
-    DocumentPath, ErrorInfo, EventScope, EventTopic, JobId, PageRequest, RequestId, Timestamp,
-    ViewGeneration, Viewport, Warning,
+    AnchorId, DocumentPath, DocumentVersion, ErrorInfo, EventScope, EventTopic, JobId, PageRequest,
+    Primitive, RequestId, SourceSpan, SubscriptionId, Timestamp, ViewGeneration, Viewport, Warning,
 };
 use ratatui::buffer::Buffer as RatatuiBuffer;
 use ratatui::layout::Rect as RatatuiRect;
@@ -33,7 +37,8 @@ use crate::raster::{
     CellGrid, RenderInput, display_width, fit_width, render_view_with_diagnostics, sanitize,
     truncate_to_width,
 };
-use crate::state::{ContextTab, DirtyFlags, DocumentViewState, PaneId, ViewSession};
+use crate::state::search::SEARCH_PAGE_SIZE;
+use crate::state::{ContextTab, DirtyFlags, DocumentViewState, Location, PaneId, ViewSession};
 use crate::terminal::{TerminalCapabilities, TerminalIo};
 use crate::theme::{
     CellStyle, ColorChoice, Modifiers, Theme, ThemeColor, ThemeName, no_color_from_env,
@@ -44,16 +49,25 @@ const FRAME_BUDGET: Duration = Duration::from_millis(16);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 const TOAST_LIFETIME: Duration = Duration::from_secs(3);
 const FILES_LIMIT: u32 = 100;
-const SEARCH_LIMIT: u32 = 50;
+const BACKLINKS_LIMIT: u32 = 50;
 const MAX_TREE_DOCUMENTS: usize = 50_000;
+const MAX_TREE_RESTARTS: u8 = 3;
+const INDEX_PANEL_POLL: Duration = Duration::from_millis(500);
+const INDEX_IDLE_POLL: Duration = Duration::from_secs(2);
+const INDEX_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_INDEX_RETRIES: u8 = 5;
 
 #[derive(Clone, Debug)]
 enum Pending {
     SubscribeSession,
     SubscribeWorkspace,
+    SubscribeDocument {
+        path: DocumentPath,
+    },
     WorkspaceStatus,
     IndexStatus,
     DocumentList {
+        load_id: u64,
         offset: u32,
     },
     DocumentView {
@@ -63,21 +77,58 @@ enum Pending {
         height: u32,
         start_line: u32,
         latest: bool,
+        anchor: Option<AnchorId>,
+        version: Option<DocumentVersion>,
+        source_span: Option<SourceSpan>,
+    },
+    DocumentOutline {
+        path: DocumentPath,
+    },
+    DocumentBacklinks {
+        path: DocumentPath,
+    },
+    DocumentMetadata {
+        path: DocumentPath,
     },
     Search {
         kind: SearchKind,
         sequence: u64,
+        offset: u32,
     },
-    JobAccepted,
-    JobStatus,
+    JobAccepted {
+        rebuild: bool,
+        idempotency_key: String,
+        attempt: u8,
+    },
+    SubscribeJob {
+        job_id: JobId,
+    },
+    JobStatus {
+        job_id: JobId,
+    },
+    JobCancel {
+        job_id: JobId,
+    },
     Other,
 }
 
 #[derive(Clone, Debug)]
-struct SearchRow {
-    path: DocumentPath,
-    title: Option<String>,
-    snippet: Option<String>,
+struct TreeLoad {
+    id: u64,
+    documents: Vec<DocumentSummary>,
+    offset: u32,
+    scan_updated_at: Option<Timestamp>,
+    restarts: u8,
+    scan_complete: bool,
+    truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+struct IndexRetry {
+    at: Instant,
+    rebuild: bool,
+    idempotency_key: String,
+    attempt: u8,
 }
 
 /// Runs the synchronous interface loop. The caller has already entered the
@@ -90,9 +141,9 @@ pub(crate) fn run_loop(
     EventLoop::new(backend, terminal, options)?.run()
 }
 
-struct EventLoop<'a> {
-    backend: &'a mut dyn Backend,
-    terminal: &'a mut dyn TerminalIo,
+struct EventLoop<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> {
+    backend: &'a mut B,
+    terminal: &'a mut Io,
     options: &'a TuiOptions,
     state: ViewSession,
     theme: Theme,
@@ -106,19 +157,29 @@ struct EventLoop<'a> {
     snapshots_sent: bool,
     search_deadline: Option<Instant>,
     search_sequence: u64,
-    search_hits: Vec<SearchRow>,
-    search_error: Option<ErrorInfo>,
-    search_loading: bool,
     accepted_jobs: BTreeSet<JobId>,
+    finished_jobs: BTreeSet<JobId>,
+    job_subscriptions: BTreeMap<JobId, SubscriptionId>,
+    index_poll_at: Option<Instant>,
+    index_retry: Option<IndexRetry>,
     idempotency_counter: u64,
-    scan_updated_at: Option<Timestamp>,
+    tree_load: Option<TreeLoad>,
+    tree_load_counter: u64,
+    tree_last_load_started: Option<Instant>,
+    tree_retry_at: Option<Instant>,
+    document_subscription: Option<(DocumentPath, SubscriptionId)>,
+    anchor_to_resolve: Option<(DocumentPath, AnchorId)>,
+    anchor_retry_used: bool,
+    pending_open_span: Option<(DocumentPath, SourceSpan)>,
+    pending_open_start: Option<(DocumentPath, u32)>,
+    view_height_limit: Option<u32>,
     last_cursor: Option<(u16, u16)>,
 }
 
-impl<'a> EventLoop<'a> {
+impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
     fn new(
-        backend: &'a mut dyn Backend,
-        terminal: &'a mut dyn TerminalIo,
+        backend: &'a mut B,
+        terminal: &'a mut Io,
         options: &'a TuiOptions,
     ) -> Result<Self, TuiError> {
         let size = terminal.size().map_err(TuiError::Terminal)?;
@@ -164,12 +225,22 @@ impl<'a> EventLoop<'a> {
             snapshots_sent: false,
             search_deadline: None,
             search_sequence: 0,
-            search_hits: Vec::new(),
-            search_error: None,
-            search_loading: false,
             accepted_jobs: BTreeSet::new(),
+            finished_jobs: BTreeSet::new(),
+            job_subscriptions: BTreeMap::new(),
+            index_poll_at: None,
+            index_retry: None,
             idempotency_counter: 0,
-            scan_updated_at: None,
+            tree_load: None,
+            tree_load_counter: 0,
+            tree_last_load_started: None,
+            tree_retry_at: None,
+            document_subscription: None,
+            anchor_to_resolve: None,
+            anchor_retry_used: false,
+            pending_open_span: None,
+            pending_open_start: None,
+            view_height_limit: None,
             last_cursor: None,
         })
     }
@@ -320,21 +391,84 @@ impl<'a> EventLoop<'a> {
         {
             return;
         }
+        self.send_index_status();
+        self.start_tree_load();
+        if let Some(path) = self.options.initial_path.clone() {
+            let _ = self.open_path(path, false);
+        }
+    }
+
+    fn send_index_status(&mut self) {
+        if self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::IndexStatus))
+        {
+            return;
+        }
+        self.state.index.begin_status();
         let _ = self.send_request(UiRequest::IndexStatus, Pending::IndexStatus);
+    }
+
+    fn start_tree_load(&mut self) {
+        if self.tree_load.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if !self.state.tree.scan_complete
+            && let Some(started) = self.tree_last_load_started
+            && now.duration_since(started) < Duration::from_secs(1)
+        {
+            self.tree_retry_at = Some(started + Duration::from_secs(1));
+            return;
+        }
+        self.tree_load_counter = self.tree_load_counter.saturating_add(1);
+        let id = self.tree_load_counter;
+        self.tree_load = Some(TreeLoad {
+            id,
+            documents: Vec::new(),
+            offset: 0,
+            scan_updated_at: None,
+            restarts: 0,
+            scan_complete: false,
+            truncated: false,
+        });
+        self.tree_last_load_started = Some(now);
+        self.tree_retry_at = None;
+        self.state.tree.refresh_pending = false;
+        self.request_tree_page(id, 0);
+    }
+
+    fn request_tree_page(&mut self, load_id: u64, offset: u32) {
         let _ = self.send_request(
             UiRequest::DocumentList {
                 request: DocumentListRequest {
                     prefix: None,
                     page: PageRequest {
-                        offset: 0,
+                        offset,
                         limit: FILES_LIMIT,
                     },
                 },
             },
-            Pending::DocumentList { offset: 0 },
+            Pending::DocumentList { load_id, offset },
         );
-        if let Some(path) = self.options.initial_path.clone() {
-            let _ = self.open_path(path, false);
+    }
+
+    fn maybe_refresh_tree(&mut self) {
+        if self.tree_load.is_some() {
+            return;
+        }
+        let newer_event = self.state.tree.latest_event.as_ref().is_some_and(|latest| {
+            self.state
+                .tree
+                .scan_updated_at
+                .as_ref()
+                .is_none_or(|shown| latest > shown)
+        });
+        if self.state.tree.refresh_pending || newer_event {
+            self.start_tree_load();
+        } else {
+            self.tree_retry_at = None;
         }
     }
 
@@ -365,23 +499,75 @@ impl<'a> EventLoop<'a> {
         match response {
             UiResponse::Subscribed(reply) => {
                 self.store_subscription_warnings(&reply);
-                if let Some(subscription_id) =
-                    reply.data.as_ref().map(|data| data.subscription_id.clone())
-                {
-                    self.state.subscriptions.push(subscription_id);
-                }
+                let subscription_id = reply.data.as_ref().map(|data| data.subscription_id.clone());
                 if let Some(error) = &reply.error {
                     self.state.set_error(error);
                 }
                 match pending {
-                    Some(Pending::SubscribeSession) => self.subscribe_session_done = true,
-                    Some(Pending::SubscribeWorkspace) => self.subscribe_workspace_done = true,
-                    _ => {
+                    Some(Pending::SubscribeSession) => {
+                        if let Some(id) = subscription_id {
+                            self.state.subscriptions.push(id);
+                        }
                         self.subscribe_session_done = true;
+                        self.maybe_send_snapshots();
+                    }
+                    Some(Pending::SubscribeWorkspace) => {
+                        if let Some(id) = subscription_id {
+                            self.state.subscriptions.push(id);
+                        }
                         self.subscribe_workspace_done = true;
+                        self.maybe_send_snapshots();
+                    }
+                    Some(Pending::SubscribeDocument { path }) => {
+                        let is_current = self.state.path.as_ref() == Some(&path);
+                        if is_current && reply.error.is_none() {
+                            if let Some(id) = subscription_id.clone() {
+                                self.state.subscriptions.push(id.clone());
+                                self.document_subscription = Some((path.clone(), id));
+                            }
+                        } else if let Some(id) = subscription_id {
+                            let _ = self.send_request(
+                                UiRequest::Unsubscribe {
+                                    subscription_id: id,
+                                },
+                                Pending::Other,
+                            );
+                        }
+                        if is_current {
+                            let _ = self.start_document_queries(&path);
+                        }
+                    }
+                    Some(Pending::SubscribeJob { job_id }) => {
+                        if self.finished_jobs.contains(&job_id)
+                            || !self.accepted_jobs.contains(&job_id)
+                        {
+                            if let Some(subscription_id) = subscription_id {
+                                let _ = self.send_request(
+                                    UiRequest::Unsubscribe { subscription_id },
+                                    Pending::Other,
+                                );
+                            }
+                        } else {
+                            if reply.error.is_none()
+                                && let Some(id) = subscription_id
+                            {
+                                self.state.subscriptions.push(id.clone());
+                                self.job_subscriptions.insert(job_id.clone(), id);
+                            }
+                            let _ = self.send_request(
+                                UiRequest::JobStatus {
+                                    job_id: job_id.clone(),
+                                },
+                                Pending::JobStatus { job_id },
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = subscription_id {
+                            self.state.subscriptions.push(id);
+                        }
                     }
                 }
-                self.maybe_send_snapshots();
                 None
             }
             UiResponse::WorkspaceStatus(reply) => {
@@ -401,17 +587,23 @@ impl<'a> EventLoop<'a> {
             }
             UiResponse::IndexStatus(reply) => {
                 self.apply_reply_metadata(&reply);
-                match reply.data {
-                    Some(status) => {
-                        self.state.index_status = Some(status);
-                        self.state.dirty.set(DirtyFlags::STATUS);
+                if let Some(error) = reply.error {
+                    self.state.index.fail_status(error.clone());
+                    self.state.set_error(&error);
+                    self.index_poll_at = None;
+                } else if let Some(status) = reply.data {
+                    let has_task = status.task.is_some();
+                    let ready =
+                        matches!(status.state, IndexState::Ready | IndexState::Stale) && !has_task;
+                    self.state.index.apply_status(status);
+                    if ready {
+                        self.retry_search_if_ready();
                     }
-                    None => {
-                        if let Some(error) = reply.error {
-                            self.state.set_error(&error);
-                        }
-                    }
+                    self.schedule_index_poll(has_task);
                 }
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 None
             }
             UiResponse::DocumentList(reply) => {
@@ -432,33 +624,80 @@ impl<'a> EventLoop<'a> {
             }
             UiResponse::JobAccepted(reply) => {
                 self.apply_reply_metadata(&reply);
-                if let Some(accepted) = reply.data {
+                let request = match pending {
+                    Some(Pending::JobAccepted {
+                        rebuild,
+                        idempotency_key,
+                        attempt,
+                    }) => Some((rebuild, idempotency_key, attempt)),
+                    _ => None,
+                };
+                if let Some(error) = reply.error {
+                    if let Some((rebuild, key, attempt)) = request {
+                        self.handle_index_operation_error(error, rebuild, key, attempt);
+                    } else {
+                        self.state.set_error(&error);
+                    }
+                } else if let (Some(accepted), Some((rebuild, _, _))) = (reply.data, request) {
                     let job_id = accepted.job_id;
+                    let primitive = if rebuild {
+                        IndexRebuildPrimitive::descriptor().id.clone()
+                    } else {
+                        IndexUpdatePrimitive::descriptor().id.clone()
+                    };
                     self.accepted_jobs.insert(job_id.clone());
+                    self.finished_jobs.remove(&job_id);
+                    self.state.index.accepted_job(job_id.clone(), primitive);
+                    self.index_retry = None;
+                    self.state.set_status(if rebuild {
+                        "index rebuild accepted"
+                    } else {
+                        "index update accepted"
+                    });
                     let _ = self.send_request(
                         UiRequest::Subscribe {
-                            scopes: vec![EventScope::Job(job_id)],
+                            scopes: vec![EventScope::Job(job_id.clone())],
                             topics: None,
                         },
-                        Pending::Other,
+                        Pending::SubscribeJob { job_id },
                     );
+                    self.state
+                        .dirty
+                        .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 }
                 None
             }
             UiResponse::JobInfo(reply) => {
                 self.apply_reply_metadata(&reply);
-                let _was_status = matches!(pending, Some(Pending::JobStatus));
-                if let Some(info) = reply.data {
+                let job_id = match pending {
+                    Some(Pending::JobStatus { job_id } | Pending::JobCancel { job_id }) => {
+                        Some(job_id)
+                    }
+                    _ => None,
+                };
+                if let Some(error) = reply.error {
+                    if let Some(job_id) = &job_id
+                        && error.code == mdctrl_protocol::runtime::errors::JOB_NOT_FOUND
+                    {
+                        self.forget_manual_job(job_id);
+                        self.send_index_status();
+                    }
+                    self.state.index.fail_operation(error.clone());
+                    self.state.set_error(&error);
+                } else if let Some(info) = reply.data {
                     self.apply_job_info(info);
                 }
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 None
             }
             UiResponse::DocumentMetadata(reply) => {
-                self.finish_generic_reply(&reply);
+                self.handle_document_metadata(pending, reply);
                 None
             }
             UiResponse::DocumentOutline(reply) => {
-                self.finish_generic_reply(&reply);
+                self.handle_document_outline(pending, reply);
                 None
             }
             UiResponse::DocumentLinks(reply) => {
@@ -466,10 +705,15 @@ impl<'a> EventLoop<'a> {
                 None
             }
             UiResponse::DocumentBacklinks(reply) => {
-                self.finish_generic_reply(&reply);
+                self.handle_document_backlinks(pending, reply);
                 None
             }
             UiResponse::Unsubscribed(reply) => {
+                if let Some(data) = &reply.data {
+                    self.state
+                        .subscriptions
+                        .retain(|id| id != &data.subscription_id);
+                }
                 self.finish_generic_reply(&reply);
                 None
             }
@@ -503,6 +747,147 @@ impl<'a> EventLoop<'a> {
         }
     }
 
+    fn handle_document_metadata(
+        &mut self,
+        pending: Option<Pending>,
+        reply: BackendReply<DocumentMetadata>,
+    ) {
+        self.apply_reply_metadata(&reply);
+        let Some(Pending::DocumentMetadata { path }) = pending else {
+            return;
+        };
+        if self.state.path.as_ref() != Some(&path) {
+            return;
+        }
+        if let Some(error) = reply.error {
+            self.state.set_error(&error);
+            self.state.context.metadata.fail(&path, error);
+            self.state
+                .dirty
+                .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+            return;
+        }
+        if let Some(metadata) = reply.data {
+            let summary = metadata.summary.clone();
+            self.state.context.metadata.apply(&path, metadata);
+            if self.state.tree.reconcile_summary(summary) {
+                self.state.dirty.set(DirtyFlags::TREE);
+            }
+            self.state
+                .dirty
+                .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+        }
+    }
+
+    fn handle_document_outline(
+        &mut self,
+        pending: Option<Pending>,
+        reply: BackendReply<DocumentOutline>,
+    ) {
+        self.apply_reply_metadata(&reply);
+        let Some(Pending::DocumentOutline { path }) = pending else {
+            return;
+        };
+        if self.state.path.as_ref() != Some(&path) {
+            return;
+        }
+        if let Some(error) = reply.error {
+            self.state.set_error(&error);
+            self.state.context.outline.fail(&path, error);
+            if self
+                .anchor_to_resolve
+                .as_ref()
+                .is_some_and(|(pending_path, _)| pending_path == &path)
+            {
+                self.anchor_to_resolve = None;
+                self.anchor_retry_used = false;
+                if let Some(document) = self.state.document.as_mut() {
+                    document.scroll = 0;
+                }
+                self.push_toast("anchor not found");
+                let _ = self.send_document_view_with(true, None, None, 0, None);
+            }
+            self.state
+                .dirty
+                .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+            return;
+        }
+        let Some(outline) = reply.data else {
+            return;
+        };
+        let version = outline.version.clone();
+        let anchor = self
+            .anchor_to_resolve
+            .as_ref()
+            .filter(|(pending_path, _)| pending_path == &path)
+            .map(|(_, anchor)| anchor.clone());
+        self.state.context.outline.apply(&path, outline);
+        let resolved = anchor.as_ref().and_then(|anchor| {
+            self.state
+                .context
+                .outline
+                .find_anchor(anchor)
+                .map(|node| (node.source_span, version.clone(), anchor.clone()))
+        });
+        self.state.dirty.set(DirtyFlags::CONTEXT);
+        if let Some((source_span, version, anchor)) = resolved {
+            self.anchor_to_resolve = None;
+            if self
+                .state
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.path == path)
+            {
+                if let Some(document) = self.state.document.as_mut() {
+                    document.scroll = 0;
+                }
+                let _ = self.send_document_view_with(
+                    false,
+                    Some(version),
+                    Some(source_span),
+                    0,
+                    Some(anchor),
+                );
+            }
+        } else if anchor.is_some() {
+            self.anchor_to_resolve = None;
+            self.anchor_retry_used = false;
+            if let Some(document) = self.state.document.as_mut() {
+                document.scroll = 0;
+            }
+            self.push_toast("anchor not found");
+            let _ = self.send_document_view_with(true, None, None, 0, None);
+        }
+    }
+
+    fn handle_document_backlinks(
+        &mut self,
+        pending: Option<Pending>,
+        reply: BackendReply<DocumentBacklinks>,
+    ) {
+        self.apply_reply_metadata(&reply);
+        let Some(Pending::DocumentBacklinks { path }) = pending else {
+            return;
+        };
+        if self.state.path.as_ref() != Some(&path) {
+            return;
+        }
+        if let Some(error) = reply.error {
+            self.state.set_error(&error);
+            self.state.context.backlinks.fail(&path, error);
+            self.state
+                .dirty
+                .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+            return;
+        }
+        if let Some(data) = reply.data {
+            self.state.context.backlinks.apply(&path, data);
+            self.state
+                .dirty
+                .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+        }
+    }
+
     fn store_warnings(&mut self, warnings: &[Warning]) {
         for warning in warnings {
             if self.state.warnings.len() < 64 {
@@ -521,43 +906,106 @@ impl<'a> EventLoop<'a> {
         reply: BackendReply<DocumentListReply>,
     ) {
         self.apply_reply_metadata(&reply);
+        let Some(Pending::DocumentList { load_id, offset }) = pending else {
+            return;
+        };
+        if self
+            .tree_load
+            .as_ref()
+            .is_none_or(|load| load.id != load_id)
+        {
+            return;
+        }
         if let Some(error) = reply.error {
-            self.state.set_error(&error);
+            self.tree_load = None;
+            let internal = error.code == mdctrl_protocol::runtime::errors::INTERNAL;
+            if internal {
+                self.state.tree.refresh_pending = false;
+                self.tree_retry_at = None;
+                if self.state.tree.roots.is_empty() {
+                    self.state.tree.roots.clear();
+                }
+                self.state.set_status("document list version is exhausted");
+            } else {
+                self.state.set_error(&error);
+            }
+            self.state.tree.error = Some(error);
+            self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::STATUS);
             return;
         }
         let Some(data) = reply.data else {
+            self.tree_load = None;
+            let error = internal_error("document list reply has no data");
+            self.state.set_error(&error);
+            self.state.tree.error = Some(error);
+            self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::STATUS);
             return;
         };
-        let offset = match pending {
-            Some(Pending::DocumentList { offset }) => offset,
-            _ => 0,
+        let mut load = match self.tree_load.take() {
+            Some(load) => load,
+            None => return,
         };
-        if offset == 0 {
-            self.state.documents.clear();
+        if load
+            .scan_updated_at
+            .as_ref()
+            .is_some_and(|version| version != &data.scan_updated_at)
+        {
+            load.restarts = load.restarts.saturating_add(1);
+            if load.restarts > MAX_TREE_RESTARTS {
+                if self.state.tree.roots.is_empty() {
+                    self.state.tree.replace_documents(&load.documents);
+                }
+                self.state.tree.scan_updated_at = load.scan_updated_at;
+                self.state.tree.scan_complete = load.scan_complete;
+                self.state.tree.refresh_pending = true;
+                self.tree_retry_at = Some(Instant::now() + Duration::from_secs(1));
+                self.state
+                    .set_status("document list is still changing; retrying");
+                self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::STATUS);
+                return;
+            }
+            load.documents.clear();
+            load.offset = 0;
+            load.scan_updated_at = Some(data.scan_updated_at.clone());
+            self.tree_load = Some(load);
+            self.state.dirty.set(DirtyFlags::TREE);
+            self.request_tree_page(load_id, 0);
+            return;
         }
-        self.scan_updated_at = Some(data.scan_updated_at.clone());
-        self.state.documents.extend(data.documents);
-        if self.state.documents.len() > MAX_TREE_DOCUMENTS {
-            self.state.documents.truncate(MAX_TREE_DOCUMENTS);
+        if load.scan_updated_at.is_none() {
+            load.scan_updated_at = Some(data.scan_updated_at.clone());
         }
-        self.state.dirty.set(DirtyFlags::TREE);
-        if data.page.truncated && self.state.documents.len() < MAX_TREE_DOCUMENTS {
-            let next_offset = offset.saturating_add(FILES_LIMIT);
-            let _ = self.send_request(
-                UiRequest::DocumentList {
-                    request: DocumentListRequest {
-                        prefix: None,
-                        page: PageRequest {
-                            offset: next_offset,
-                            limit: FILES_LIMIT,
-                        },
-                    },
-                },
-                Pending::DocumentList {
-                    offset: next_offset,
-                },
-            );
+        let received_len = data.documents.len();
+        load.documents.extend(data.documents);
+        load.scan_complete = data.scan_complete;
+        if load.documents.len() > MAX_TREE_DOCUMENTS {
+            load.documents.truncate(MAX_TREE_DOCUMENTS);
+            load.truncated = true;
         }
+        let next_offset = offset.saturating_add(u32::try_from(received_len).unwrap_or(u32::MAX));
+        let has_more = data.page.truncated
+            && !load.truncated
+            && received_len > 0
+            && load.documents.len() < MAX_TREE_DOCUMENTS;
+        if has_more {
+            load.offset = next_offset;
+            if self.state.tree.roots.is_empty() {
+                self.state.tree.replace_documents(&load.documents);
+            }
+            self.tree_load = Some(load);
+            self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::STATUS);
+            self.request_tree_page(load_id, next_offset);
+            return;
+        }
+        let documents = load.documents;
+        self.state.tree.replace_documents(&documents);
+        self.state.tree.scan_updated_at = load.scan_updated_at;
+        self.state.tree.scan_complete = load.scan_complete;
+        self.state.tree.truncated = load.truncated;
+        self.state.tree.error = None;
+        self.state.tree.refresh_pending = false;
+        self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::STATUS);
+        self.maybe_refresh_tree();
     }
 
     fn handle_document_view(
@@ -574,6 +1022,9 @@ impl<'a> EventLoop<'a> {
             height,
             start_line,
             latest,
+            anchor,
+            version,
+            source_span,
         }) = pending
         else {
             return;
@@ -588,7 +1039,41 @@ impl<'a> EventLoop<'a> {
             if !is_current {
                 return;
             }
+            if error.code == mdctrl_protocol::base::error::LIMIT_EXCEEDED {
+                if height > 1 {
+                    self.view_height_limit = Some((height / 2).max(1));
+                    let _ = self.send_document_view_with(
+                        latest,
+                        version,
+                        source_span,
+                        start_line,
+                        anchor,
+                    );
+                } else {
+                    self.state.set_error(&error);
+                    if let Some(document) = self.state.document.as_mut() {
+                        document.pending = false;
+                    }
+                }
+                return;
+            }
             if error.code == document::errors::VERSION_MISMATCH && !latest {
+                if let Some(anchor) = anchor {
+                    if !self.anchor_retry_used {
+                        self.anchor_retry_used = true;
+                        self.anchor_to_resolve = Some((path.clone(), anchor));
+                        self.request_outline(&path);
+                        return;
+                    }
+                    self.anchor_retry_used = false;
+                    self.anchor_to_resolve = None;
+                    if let Some(document) = self.state.document.as_mut() {
+                        document.scroll = 0;
+                    }
+                    self.push_toast("anchor not found");
+                    let _ = self.send_document_view_with(true, None, None, 0, None);
+                    return;
+                }
                 let _ = self.send_document_view(true);
             } else {
                 self.state.set_error(&error);
@@ -613,29 +1098,49 @@ impl<'a> EventLoop<'a> {
                 if let Some(document) = self.state.document.as_mut() {
                     document.pending = false;
                 }
-                let _ = self.send_document_view(false);
+                let _ =
+                    self.send_document_view_with(latest, version, source_span, start_line, anchor);
             }
             return;
         }
-        let desired_scroll = match self.state.document.as_mut() {
-            Some(document)
-                if document.path == path
-                    && document.requested_generation == expected_generation =>
-            {
-                document.pending = false;
-                document.stale = false;
-                document.selected_link = None;
-                document.view = Some(view);
-                if document.scroll == start_line {
-                    document.scroll = document
-                        .view
-                        .as_ref()
-                        .map_or(0, |view| view.viewport.start_line);
-                }
-                document.scroll
+        let mut accepted = false;
+        if let Some(document) = self.state.document.as_mut()
+            && document.path == path
+            && document.requested_generation == expected_generation
+        {
+            document.pending = false;
+            document.stale = false;
+            document.selected_link = None;
+            let version_changed = document
+                .view
+                .as_ref()
+                .is_some_and(|current| current.version != view.version);
+            if version_changed {
+                document.cache.clear();
             }
-            _ => return,
-        };
+            let cached = view.clone();
+            document.view = Some(view);
+            document.cache_view(cached);
+            if document.scroll == start_line {
+                document.scroll = document
+                    .view
+                    .as_ref()
+                    .map_or(0, |view| view.viewport.start_line);
+            }
+            accepted = true;
+        }
+        if !accepted {
+            return;
+        }
+        if anchor.is_some() {
+            self.anchor_retry_used = false;
+            self.anchor_to_resolve = None;
+        }
+        let desired_scroll = self
+            .state
+            .document
+            .as_ref()
+            .map_or(0, |document| document.scroll);
         let visible_start = self
             .state
             .document
@@ -655,29 +1160,28 @@ impl<'a> EventLoop<'a> {
         pending: Option<Pending>,
         reply: BackendReply<SearchQueryReply>,
     ) {
-        let Some(Pending::Search { kind, sequence }) = pending else {
+        let Some(Pending::Search {
+            kind,
+            sequence,
+            offset,
+        }) = pending
+        else {
             return;
         };
         if kind != SearchKind::FullText || sequence != self.search_sequence {
             return;
         }
-        self.search_loading = false;
         self.apply_reply_metadata(&reply);
+        let Some(session) = self.state.search.as_mut() else {
+            return;
+        };
+        if session.kind != SearchKind::FullText {
+            return;
+        }
         if let Some(error) = reply.error {
-            self.search_error = Some(error);
-            self.search_hits.clear();
+            session.fail(error);
         } else if let Some(data) = reply.data {
-            self.search_error = None;
-            self.search_hits = data
-                .hits
-                .into_iter()
-                .map(|hit| SearchRow {
-                    path: hit.path,
-                    title: hit.title,
-                    snippet: Some(hit.snippet.text),
-                })
-                .collect();
-            self.state.search_selection = 0;
+            session.apply_query(data, offset);
         }
         self.state
             .dirty
@@ -689,50 +1193,259 @@ impl<'a> EventLoop<'a> {
         pending: Option<Pending>,
         reply: BackendReply<SearchFindReply>,
     ) {
-        let Some(Pending::Search { kind, sequence }) = pending else {
+        let Some(Pending::Search {
+            kind,
+            sequence,
+            offset,
+        }) = pending
+        else {
             return;
         };
         if kind != SearchKind::FileName || sequence != self.search_sequence {
             return;
         }
-        self.search_loading = false;
         self.apply_reply_metadata(&reply);
+        let Some(session) = self.state.search.as_mut() else {
+            return;
+        };
+        if session.kind != SearchKind::FileName {
+            return;
+        }
         if let Some(error) = reply.error {
-            self.search_error = Some(error);
-            self.search_hits.clear();
+            session.fail(error);
         } else if let Some(data) = reply.data {
-            self.search_error = None;
-            self.search_hits = data
-                .hits
-                .into_iter()
-                .map(|hit| SearchRow {
-                    path: hit.path,
-                    title: hit.title,
-                    snippet: None,
-                })
-                .collect();
-            self.state.search_selection = 0;
+            session.apply_find(data, offset);
         }
         self.state
             .dirty
             .set(DirtyFlags::OVERLAY | DirtyFlags::STATUS);
     }
 
+    fn cancel_pending_search(&mut self) {
+        self.search_sequence = self.search_sequence.saturating_add(1);
+        let ids: Vec<RequestId> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| matches!(pending, Pending::Search { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            self.pending.remove(&id);
+            let _ = self.backend.cancel(id);
+        }
+    }
+
+    fn retry_search_if_ready(&mut self) {
+        let InputMode::Search(kind) = self.state.mode else {
+            return;
+        };
+        if self.state.search_input.text().is_empty() || self.search_deadline.is_some() {
+            return;
+        }
+        if !self
+            .state
+            .search
+            .as_ref()
+            .is_some_and(|session| session.kind == kind && session.retry_on_index)
+        {
+            return;
+        }
+        if let Some(session) = self.state.search.as_mut() {
+            session.retry_on_index = false;
+        }
+        self.send_search_request(kind, 0);
+    }
+
+    fn requery_search_on_index_change(&mut self) {
+        let InputMode::Search(kind) = self.state.mode else {
+            return;
+        };
+        if self.state.search_input.text().is_empty() || self.search_deadline.is_some() {
+            return;
+        }
+        if let Some(session) = self.state.search.as_mut()
+            && session.kind == kind
+        {
+            session.mark_stale();
+        }
+        self.send_search_request(kind, 0);
+    }
+
     fn apply_job_info(&mut self, info: JobInfo) {
         let job_id = info.job_id.clone();
-        let terminal = info.state.is_terminal();
-        if terminal {
-            self.state.manual_jobs.remove(&job_id);
-            self.accepted_jobs.remove(&job_id);
-        } else {
-            self.state.manual_jobs.insert(job_id.clone(), info);
+        if self.finished_jobs.contains(&job_id) {
+            return;
         }
+        if !self.accepted_jobs.contains(&job_id)
+            && !self.state.index.manual_jobs.contains_key(&job_id)
+        {
+            return;
+        }
+        let terminal_state = info.state;
+        let terminal = self.state.index.apply_job(info);
         if terminal {
-            let _ = self.send_request(UiRequest::IndexStatus, Pending::IndexStatus);
+            self.finished_jobs.insert(job_id.clone());
+            self.accepted_jobs.remove(&job_id);
+            if let Some(subscription_id) = self.job_subscriptions.remove(&job_id) {
+                self.state.subscriptions.retain(|id| id != &subscription_id);
+                let _ =
+                    self.send_request(UiRequest::Unsubscribe { subscription_id }, Pending::Other);
+            }
+            let message = match terminal_state {
+                JobState::Succeeded => "index job completed",
+                JobState::Failed => "index job failed",
+                JobState::Cancelled => "index job cancelled",
+                JobState::Queued | JobState::Running | JobState::Cancelling => "index job updated",
+            };
+            self.state.set_status(message);
+            if terminal_state == JobState::Succeeded {
+                if let Some(session) = self.state.search.as_mut() {
+                    session.mark_stale();
+                }
+                self.requery_search_on_index_change();
+                self.state.context.backlinks.mark_stale();
+                if let Some(path) = self.state.path.clone() {
+                    self.request_backlinks(&path);
+                }
+            } else if terminal_state == JobState::Failed
+                && let Some(session) = self.state.search.as_mut()
+            {
+                session.mark_stale();
+            }
+            self.send_index_status();
         }
         self.state
             .dirty
             .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+    }
+
+    fn forget_manual_job(&mut self, job_id: &JobId) {
+        self.state.index.remove_job(job_id);
+        self.accepted_jobs.remove(job_id);
+        self.finished_jobs.insert(job_id.clone());
+        if let Some(subscription_id) = self.job_subscriptions.remove(job_id) {
+            self.state.subscriptions.retain(|id| id != &subscription_id);
+            let _ = self.send_request(UiRequest::Unsubscribe { subscription_id }, Pending::Other);
+        }
+    }
+
+    fn handle_index_operation_error(
+        &mut self,
+        error: ErrorInfo,
+        rebuild: bool,
+        idempotency_key: String,
+        attempt: u8,
+    ) {
+        if error.code == mdctrl_protocol::runtime::errors::REQUEST_IN_PROGRESS
+            && attempt < MAX_INDEX_RETRIES
+        {
+            self.index_retry = Some(IndexRetry {
+                at: Instant::now() + INDEX_RETRY_DELAY,
+                rebuild,
+                idempotency_key,
+                attempt: attempt.saturating_add(1),
+            });
+            self.state.set_status("index request in progress; retrying");
+            self.state
+                .dirty
+                .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+            return;
+        }
+        self.index_retry = None;
+        self.state.index.fail_operation(error.clone());
+        self.state.set_error(&error);
+        if error.code == index::errors::BUSY {
+            self.send_index_status();
+        }
+        self.state
+            .dirty
+            .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+    }
+
+    fn send_index_operation(&mut self, rebuild: bool) -> Option<TuiOutcome> {
+        if self.state.index.has_running_manual_job() || !self.accepted_jobs.is_empty() {
+            self.state.set_status("index task already running");
+            self.state
+                .dirty
+                .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+            return None;
+        }
+        self.index_retry = None;
+        let key = self.next_idempotency_key(if rebuild { "rebuild" } else { "update" });
+        self.send_index_operation_with_key(rebuild, key, 0)
+    }
+
+    fn send_index_operation_with_key(
+        &mut self,
+        rebuild: bool,
+        idempotency_key: String,
+        attempt: u8,
+    ) -> Option<TuiOutcome> {
+        let request = if rebuild {
+            UiRequest::IndexRebuild {
+                idempotency_key: idempotency_key.clone(),
+            }
+        } else {
+            UiRequest::IndexUpdate {
+                paths: None,
+                idempotency_key: idempotency_key.clone(),
+            }
+        };
+        let pending = Pending::JobAccepted {
+            rebuild,
+            idempotency_key: idempotency_key.clone(),
+            attempt,
+        };
+        match self.backend.send(request) {
+            Ok(id) => {
+                self.pending.insert(id, pending);
+                self.state.set_status(if rebuild {
+                    "index rebuild requested"
+                } else {
+                    "index update requested"
+                });
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+                None
+            }
+            Err(BackendError::Disconnected | BackendError::InvalidState) => {
+                Some(TuiOutcome::ServerClosed)
+            }
+            Err(BackendError::Protocol(error))
+                if error.code == mdctrl_protocol::runtime::errors::TIMEOUT && attempt == 0 =>
+            {
+                self.send_index_operation_with_key(rebuild, idempotency_key, 1)
+            }
+            Err(BackendError::Protocol(error)) => {
+                self.state.index.fail_operation(error.clone());
+                self.state.set_error(&error);
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+                None
+            }
+            Err(BackendError::Busy) => {
+                self.state.set_status("server busy; retry shortly");
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
+                None
+            }
+        }
+    }
+
+    fn schedule_index_poll(&mut self, has_task: bool) {
+        if has_task {
+            let interval = if matches!(self.state.mode, InputMode::IndexPanel) {
+                INDEX_PANEL_POLL
+            } else {
+                INDEX_IDLE_POLL
+            };
+            self.index_poll_at = Some(Instant::now() + interval);
+        } else {
+            self.index_poll_at = None;
+        }
     }
 
     fn handle_event(&mut self, event: BackendEvent) -> Option<TuiOutcome> {
@@ -743,60 +1456,94 @@ impl<'a> EventLoop<'a> {
                     .path
                     .as_ref()
                     .is_some_and(|path| path == &changed.path);
+                let tree_changed = self.state.tree.update_document_state(
+                    &changed.path,
+                    changed.state,
+                    changed.version.as_ref(),
+                );
+                if tree_changed {
+                    self.state.dirty.set(DirtyFlags::TREE);
+                }
                 if matches_current {
                     if let Some(document) = self.state.document.as_mut() {
                         document.stale = true;
                         document.selected_link = None;
                     }
+                    let path = changed.path.clone();
+                    self.request_outline(&path);
+                    self.request_backlinks(&path);
+                    self.request_metadata(&path);
                     let _ = self.send_document_view(true);
+                    if changed.history_state == HistoryState::Lagged {
+                        self.push_toast("history is lagging behind");
+                    }
                     self.state
                         .dirty
                         .set(DirtyFlags::DOCUMENT | DirtyFlags::STATUS | DirtyFlags::CONTEXT);
                 }
-                let changed_version = changed.version.clone();
-                for summary in &mut self.state.documents {
-                    if summary.path == changed.path {
-                        summary.state = changed.state;
-                        if changed_version.is_some() {
-                            summary.version = changed_version.clone();
-                        }
-                    }
-                }
-                self.state.dirty.set(DirtyFlags::TREE);
             }
             BackendEvent::WorkspaceScanUpdated(updated) => {
+                if self
+                    .state
+                    .tree
+                    .latest_event
+                    .as_ref()
+                    .is_none_or(|current| updated.updated_at > *current)
+                {
+                    self.state.tree.latest_event = Some(updated.updated_at.clone());
+                }
+                self.state.tree.scan_complete = updated.complete;
                 let needs_reload = self
+                    .state
+                    .tree
                     .scan_updated_at
                     .as_ref()
                     .is_none_or(|current| updated.updated_at > *current);
                 if needs_reload {
-                    self.scan_updated_at = Some(updated.updated_at);
-                    let _ = self.send_request(
-                        UiRequest::DocumentList {
-                            request: DocumentListRequest {
-                                prefix: None,
-                                page: PageRequest {
-                                    offset: 0,
-                                    limit: FILES_LIMIT,
-                                },
-                            },
-                        },
-                        Pending::DocumentList { offset: 0 },
-                    );
+                    self.state.tree.refresh_pending = true;
+                    self.maybe_refresh_tree();
                 }
+                self.send_index_status();
                 self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::STATUS);
             }
             BackendEvent::WorkspaceConfigChanged(_) => {
-                let _ = self.send_request(UiRequest::WorkspaceStatus, Pending::WorkspaceStatus);
+                if !self
+                    .pending
+                    .values()
+                    .any(|pending| matches!(pending, Pending::WorkspaceStatus))
+                {
+                    let _ = self.send_request(UiRequest::WorkspaceStatus, Pending::WorkspaceStatus);
+                }
                 self.state.dirty.set(DirtyFlags::STATUS);
             }
             BackendEvent::IndexUpdated(_) => {
-                let _ = self.send_request(UiRequest::IndexStatus, Pending::IndexStatus);
-                self.state.dirty.set(DirtyFlags::STATUS);
+                self.send_index_status();
+                self.state.context.backlinks.mark_stale();
+                if let Some(path) = self.state.path.clone() {
+                    self.request_backlinks(&path);
+                }
+                if let Some(session) = self.state.search.as_mut() {
+                    session.invalidate_after_index_update();
+                }
+                self.requery_search_on_index_change();
+                self.state
+                    .dirty
+                    .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS | DirtyFlags::OVERLAY);
             }
             BackendEvent::IndexFailed(failed) => {
                 self.state.set_error(&failed.error);
-                let _ = self.send_request(UiRequest::IndexStatus, Pending::IndexStatus);
+                self.state.index.fail_operation(failed.error.clone());
+                self.state.context.backlinks.mark_stale();
+                if let Some(session) = self.state.search.as_mut() {
+                    session.mark_stale();
+                }
+                self.send_index_status();
+                if let Some(path) = self.state.path.clone() {
+                    self.request_backlinks(&path);
+                }
+                self.state
+                    .dirty
+                    .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS | DirtyFlags::OVERLAY);
             }
             BackendEvent::Job(job) => {
                 let info = match job {
@@ -810,39 +1557,38 @@ impl<'a> EventLoop<'a> {
                 self.apply_job_info(info);
             }
             BackendEvent::ResyncRequired { scopes } => {
-                for scope in &scopes {
-                    if let EventScope::Job(job_id) = scope {
-                        let _ = self.send_request(
-                            UiRequest::JobStatus {
-                                job_id: job_id.clone(),
-                            },
-                            Pending::JobStatus,
-                        );
-                    }
+                let manual_ids: Vec<JobId> = self
+                    .state
+                    .index
+                    .manual_jobs
+                    .values()
+                    .filter(|job| !job.state.is_terminal())
+                    .map(|job| job.job_id.clone())
+                    .collect();
+                for job_id in manual_ids {
+                    let _ = self.send_request(
+                        UiRequest::JobStatus {
+                            job_id: job_id.clone(),
+                        },
+                        Pending::JobStatus { job_id },
+                    );
                 }
                 let _ = self.send_request(UiRequest::WorkspaceStatus, Pending::WorkspaceStatus);
-                let _ = self.send_request(UiRequest::IndexStatus, Pending::IndexStatus);
-                let _ = self.send_request(
-                    UiRequest::DocumentList {
-                        request: DocumentListRequest {
-                            prefix: None,
-                            page: PageRequest {
-                                offset: 0,
-                                limit: FILES_LIMIT,
-                            },
-                        },
-                    },
-                    Pending::DocumentList { offset: 0 },
-                );
-                if scopes.iter().any(|scope| match scope {
+                self.send_index_status();
+                self.state.tree.refresh_pending = true;
+                self.maybe_refresh_tree();
+                let refresh_document = scopes.iter().any(|scope| match scope {
                     EventScope::Document(path) => self
                         .state
                         .path
                         .as_ref()
                         .is_some_and(|current| current == path),
                     _ => true,
-                }) && self.state.document.is_some()
-                {
+                });
+                if refresh_document && let Some(path) = self.state.path.clone() {
+                    self.request_outline(&path);
+                    self.request_backlinks(&path);
+                    self.request_metadata(&path);
                     let _ = self.send_document_view(true);
                 }
                 self.state.dirty.set(DirtyFlags::ALL);
@@ -865,7 +1611,11 @@ impl<'a> EventLoop<'a> {
                 }
             }
             Action::CloseOverlay => {
+                let was_index_panel = matches!(self.state.mode, InputMode::IndexPanel);
                 self.state.close_overlay();
+                if was_index_panel {
+                    self.schedule_index_poll(self.state.index.active_task().is_some());
+                }
                 if self.state.mode == InputMode::Normal {
                     self.normalize_focus();
                 }
@@ -883,14 +1633,9 @@ impl<'a> EventLoop<'a> {
                 if answer {
                     match kind {
                         ConfirmKind::RebuildIndex => {
-                            let key = self.next_idempotency_key("rebuild");
-                            let _ = self.send_request(
-                                UiRequest::IndexRebuild {
-                                    idempotency_key: key,
-                                },
-                                Pending::JobAccepted,
-                            );
-                            self.state.set_status("index rebuild requested");
+                            if let Some(outcome) = self.send_index_operation(true) {
+                                return Ok(Some(outcome));
+                            }
                         }
                         ConfirmKind::QuitWithJob => return Ok(Some(TuiOutcome::Exited)),
                     }
@@ -921,13 +1666,26 @@ impl<'a> EventLoop<'a> {
                 Ok(None)
             }
             Action::Scroll { pane, delta } => {
-                if pane == PaneId::Document || self.state.focus == PaneId::Document {
-                    self.scroll_document(delta);
+                let target = if pane == PaneId::Document {
+                    self.state.focus
                 } else {
-                    let current = i64::try_from(self.state.scroll_offset).unwrap_or(0);
-                    self.state.scroll_offset = (current + i64::from(delta)).max(0) as usize;
-                    self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::CONTEXT);
+                    pane
+                };
+                match target {
+                    PaneId::Document => self.scroll_document(delta),
+                    PaneId::FileTree => {
+                        let len = self.state.tree.visible_rows().len();
+                        let current = i64::try_from(self.state.tree_scroll).unwrap_or(0);
+                        let next = (current + i64::from(delta)).max(0) as usize;
+                        self.state.tree_scroll = next.min(len.saturating_sub(1));
+                    }
+                    PaneId::Context => {
+                        let current = i64::try_from(self.state.context_scroll).unwrap_or(0);
+                        self.state.context_scroll = (current + i64::from(delta)).max(0) as usize;
+                    }
+                    PaneId::Status => {}
                 }
+                self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::CONTEXT);
                 Ok(None)
             }
             Action::MoveSelection { delta } => {
@@ -938,7 +1696,10 @@ impl<'a> EventLoop<'a> {
                         self.state.dirty.set(DirtyFlags::OVERLAY);
                     }
                     InputMode::Search(_) => {
-                        self.move_search_selection(delta);
+                        if let Some(session) = self.state.search.as_mut() {
+                            session.move_selection(delta);
+                        }
+                        self.state.dirty.set(DirtyFlags::OVERLAY);
                     }
                     _ => match self.state.focus {
                         PaneId::Document => {
@@ -948,12 +1709,30 @@ impl<'a> EventLoop<'a> {
                                 self.scroll_document(delta);
                             }
                         }
-                        PaneId::FileTree | PaneId::Context => {
-                            let current = i64::try_from(self.state.scroll_offset).unwrap_or(0);
-                            let next = (current + i64::from(delta)).max(0) as usize;
-                            let len = self.state.documents.len();
-                            self.state.scroll_offset = if len == 0 { 0 } else { next.min(len - 1) };
-                            self.state.dirty.set(DirtyFlags::TREE | DirtyFlags::CONTEXT);
+                        PaneId::FileTree => {
+                            if delta.abs() >= 1_000_000 {
+                                self.state.tree.select_edge(delta > 0);
+                            } else {
+                                self.state.tree.select_delta(delta);
+                            }
+                            self.state.dirty.set(DirtyFlags::TREE);
+                        }
+                        PaneId::Context => {
+                            match self.state.context_tab {
+                                ContextTab::Outline => {
+                                    self.state.context.outline.select_delta(delta)
+                                }
+                                ContextTab::Backlinks => {
+                                    self.state.context.backlinks.select_delta(delta)
+                                }
+                                ContextTab::Metadata => {
+                                    let current =
+                                        i64::try_from(self.state.context_scroll).unwrap_or(0);
+                                    self.state.context_scroll =
+                                        (current + i64::from(delta)).max(0) as usize;
+                                }
+                            }
+                            self.state.dirty.set(DirtyFlags::CONTEXT);
                         }
                         PaneId::Status => {}
                     },
@@ -961,22 +1740,28 @@ impl<'a> EventLoop<'a> {
                 Ok(None)
             }
             Action::ExpandSelected => {
-                self.state
-                    .set_status("directory expansion arrives with the workspace tree");
+                if self.state.focus == PaneId::FileTree && self.state.tree.expand_selected() {
+                    self.state.dirty.set(DirtyFlags::TREE);
+                }
                 Ok(None)
             }
             Action::CollapseSelected => {
-                self.state
-                    .set_status("directory collapse arrives with the workspace tree");
+                if self.state.focus == PaneId::FileTree && self.state.tree.collapse_selected() {
+                    self.state.dirty.set(DirtyFlags::TREE);
+                }
                 Ok(None)
             }
             Action::OpenSelected => {
-                if self.state.focus == PaneId::FileTree {
-                    if let Some(path) = self.selected_tree_path() {
-                        let _ = self.open_path(path, true);
+                match self.state.focus {
+                    PaneId::FileTree => {
+                        if let Some(path) = self.state.tree.selected_document() {
+                            let _ = self.open_path(path, true);
+                        } else if self.state.tree.toggle_selected() {
+                            self.state.dirty.set(DirtyFlags::TREE);
+                        }
                     }
-                } else if self.state.focus == PaneId::Context {
-                    // Outline and backlinks are populated in later tasks.
+                    PaneId::Context => self.open_context_selection(),
+                    PaneId::Document | PaneId::Status => {}
                 }
                 Ok(None)
             }
@@ -988,23 +1773,14 @@ impl<'a> EventLoop<'a> {
                 Ok(None)
             }
             Action::ActivateLink => {
-                let path = self
-                    .state
-                    .document
-                    .as_ref()
-                    .and_then(|document| self.selected_link_path(document));
-                if let Some(path) = path {
-                    let _ = self.open_path(path, true);
-                }
+                self.activate_selected_link();
                 Ok(None)
             }
             Action::StartSearch(kind) => {
-                self.state.search_input.clear();
-                self.state.search_selection = 0;
-                self.search_hits.clear();
-                self.search_error = None;
-                self.search_loading = false;
+                self.cancel_pending_search();
                 self.search_deadline = None;
+                self.state.search_input.clear();
+                self.state.search = Some(crate::state::SearchSession::new(kind));
                 self.state.push_mode(InputMode::Search(kind), None);
                 self.state
                     .dirty
@@ -1013,18 +1789,26 @@ impl<'a> EventLoop<'a> {
             }
             Action::SearchInput(event) => {
                 self.state.search_input.apply(&event);
-                self.state.search_selection = 0;
-                self.search_error = None;
+                self.cancel_pending_search();
+                if let Some(session) = self.state.search.as_mut() {
+                    session.loading = false;
+                    session.error = None;
+                    session.selected = 0;
+                    session.retry_on_index = false;
+                }
                 self.search_deadline = Some(Instant::now() + SEARCH_DEBOUNCE);
                 self.state.dirty.set(DirtyFlags::OVERLAY);
                 Ok(None)
             }
             Action::SearchSelect { delta } => {
-                self.move_search_selection(delta);
+                if let Some(session) = self.state.search.as_mut() {
+                    session.move_selection(delta);
+                }
+                self.state.dirty.set(DirtyFlags::OVERLAY);
                 Ok(None)
             }
-            Action::SearchPage { .. } => {
-                self.state.dirty.set(DirtyFlags::OVERLAY);
+            Action::SearchPage { delta } => {
+                self.change_search_page(delta);
                 Ok(None)
             }
             Action::SearchPreview => {
@@ -1037,7 +1821,8 @@ impl<'a> EventLoop<'a> {
             }
             Action::SearchCancel => {
                 self.search_deadline = None;
-                self.search_loading = false;
+                self.cancel_pending_search();
+                self.state.search = None;
                 self.state.close_overlay();
                 self.state
                     .dirty
@@ -1046,19 +1831,13 @@ impl<'a> EventLoop<'a> {
             }
             Action::OpenIndexPanel => {
                 self.state.push_mode(InputMode::IndexPanel, None);
+                self.send_index_status();
+                self.schedule_index_poll(self.state.index.active_task().is_some());
                 self.state.dirty.set(DirtyFlags::OVERLAY);
                 Ok(None)
             }
             Action::IndexUpdate => {
-                let key = self.next_idempotency_key("update");
-                let outcome = self.send_request(
-                    UiRequest::IndexUpdate {
-                        paths: None,
-                        idempotency_key: key,
-                    },
-                    Pending::JobAccepted,
-                );
-                self.state.set_status("index update requested");
+                let outcome = self.send_index_operation(false);
                 Ok(outcome)
             }
             Action::IndexRebuildRequest => {
@@ -1073,12 +1852,17 @@ impl<'a> EventLoop<'a> {
                         UiRequest::JobCancel {
                             job_id: job.job_id.clone(),
                         },
-                        Pending::Other,
+                        Pending::JobCancel {
+                            job_id: job.job_id.clone(),
+                        },
                     );
                     self.state.set_status("cancelling index job");
                 } else {
                     self.state.set_status("no cancellable index job");
                 }
+                self.state
+                    .dirty
+                    .set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
                 Ok(None)
             }
             Action::OpenHealthPlaceholder => {
@@ -1109,12 +1893,7 @@ impl<'a> EventLoop<'a> {
     }
 
     fn has_running_manual_job(&self) -> bool {
-        !self.accepted_jobs.is_empty()
-            || self
-                .state
-                .manual_jobs
-                .values()
-                .any(|job| !job.state.is_terminal())
+        !self.accepted_jobs.is_empty() || self.state.index.has_running_manual_job()
     }
 
     fn next_idempotency_key(&mut self, prefix: &str) -> String {
@@ -1193,18 +1972,29 @@ impl<'a> EventLoop<'a> {
     }
 
     fn open_selected_search(&mut self, confirm: bool) {
-        let path = self
-            .search_hits
-            .get(self.state.search_selection)
-            .map(|row| row.path.clone());
-        if let Some(path) = path {
-            if confirm {
-                self.state.reset_mode();
-            }
-            let _ = self.open_path(path, confirm);
-        } else {
+        let hit = self
+            .state
+            .search
+            .as_ref()
+            .and_then(|session| session.selected_hit().cloned());
+        let Some(hit) = hit else {
             self.state.dirty.set(DirtyFlags::OVERLAY);
+            return;
+        };
+        if confirm {
+            self.search_deadline = None;
+            self.cancel_pending_search();
+            self.state.reset_mode();
         }
+        let span = hit.jump_span();
+        let path = hit.path;
+        let _ = match span {
+            Some(span) => self.open_path_with_span_history(path, span, confirm),
+            None => self.open_path(path, confirm),
+        };
+        self.state
+            .dirty
+            .set(DirtyFlags::OVERLAY | DirtyFlags::DOCUMENT | DirtyFlags::STATUS);
     }
 
     fn normalize_focus(&mut self) {
@@ -1227,6 +2017,7 @@ impl<'a> EventLoop<'a> {
             self.state.dirty.set(DirtyFlags::ALL);
             return Ok(());
         }
+        self.view_height_limit = None;
         if let InputMode::Panel(pane) = self.state.mode {
             let layout = self.layout_for_focus(pane);
             if layout.shows_inline(pane) {
@@ -1245,37 +2036,206 @@ impl<'a> EventLoop<'a> {
         Ok(())
     }
 
-    fn open_path(&mut self, path: DocumentPath, push_history: bool) -> Option<TuiOutcome> {
-        if push_history
-            && let Some(current) = self.state.path.clone()
-            && current != path
-        {
-            self.state.navigation_back.push(current);
-            self.state.navigation_forward.clear();
-        }
-        self.state.open_document(path, ViewGeneration(0));
-        self.send_document_view(true)
-    }
-
-    fn send_document_view(&mut self, latest: bool) -> Option<TuiOutcome> {
-        let path = self.state.document.as_ref()?.path.clone();
-        let layout = self.current_layout();
-        let width = u32::from(layout.document.width.saturating_sub(2).max(1));
-        let height = u32::from(layout.document.height.saturating_sub(2).max(1));
+    fn current_location(&self) -> Option<Location> {
+        let path = self.state.path.clone()?;
         let start_line = self
             .state
             .document
             .as_ref()
             .map_or(0, |document| document.scroll);
-        let version = if latest {
-            None
-        } else {
-            self.state
-                .document
+        Some(Location::new(path, start_line))
+    }
+
+    fn open_path(&mut self, path: DocumentPath, push_history: bool) -> Option<TuiOutcome> {
+        if push_history
+            && self
+                .state
+                .path
                 .as_ref()
-                .and_then(|document| document.view.as_ref())
-                .map(|view| view.version.clone())
-        };
+                .is_some_and(|current| current != &path)
+            && let Some(current) = self.current_location()
+        {
+            self.state.navigation.record_jump(current);
+        }
+        self.pending_open_span = None;
+        self.pending_open_start = None;
+        self.anchor_to_resolve = None;
+        self.anchor_retry_used = false;
+        self.open_path_without_history(path)
+    }
+
+    fn open_path_with_span(&mut self, path: DocumentPath, span: SourceSpan) -> Option<TuiOutcome> {
+        self.open_path_with_span_history(path, span, true)
+    }
+
+    fn open_path_with_span_history(
+        &mut self,
+        path: DocumentPath,
+        span: SourceSpan,
+        push_history: bool,
+    ) -> Option<TuiOutcome> {
+        if push_history
+            && self
+                .state
+                .path
+                .as_ref()
+                .is_some_and(|current| current != &path)
+            && let Some(current) = self.current_location()
+        {
+            self.state.navigation.record_jump(current);
+        }
+        self.pending_open_span = Some((path.clone(), span));
+        self.pending_open_start = Some((path.clone(), 0));
+        self.anchor_to_resolve = None;
+        self.anchor_retry_used = false;
+        self.open_path_without_history(path)
+    }
+
+    fn open_path_without_history(&mut self, path: DocumentPath) -> Option<TuiOutcome> {
+        let changed = self.state.path.as_ref() != Some(&path);
+        if changed {
+            self.view_height_limit = None;
+            self.state.tree.clear_current_summary();
+            self.state.context.clear();
+            if let Some((old_path, id)) = self.document_subscription.take() {
+                if old_path != path {
+                    let _ = self.send_request(
+                        UiRequest::Unsubscribe {
+                            subscription_id: id.clone(),
+                        },
+                        Pending::Other,
+                    );
+                    self.state
+                        .subscriptions
+                        .retain(|subscription| subscription != &id);
+                } else {
+                    self.document_subscription = Some((old_path, id));
+                }
+            }
+            self.state.open_document(path.clone(), ViewGeneration(0));
+            self.state.tree.select_document(&path);
+        } else {
+            self.state.open_document(path.clone(), ViewGeneration(0));
+        }
+        if let Some((_, line)) = self
+            .pending_open_start
+            .take()
+            .filter(|(pending, _)| pending == &path)
+            && let Some(document) = self.state.document.as_mut()
+        {
+            document.scroll = line;
+        }
+        let has_subscription = self
+            .document_subscription
+            .as_ref()
+            .is_some_and(|(current, _)| current == &path);
+        if has_subscription {
+            self.start_document_queries(&path)
+        } else {
+            self.send_request(
+                UiRequest::Subscribe {
+                    scopes: vec![EventScope::Document(path.clone())],
+                    topics: None,
+                },
+                Pending::SubscribeDocument { path },
+            )
+        }
+    }
+
+    fn start_document_queries(&mut self, path: &DocumentPath) -> Option<TuiOutcome> {
+        if self.state.path.as_ref() != Some(path) {
+            return None;
+        }
+        self.request_outline(path);
+        self.request_backlinks(path);
+        self.request_metadata(path);
+        let source_span = self
+            .pending_open_span
+            .take()
+            .filter(|(pending, _)| pending == path)
+            .map(|(_, span)| span);
+        let start_line = self
+            .state
+            .document
+            .as_ref()
+            .map_or(0, |document| document.scroll);
+        self.send_document_view_with(true, None, source_span, start_line, None)
+    }
+
+    fn request_outline(&mut self, path: &DocumentPath) {
+        self.state.context.outline.begin(path);
+        let _ = self.send_request(
+            UiRequest::DocumentOutline { path: path.clone() },
+            Pending::DocumentOutline { path: path.clone() },
+        );
+        self.state.dirty.set(DirtyFlags::CONTEXT);
+    }
+
+    fn request_backlinks(&mut self, path: &DocumentPath) {
+        self.state.context.backlinks.begin(path);
+        let _ = self.send_request(
+            UiRequest::DocumentBacklinks {
+                path: path.clone(),
+                page: PageRequest {
+                    offset: 0,
+                    limit: BACKLINKS_LIMIT,
+                },
+            },
+            Pending::DocumentBacklinks { path: path.clone() },
+        );
+        self.state.dirty.set(DirtyFlags::CONTEXT);
+    }
+
+    fn request_metadata(&mut self, path: &DocumentPath) {
+        self.state.context.metadata.begin(path);
+        let _ = self.send_request(
+            UiRequest::DocumentMetadata { path: path.clone() },
+            Pending::DocumentMetadata { path: path.clone() },
+        );
+        self.state.dirty.set(DirtyFlags::CONTEXT);
+    }
+
+    fn send_document_view(&mut self, latest: bool) -> Option<TuiOutcome> {
+        let start_line = self
+            .state
+            .document
+            .as_ref()
+            .map_or(0, |document| document.scroll);
+        self.send_document_view_with(latest, None, None, start_line, None)
+    }
+
+    fn document_viewport_size(&self) -> Option<(u32, u32)> {
+        let layout = self.current_layout();
+        let inner_width = layout.document.width.saturating_sub(2);
+        let inner_height = layout.document.height.saturating_sub(2);
+        if inner_width == 0 || inner_height == 0 {
+            return None;
+        }
+        let cap = self.view_height_limit.unwrap_or(u32::MAX);
+        Some((u32::from(inner_width), u32::from(inner_height).min(cap)))
+    }
+
+    fn send_document_view_with(
+        &mut self,
+        latest: bool,
+        version_override: Option<DocumentVersion>,
+        source_span: Option<SourceSpan>,
+        start_line: u32,
+        anchor: Option<AnchorId>,
+    ) -> Option<TuiOutcome> {
+        let path = self.state.document.as_ref()?.path.clone();
+        let (width, height) = self.document_viewport_size()?;
+        let version = version_override.or_else(|| {
+            if latest {
+                None
+            } else {
+                self.state
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.view.as_ref())
+                    .map(|view| view.version.clone())
+            }
+        });
         let generation = self.state.next_generation();
         if let Some(document) = self.state.document.as_mut() {
             document.requested_generation = generation;
@@ -1289,10 +2249,10 @@ impl<'a> EventLoop<'a> {
                 height,
                 width,
             },
-            version,
+            version: version.clone(),
             theme_mode: Some(ThemeMode::from(self.theme.name())),
             source_position: None,
-            source_span: None,
+            source_span,
         };
         self.send_request(
             UiRequest::DocumentView {
@@ -1306,6 +2266,9 @@ impl<'a> EventLoop<'a> {
                 height,
                 start_line,
                 latest,
+                anchor,
+                version,
+                source_span,
             },
         )
     }
@@ -1320,7 +2283,7 @@ impl<'a> EventLoop<'a> {
             .dirty
             .set(DirtyFlags::DOCUMENT | DirtyFlags::STATUS);
         if should_request {
-            let _ = self.send_document_view(false);
+            self.request_scrolled_view();
         }
     }
 
@@ -1334,75 +2297,200 @@ impl<'a> EventLoop<'a> {
             .dirty
             .set(DirtyFlags::DOCUMENT | DirtyFlags::STATUS);
         if should_request {
-            let _ = self.send_document_view(false);
+            self.request_scrolled_view();
         }
     }
 
-    fn selected_tree_path(&self) -> Option<DocumentPath> {
-        if self.state.documents.is_empty() {
-            return None;
+    fn request_scrolled_view(&mut self) {
+        let Some((width, height)) = self.document_viewport_size() else {
+            return;
+        };
+        let cached = {
+            let Some(document) = self.state.document.as_ref() else {
+                return;
+            };
+            document.cached_view(Viewport {
+                start_line: document.scroll,
+                height,
+                width,
+            })
+        };
+        if let Some(cached) = cached {
+            if let Some(document) = self.state.document.as_mut() {
+                document.view = Some(cached);
+            }
+            return;
         }
-        let index = self
-            .state
-            .scroll_offset
-            .min(self.state.documents.len().saturating_sub(1));
-        self.state
-            .documents
-            .get(index)
-            .map(|summary| summary.path.clone())
+        let _ = self.send_document_view(false);
     }
 
-    fn selected_link_path(&self, document: &DocumentViewState) -> Option<DocumentPath> {
+    fn selected_link(
+        &self,
+        document: &DocumentViewState,
+    ) -> Option<mdctrl_protocol::domain::view::ViewLink> {
         let selected = document.selected_link?;
-        let link = document
+        document
             .view
             .as_ref()?
             .lines
             .iter()
             .flat_map(|line| line.spans.iter())
-            .filter_map(|span| span.link.as_ref())
-            .nth(selected)?;
-        link.resolved_path.clone()
+            .filter_map(|span| span.link.clone())
+            .nth(selected)
     }
 
-    fn move_search_selection(&mut self, delta: i32) {
-        if self.search_hits.is_empty() {
-            self.state.search_selection = 0;
-        } else {
-            let current = i64::try_from(self.state.search_selection).unwrap_or(0);
-            let max = i64::try_from(self.search_hits.len() - 1).unwrap_or(0);
-            self.state.search_selection = (current + i64::from(delta)).clamp(0, max) as usize;
+    fn activate_selected_link(&mut self) {
+        let Some(link) = self
+            .state
+            .document
+            .as_ref()
+            .and_then(|document| self.selected_link(document))
+        else {
+            return;
+        };
+        match link.kind {
+            LinkKind::Document => {
+                let Some(path) = link.resolved_path else {
+                    self.state.set_status("link target is unresolved");
+                    return;
+                };
+                if let Some(anchor) = link.anchor {
+                    if self
+                        .state
+                        .path
+                        .as_ref()
+                        .is_some_and(|current| current != &path)
+                        && let Some(current) = self.current_location()
+                    {
+                        self.state.navigation.record_jump(current);
+                    }
+                    self.anchor_to_resolve = Some((path.clone(), anchor));
+                    self.anchor_retry_used = false;
+                    self.pending_open_span = None;
+                    self.pending_open_start = None;
+                    if self.state.path.as_ref() == Some(&path) {
+                        self.request_outline(&path);
+                    } else {
+                        let _ = self.open_path_without_history(path);
+                    }
+                } else {
+                    let _ = self.open_path(path, true);
+                }
+            }
+            LinkKind::Resource => {
+                self.state
+                    .set_status(format!("resource link (open externally): {}", link.target));
+            }
+            LinkKind::External => {
+                self.state
+                    .set_status(format!("external link (not opened): {}", link.target));
+            }
+            LinkKind::Unresolved => {
+                self.state.set_status("link target does not exist");
+            }
         }
-        self.state.dirty.set(DirtyFlags::OVERLAY);
+    }
+
+    fn open_context_selection(&mut self) {
+        match self.state.context_tab {
+            ContextTab::Outline => {
+                let Some(node) = self.state.context.outline.selected_node().cloned() else {
+                    return;
+                };
+                let Some(version) = self.state.context.outline.version.clone() else {
+                    return;
+                };
+                if let Some(current) = self.current_location() {
+                    self.state.navigation.record_jump(current);
+                }
+                self.anchor_retry_used = false;
+                if let Some(document) = self.state.document.as_mut() {
+                    document.scroll = 0;
+                }
+                let _ = self.send_document_view_with(
+                    false,
+                    Some(version),
+                    Some(node.source_span),
+                    0,
+                    Some(node.anchor),
+                );
+            }
+            ContextTab::Backlinks => {
+                let Some(backlink) = self.state.context.backlinks.selected_backlink().cloned()
+                else {
+                    return;
+                };
+                let _ = self.open_path_with_span(backlink.source, backlink.source_span);
+            }
+            ContextTab::Metadata => {}
+        }
+    }
+
+    fn change_search_page(&mut self, delta: i32) {
+        if !matches!(self.state.mode, InputMode::Search(_)) {
+            return;
+        }
+        let Some(session) = self.state.search.as_ref() else {
+            return;
+        };
+        if session.loading {
+            return;
+        }
+        let kind = session.kind;
+        let offset = if delta >= 0 {
+            session.next_offset()
+        } else {
+            session.previous_offset()
+        };
+        if let Some(offset) = offset {
+            self.send_search_request(kind, offset);
+        } else {
+            self.state.dirty.set(DirtyFlags::OVERLAY);
+        }
     }
 
     fn navigate_back(&mut self) {
-        if let Some(previous) = self.state.navigation_back.pop() {
-            if let Some(current) = self.state.path.clone() {
-                self.state.navigation_forward.push(current);
-            }
-            let _ = self.open_path_without_history(previous);
+        let Some(current) = self.current_location() else {
+            return;
+        };
+        if let Some(previous) = self.state.navigation.back(current) {
+            let _ = self.open_location(previous);
         }
     }
 
     fn navigate_forward(&mut self) {
-        if let Some(next) = self.state.navigation_forward.pop() {
-            if let Some(current) = self.state.path.clone() {
-                self.state.navigation_back.push(current);
-            }
-            let _ = self.open_path_without_history(next);
+        let Some(current) = self.current_location() else {
+            return;
+        };
+        if let Some(next) = self.state.navigation.forward(current) {
+            let _ = self.open_location(next);
         }
     }
 
-    fn open_path_without_history(&mut self, path: DocumentPath) -> Option<TuiOutcome> {
-        self.state.open_document(path, ViewGeneration(0));
-        self.send_document_view(true)
+    fn open_location(&mut self, location: Location) -> Option<TuiOutcome> {
+        self.pending_open_start = Some((location.path.clone(), location.start_line));
+        self.pending_open_span = location
+            .source_span
+            .map(|span| (location.path.clone(), span));
+        self.open_path_without_history(location.path)
     }
 
     fn next_timeout(&self, now: Instant) -> Duration {
         let mut timeout = FRAME_BUDGET;
         if let Some(deadline) = self.search_deadline {
             let until = deadline.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
+        if let Some(deadline) = self.tree_retry_at {
+            let until = deadline.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
+        if let Some(deadline) = self.index_poll_at {
+            let until = deadline.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
+        if let Some(retry) = &self.index_retry {
+            let until = retry.at.saturating_duration_since(now);
             timeout = timeout.min(until);
         }
         if let Some(expiry) = self.state.toasts.iter().map(|toast| toast.expires_at).min() {
@@ -1416,28 +2504,61 @@ impl<'a> EventLoop<'a> {
         self.state.prune_toasts(now);
         if self.search_deadline.is_some_and(|deadline| now >= deadline) {
             self.search_deadline = None;
-            self.send_search_request();
+            if let InputMode::Search(kind) = self.state.mode {
+                self.send_search_request(kind, 0);
+            }
         }
+        if self.tree_retry_at.is_some_and(|deadline| now >= deadline) {
+            self.tree_retry_at = None;
+            self.maybe_refresh_tree();
+        }
+        if let Some(retry) = self.index_retry.clone()
+            && now >= retry.at
+        {
+            self.index_retry = None;
+            let _ = self.send_index_operation_with_key(
+                retry.rebuild,
+                retry.idempotency_key,
+                retry.attempt,
+            );
+        }
+        if self.index_poll_at.is_some_and(|deadline| now >= deadline) {
+            self.index_poll_at = None;
+            self.send_index_status();
+            if self.state.index.active_task().is_some() && self.index_poll_at.is_none() {
+                self.schedule_index_poll(true);
+            }
+        }
+        self.maybe_refresh_tree();
     }
 
-    fn send_search_request(&mut self) {
-        let InputMode::Search(kind) = self.state.mode else {
-            return;
-        };
+    fn send_search_request(&mut self, kind: SearchKind, offset: u32) {
         let query = self.state.search_input.text().to_owned();
+        self.cancel_pending_search();
         if query.is_empty() {
-            self.search_hits.clear();
-            self.search_error = None;
-            self.search_loading = false;
+            if let Some(session) = self.state.search.as_mut() {
+                session.clear_results();
+            }
+            self.state
+                .dirty
+                .set(DirtyFlags::OVERLAY | DirtyFlags::STATUS);
             return;
         }
-        self.search_sequence = self.search_sequence.saturating_add(1);
+        if self
+            .state
+            .search
+            .as_ref()
+            .is_none_or(|session| session.kind != kind)
+        {
+            self.state.search = Some(crate::state::SearchSession::new(kind));
+        }
+        if let Some(session) = self.state.search.as_mut() {
+            session.begin_request(offset);
+        }
         let sequence = self.search_sequence;
-        self.search_loading = true;
-        self.search_error = None;
         let page = PageRequest {
-            offset: 0,
-            limit: SEARCH_LIMIT,
+            offset,
+            limit: SEARCH_PAGE_SIZE,
         };
         let request = match kind {
             SearchKind::FileName => UiRequest::SearchFind {
@@ -1455,8 +2576,25 @@ impl<'a> EventLoop<'a> {
                 },
             },
         };
-        let _ = self.send_request(request, Pending::Search { kind, sequence });
-        self.state.dirty.set(DirtyFlags::OVERLAY);
+        let _ = self.send_request(
+            request,
+            Pending::Search {
+                kind,
+                sequence,
+                offset,
+            },
+        );
+        if !self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Search { sequence: sent, .. } if *sent == sequence))
+            && let Some(session) = self.state.search.as_mut()
+        {
+            session.loading = false;
+        }
+        self.state
+            .dirty
+            .set(DirtyFlags::OVERLAY | DirtyFlags::STATUS);
     }
 
     fn render(&mut self) -> Result<(), TuiError> {
@@ -1498,7 +2636,7 @@ impl<'a> EventLoop<'a> {
                 self.state.focus == PaneId::Context,
                 muted,
             );
-            self.draw_context_content(&mut grid, rect.inner(), body, muted);
+            self.draw_context_content(&mut grid, rect.inner(), body, muted, accent);
         }
 
         if let Some(rect) = layout.status {
@@ -1578,36 +2716,72 @@ impl<'a> EventLoop<'a> {
         if inner.is_empty() {
             return;
         }
-        if self.state.documents.is_empty() {
+        if self.state.tree.roots.is_empty() {
+            let message = self.state.tree.error.as_ref().map_or_else(
+                || "No documents yet".to_owned(),
+                |error| format!("{}: {}", error.code, error.message),
+            );
+            let _ = grid.put_text(inner.x, inner.y, &message, body, usize::from(inner.width));
+            return;
+        }
+        let mut top = 0u16;
+        if self.state.tree.truncated {
             let _ = grid.put_text(
                 inner.x,
                 inner.y,
-                "No documents yet",
-                body,
+                "List truncated; use f to find",
+                accent,
                 usize::from(inner.width),
             );
+            top = 1;
+        } else if !self.state.tree.scan_complete {
+            let _ = grid.put_text(
+                inner.x,
+                inner.y,
+                "Scanning…",
+                accent,
+                usize::from(inner.width),
+            );
+            top = 1;
+        }
+        let height = usize::from(inner.height.saturating_sub(top));
+        if height == 0 {
             return;
         }
-        let start = self
-            .state
-            .scroll_offset
-            .min(self.state.documents.len().saturating_sub(1));
-        for (row, summary) in self
-            .state
-            .documents
-            .iter()
-            .skip(start)
-            .take(usize::from(inner.height))
-            .enumerate()
-        {
-            let y = inner.y + u16::try_from(row).unwrap_or(0);
-            let path = if summary.path.as_ref().is_empty() {
-                "(document)"
-            } else {
-                summary.path.as_ref()
-            };
-            let label = truncate_to_width(path, usize::from(inner.width), "…");
-            let selected = start + row == self.state.scroll_offset;
+        let rows = self.state.tree.visible_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let selected_index = self.state.tree.selected_visible_index().unwrap_or(0);
+        let mut start = self.state.tree_scroll;
+        if selected_index < start {
+            start = selected_index;
+        } else if selected_index >= start.saturating_add(height) {
+            start = selected_index.saturating_add(1).saturating_sub(height);
+        }
+        start = start.min(rows.len().saturating_sub(height));
+        for (row, tree_row) in rows.iter().skip(start).take(height).enumerate() {
+            let y = inner.y + top + u16::try_from(row).unwrap_or(0);
+            let mut label = String::new();
+            for _ in 0..tree_row.depth {
+                label.push_str("  ");
+            }
+            if tree_row.node.is_dir() {
+                label.push_str(if tree_row.expanded { "▾ " } else { "▸ " });
+            }
+            label.push_str(&tree_row.node.name);
+            if let Some(document) = &tree_row.node.document {
+                label.push_str(crate::state::tree::state_suffix(document.state));
+                if let Some(title) = document.title.as_deref()
+                    && !title.is_empty()
+                    && title != tree_row.node.name
+                {
+                    label.push_str(" — ");
+                    label.push_str(title);
+                }
+            }
+            let label = truncate_to_width(&label, usize::from(inner.width), "…");
+            let selected = start + row == selected_index;
             let style = if selected { focused(accent) } else { body };
             let _ = grid.put_text(inner.x, y, &label, style, usize::from(inner.width));
         }
@@ -1673,27 +2847,151 @@ impl<'a> EventLoop<'a> {
         inner: Rect,
         body: CellStyle,
         muted: CellStyle,
+        accent: CellStyle,
     ) {
         if inner.is_empty() {
             return;
         }
-        let message = match self.state.context_tab {
-            ContextTab::Outline => "Outline is not loaded yet",
-            ContextTab::Backlinks => "Backlinks are not loaded yet",
-            ContextTab::Metadata => "Metadata is not loaded yet",
-        };
-        let _ = grid.put_text(inner.x, inner.y, message, muted, usize::from(inner.width));
-        if self.state.context_tab == ContextTab::Metadata
-            && let Some(path) = &self.state.path
-            && inner.height >= 2
-        {
-            let _ = grid.put_text(
-                inner.x,
-                inner.y + 1,
-                path.as_ref(),
-                body,
-                usize::from(inner.width),
-            );
+        let width = usize::from(inner.width);
+        match self.state.context_tab {
+            ContextTab::Outline => {
+                let outline = &self.state.context.outline;
+                if let Some(error) = &outline.error {
+                    let message = format!("{}: {}", error.code, error.message);
+                    let _ = grid.put_text(inner.x, inner.y, &message, muted, width);
+                    return;
+                }
+                if outline.nodes.is_empty() {
+                    let message = if outline.loading {
+                        "Loading outline…"
+                    } else {
+                        "No outline"
+                    };
+                    let _ = grid.put_text(inner.x, inner.y, message, muted, width);
+                    return;
+                }
+                let height = usize::from(inner.height);
+                let selected = outline.selected.min(outline.nodes.len() - 1);
+                let mut start = self.state.context_scroll;
+                if selected < start {
+                    start = selected;
+                } else if selected >= start.saturating_add(height) {
+                    start = selected.saturating_add(1).saturating_sub(height);
+                }
+                start = start.min(outline.nodes.len().saturating_sub(height));
+                for (row, node) in outline.nodes.iter().skip(start).take(height).enumerate() {
+                    let y = inner.y + u16::try_from(row).unwrap_or(0);
+                    let indent = usize::from(node.level.saturating_sub(1)) * 2;
+                    let label = format!("{}{}", " ".repeat(indent), node.title);
+                    let label = truncate_to_width(&label, width, "…");
+                    let style = if start + row == selected {
+                        focused(accent)
+                    } else {
+                        body
+                    };
+                    let _ = grid.put_text(inner.x, y, &label, style, width);
+                }
+            }
+            ContextTab::Backlinks => {
+                let backlinks = &self.state.context.backlinks;
+                if let Some(error) = &backlinks.error {
+                    let message =
+                        if error.code == mdctrl_protocol::domain::index::errors::UNAVAILABLE {
+                            format!("Index unavailable: {}", error.message)
+                        } else {
+                            format!("{}: {}", error.code, error.message)
+                        };
+                    let _ = grid.put_text(inner.x, inner.y, &message, muted, width);
+                    if backlinks.backlinks.is_empty() {
+                        return;
+                    }
+                }
+                if backlinks.backlinks.is_empty() {
+                    let message = if backlinks.loading {
+                        "Loading backlinks…"
+                    } else {
+                        "No backlinks"
+                    };
+                    let _ = grid.put_text(inner.x, inner.y, message, muted, width);
+                    return;
+                }
+                let height = usize::from(inner.height);
+                let selected = backlinks.selected.min(backlinks.backlinks.len() - 1);
+                let mut start = self.state.context_scroll;
+                if selected < start {
+                    start = selected;
+                } else if selected >= start.saturating_add(height) {
+                    start = selected.saturating_add(1).saturating_sub(height);
+                }
+                start = start.min(backlinks.backlinks.len().saturating_sub(height));
+                for (row, backlink) in backlinks
+                    .backlinks
+                    .iter()
+                    .skip(start)
+                    .take(height)
+                    .enumerate()
+                {
+                    let y = inner.y + u16::try_from(row).unwrap_or(0);
+                    let label = format!(
+                        "{}:{}",
+                        backlink.source.as_ref(),
+                        backlink.source_span.start().line()
+                    );
+                    let label = truncate_to_width(&label, width, "…");
+                    let style = if start + row == selected {
+                        focused(accent)
+                    } else {
+                        body
+                    };
+                    let _ = grid.put_text(inner.x, y, &label, style, width);
+                }
+            }
+            ContextTab::Metadata => {
+                let metadata = &self.state.context.metadata;
+                if let Some(error) = &metadata.error {
+                    let message = format!("{}: {}", error.code, error.message);
+                    let _ = grid.put_text(inner.x, inner.y, &message, muted, width);
+                    return;
+                }
+                let mut lines = Vec::new();
+                if let Some(summary) = &metadata.summary {
+                    lines.push(format!("path: {}", summary.path.as_ref()));
+                    lines.push(format!("state: {:?}", summary.state));
+                    if let Some(title) = &summary.title {
+                        lines.push(format!("title: {title}"));
+                    }
+                }
+                if let Some(frontmatter) = &metadata.frontmatter {
+                    if frontmatter.is_empty() {
+                        lines.push("No front matter".to_owned());
+                    } else {
+                        for (key, value) in frontmatter {
+                            lines.push(format!("{key}: {value:?}"));
+                        }
+                    }
+                }
+                if lines.is_empty() {
+                    let message = if metadata.loading {
+                        "Loading metadata…"
+                    } else if self.state.path.is_some() {
+                        "No metadata"
+                    } else {
+                        "No document open"
+                    };
+                    let _ = grid.put_text(inner.x, inner.y, message, muted, width);
+                    return;
+                }
+                for (row, line) in lines
+                    .iter()
+                    .skip(self.state.context_scroll)
+                    .take(usize::from(inner.height))
+                    .enumerate()
+                {
+                    let y = inner.y + u16::try_from(row).unwrap_or(0);
+                    let label = truncate_to_width(line, width, "…");
+                    let _ = grid.put_text(inner.x, y, &label, body, width);
+                }
+            }
         }
     }
 
@@ -1719,7 +3017,7 @@ impl<'a> EventLoop<'a> {
             .as_ref()
             .and_then(|document| document.view.as_ref())
             .map_or_else(String::new, |view| format!(" v{}", view.version.revision.0));
-        let index = index_label(self.state.index_status.as_ref());
+        let index = index_label(self.state.index.status.as_ref());
         let mut text = format!("{path} {line}/{total} {mode}{version} idx:{index}");
         if !self.state.warnings.is_empty() {
             text.push_str(" [warn]");
@@ -1769,12 +3067,13 @@ impl<'a> EventLoop<'a> {
         }
         let width = usize::from(inner.width);
         match self.state.mode {
-            InputMode::Search(_) => {
-                let query = self.state.search_input.text();
-                let display = format!("> {}", sanitize(query));
+            InputMode::Search(kind) => {
+                let query = self.state.search_input.text().to_owned();
+                let display = format!("> {}", sanitize(&query));
                 let _ = grid.put_text(inner.x, inner.y, &display, body, width);
                 let mut cursor = None;
-                let prefix = &query[..self.state.search_input.cursor().min(query.len())];
+                let cursor_byte = self.state.search_input.cursor().min(query.len());
+                let prefix = query.get(..cursor_byte).unwrap_or(&query);
                 let cursor_x = inner
                     .x
                     .saturating_add(2)
@@ -1784,38 +3083,120 @@ impl<'a> EventLoop<'a> {
                 }
                 let list_y = inner.y.saturating_add(1);
                 if inner.height > 1 {
-                    if self.search_loading {
-                        let _ = grid.put_text(inner.x, list_y, "Searching…", muted, width);
-                    } else if let Some(error) = &self.search_error {
-                        let message = format!("{}: {}", error.code, error.message);
-                        let _ = grid.put_text(inner.x, list_y, &message, danger, width);
-                    } else if self.search_hits.is_empty() && !query.is_empty() {
-                        let _ = grid.put_text(inner.x, list_y, "No results", muted, width);
-                    } else {
-                        for (row, hit) in self
-                            .search_hits
-                            .iter()
-                            .enumerate()
-                            .skip(self.state.search_selection)
-                            .take(usize::from(inner.height.saturating_sub(1)))
-                        {
-                            let y = inner.y.saturating_add(1 + u16::try_from(row).unwrap_or(0));
-                            if y >= inner.bottom() {
-                                break;
-                            }
-                            let label = match (&hit.title, &hit.snippet) {
-                                (_, Some(snippet)) => {
-                                    format!("{} — {}", hit.path.as_ref(), snippet)
+                    let footer_rows = if inner.height > 2 { 1 } else { 0 };
+                    let list_bottom = inner.bottom().saturating_sub(footer_rows);
+                    let mut list_height = usize::from(list_bottom.saturating_sub(list_y));
+                    let session = self.state.search.as_ref();
+                    if query.is_empty() {
+                        let message = match kind {
+                            SearchKind::FileName => "Type to find files",
+                            SearchKind::FullText => "Type to search full text",
+                        };
+                        let _ = grid.put_text(inner.x, list_y, message, muted, width);
+                    } else if let Some(session) = session {
+                        let mut used_rows = 0usize;
+                        if let Some(error) = &session.error {
+                            let message = if error.code
+                                == mdctrl_protocol::domain::index::errors::UNAVAILABLE
+                            {
+                                if let Some(task) = self.state.index.active_task() {
+                                    format!("Index unavailable · {}", index_task_label(task))
+                                } else {
+                                    "Index unavailable; file tree and documents remain usable"
+                                        .to_owned()
                                 }
-                                (Some(title), None) => {
-                                    format!("{} ({})", hit.path.as_ref(), title)
+                            } else if error.code == mdctrl_protocol::domain::index::errors::BUSY {
+                                if let Some(task) = self.state.index.active_task() {
+                                    format!("Index busy · {}", index_task_label(task))
+                                } else {
+                                    format!("Index busy: {}", sanitize(&error.message))
                                 }
-                                (None, None) => hit.path.as_ref().to_owned(),
+                            } else {
+                                format!("{}: {}", error.code, sanitize(&error.message))
                             };
-                            let selected = row == self.state.search_selection;
-                            let style = if selected { focused(accent) } else { body };
-                            let label = truncate_to_width(&label, width, "…");
-                            let _ = grid.put_text(inner.x, y, &label, style, width);
+                            let message = truncate_to_width(&message, width, "…");
+                            let _ = grid.put_text(inner.x, list_y, &message, danger, width);
+                            used_rows = 1;
+                        }
+                        if session.loading && session.hits.is_empty() && used_rows == 0 {
+                            let _ = grid.put_text(inner.x, list_y, "Searching…", muted, width);
+                            used_rows = 1;
+                        } else if session.hits.is_empty()
+                            && session.error.is_none()
+                            && !session.loading
+                        {
+                            let _ = grid.put_text(inner.x, list_y, "No results", muted, width);
+                            used_rows = 1;
+                        }
+                        list_height = list_height.saturating_sub(used_rows);
+                        if list_height > 0 && !session.hits.is_empty() {
+                            let selected = session.selected.min(session.hits.len() - 1);
+                            let start = if selected >= list_height {
+                                selected.saturating_add(1).saturating_sub(list_height)
+                            } else {
+                                0
+                            };
+                            for (offset, hit) in session
+                                .hits
+                                .iter()
+                                .enumerate()
+                                .skip(start)
+                                .take(list_height)
+                            {
+                                let y = list_y
+                                    .saturating_add(used_rows as u16)
+                                    .saturating_add(u16::try_from(offset - start).unwrap_or(0));
+                                if y >= list_bottom {
+                                    break;
+                                }
+                                let style = if offset == selected {
+                                    focused(accent)
+                                } else {
+                                    body
+                                };
+                                draw_search_row(
+                                    grid,
+                                    SearchRowGeometry {
+                                        x: inner.x,
+                                        y,
+                                        width,
+                                        base: style,
+                                        accent,
+                                        selected: offset == selected,
+                                    },
+                                    hit,
+                                );
+                            }
+                        }
+                        if footer_rows > 0 {
+                            let mut parts = Vec::new();
+                            if session.loading && !session.hits.is_empty() {
+                                parts.push("Searching…".to_owned());
+                            }
+                            if session.stale {
+                                parts.push("stale".to_owned());
+                            }
+                            let count = session.hits.len();
+                            parts.push(format!(
+                                "{} result{}",
+                                count,
+                                if count == 1 { "" } else { "s" }
+                            ));
+                            if session.offset > 0 {
+                                parts.push("PageUp previous".to_owned());
+                            }
+                            if session.page.as_ref().is_some_and(|page| page.truncated) {
+                                parts.push("PageDown more (truncated)".to_owned());
+                            }
+                            if let Some(version) = session.index_version {
+                                parts.push(format!("index v{}", version.0));
+                            }
+                            if !self.state.warnings.is_empty() {
+                                parts.push("warning".to_owned());
+                            }
+                            let footer = truncate_to_width(&parts.join(" · "), width, "…");
+                            let y = inner.bottom().saturating_sub(1);
+                            let _ = grid.put_text(inner.x, y, &footer, muted, width);
                         }
                     }
                 }
@@ -1849,21 +3230,105 @@ impl<'a> EventLoop<'a> {
                 None
             }
             InputMode::IndexPanel => {
-                let lines = [
-                    format!("State: {}", index_label(self.state.index_status.as_ref())),
-                    "u  update index".to_owned(),
-                    "r  rebuild index (confirm)".to_owned(),
-                    "c  cancel this session's manual job".to_owned(),
-                    "Esc close".to_owned(),
-                ];
-                for (row, line) in lines
+                let mut lines: Vec<(String, CellStyle)> = Vec::new();
+                let loading = self.state.index.loading;
+                lines.push((
+                    format!(
+                        "State: {}{}",
+                        index_label(self.state.index.status.as_ref()),
+                        if loading { " (loading)" } else { "" }
+                    ),
+                    body,
+                ));
+                if let Some(status) = self.state.index.status.as_ref() {
+                    lines.push((
+                        format!(
+                            "Version {} · Documents {}",
+                            status.index_version.0, status.documents
+                        ),
+                        body,
+                    ));
+                    lines.push((
+                        format!(
+                            "Coverage: {} · failed regions {}",
+                            if status.coverage.complete {
+                                "complete"
+                            } else {
+                                "partial"
+                            },
+                            status.coverage.failed_regions.len()
+                        ),
+                        body,
+                    ));
+                    if let Some(task) = &status.task {
+                        lines.push((format!("Task: {}", index_task_label(task)), accent));
+                    }
+                    if let Some(error) = &status.last_error {
+                        lines.push((
+                            format!("Last error: {}: {}", error.code, sanitize(&error.message)),
+                            danger,
+                        ));
+                        lines.push(("Press u to retry index update".to_owned(), muted));
+                    }
+                }
+                if let Some(error) = &self.state.index.error {
+                    lines.push((
+                        format!("Error: {}: {}", error.code, sanitize(&error.message)),
+                        danger,
+                    ));
+                }
+                for job in self.state.index.manual_jobs.values() {
+                    let progress = format!(
+                        "{}/{}",
+                        job.progress.done,
+                        job.progress
+                            .total
+                            .map_or_else(|| "?".to_owned(), |total| total.to_string())
+                    );
+                    let message = job
+                        .progress
+                        .message
+                        .as_ref()
+                        .map(|message| format!(" {}", sanitize(message)))
+                        .unwrap_or_default();
+                    lines.push((
+                        format!(
+                            "Manual job {} · {} · {:?} · {progress}{message}",
+                            job.job_id,
+                            job.primitive.as_ref(),
+                            job.state
+                        ),
+                        body,
+                    ));
+                }
+                if let Some(result) = &self.state.index.last_result {
+                    lines.push((
+                        format!(
+                            "Last result: {:?} · version {} · updated {} · skipped {} · errors {}",
+                            result.state,
+                            result.index_version.0,
+                            result.updated,
+                            result.skipped,
+                            result.errors
+                        ),
+                        muted,
+                    ));
+                }
+                lines.push(("u  update index".to_owned(), body));
+                lines.push(("r  rebuild index (confirm)".to_owned(), body));
+                if let Some(job) = self.state.index.cancelable_job() {
+                    lines.push((format!("c  cancel manual job {}", job.job_id), body));
+                }
+                lines.push(("Esc close".to_owned(), muted));
+                for (row, (line, style)) in lines
                     .iter()
                     .skip(self.state.scroll_offset)
                     .take(usize::from(inner.height))
                     .enumerate()
                 {
                     let y = inner.y + u16::try_from(row).unwrap_or(0);
-                    let _ = grid.put_text(inner.x, y, line, body, width);
+                    let label = truncate_to_width(line, width, "…");
+                    let _ = grid.put_text(inner.x, y, &label, *style, width);
                 }
                 None
             }
@@ -1892,6 +3357,10 @@ impl<'a> EventLoop<'a> {
                 self.draw_tree_content(grid, inner, body, accent);
                 None
             }
+            InputMode::Panel(PaneId::Context) => {
+                self.draw_context_content(grid, inner, body, muted, accent);
+                None
+            }
             InputMode::Panel(_) => {
                 let _ = grid.put_text(
                     inner.x,
@@ -1904,6 +3373,16 @@ impl<'a> EventLoop<'a> {
             }
             InputMode::Normal => None,
         }
+    }
+}
+
+fn internal_error(message: &str) -> ErrorInfo {
+    ErrorInfo {
+        code: mdctrl_protocol::runtime::errors::INTERNAL,
+        message: message.to_owned(),
+        retryable: false,
+        details: None,
+        hint: None,
     }
 }
 
@@ -1961,6 +3440,153 @@ fn index_label(status: Option<&mdctrl_protocol::domain::index::IndexStatus>) -> 
         Some(IndexState::Error) => "error",
         None => "unknown",
     }
+}
+
+struct SearchRowGeometry {
+    x: u16,
+    y: u16,
+    width: usize,
+    base: CellStyle,
+    accent: CellStyle,
+    selected: bool,
+}
+
+fn draw_search_row(
+    grid: &mut CellGrid,
+    geometry: SearchRowGeometry,
+    hit: &crate::state::search::SearchHitRow,
+) {
+    let SearchRowGeometry {
+        x,
+        y,
+        width,
+        base,
+        accent,
+        selected,
+    } = geometry;
+    if width == 0 {
+        return;
+    }
+    let path = sanitize(hit.path.as_ref());
+    if let Some(snippet) = &hit.snippet {
+        let line = snippet.source_span.start().line();
+        let mut prefix = format!("{path}:{line}  ");
+        if let Some(title) = &hit.title {
+            prefix.push_str(&sanitize(title));
+            prefix.push_str(" — ");
+        }
+        let fitted = truncate_to_width(&prefix, width, "…");
+        let prefix_width = display_width(&fitted);
+        let _ = grid.put_text(x, y, &fitted, base, width);
+        let original_width = display_width(&prefix);
+        if original_width > width {
+            return;
+        }
+        let mut remaining = width.saturating_sub(prefix_width);
+        let mut cursor = x.saturating_add(u16::try_from(prefix_width).unwrap_or(u16::MAX));
+        if remaining == 0 {
+            return;
+        }
+        let highlight_style = if selected {
+            focused(accent.with_modifiers(Modifiers {
+                underline: true,
+                ..Modifiers::NONE
+            }))
+        } else {
+            accent.with_modifiers(Modifiers {
+                bold: true,
+                underline: true,
+                ..Modifiers::NONE
+            })
+        };
+        for (text, highlighted) in snippet_segments(snippet) {
+            let sanitized = sanitize(&text);
+            if sanitized.is_empty() {
+                continue;
+            }
+            let full_width = display_width(&sanitized);
+            let fitted = truncate_to_width(&sanitized, remaining, "…");
+            let used = display_width(&fitted);
+            let style = if highlighted { highlight_style } else { base };
+            let _ = grid.put_text(cursor, y, &fitted, style, remaining);
+            remaining = remaining.saturating_sub(used);
+            cursor = cursor.saturating_add(u16::try_from(used).unwrap_or(u16::MAX));
+            if remaining == 0 || full_width > used {
+                break;
+            }
+        }
+    } else {
+        let mut label = path.into_owned();
+        if let Some(title) = &hit.title {
+            label.push_str("  ");
+            label.push_str(&sanitize(title));
+        }
+        let label = truncate_to_width(&label, width, "…");
+        let _ = grid.put_text(x, y, &label, base, width);
+    }
+}
+
+fn snippet_segments(snippet: &crate::state::search::SearchSnippetView) -> Vec<(String, bool)> {
+    let mut segments = Vec::new();
+    let mut start_byte = 0usize;
+    let mut current: Option<bool> = None;
+    let mut line = snippet.source_span.start().line();
+    let mut column = snippet.source_span.start().column();
+    for (index, character) in snippet.text.char_indices() {
+        let highlighted = snippet
+            .highlights
+            .iter()
+            .any(|span| source_position_in_span(line, column, *span));
+        if let Some(previous) = current
+            && previous != highlighted
+        {
+            segments.push((snippet.text[start_byte..index].to_owned(), previous));
+            start_byte = index;
+        }
+        current = Some(highlighted);
+        if character == '\n' {
+            line = line.saturating_add(1);
+            column = 1;
+        } else {
+            column = column.saturating_add(1);
+        }
+    }
+    if let Some(previous) = current
+        && start_byte < snippet.text.len()
+    {
+        segments.push((snippet.text[start_byte..].to_owned(), previous));
+    }
+    segments
+}
+
+fn source_position_in_span(line: u32, column: u32, span: SourceSpan) -> bool {
+    let start = span.start();
+    let end = span.end();
+    let after_start = line > start.line() || (line == start.line() && column >= start.column());
+    let before_end = line < end.line() || (line == end.line() && column < end.column());
+    after_start && before_end
+}
+
+fn index_task_label(task: &mdctrl_protocol::domain::index::IndexTask) -> String {
+    let kind = match task.kind {
+        mdctrl_protocol::domain::index::IndexTaskKind::Building => "building",
+        mdctrl_protocol::domain::index::IndexTaskKind::Updating => "updating",
+        mdctrl_protocol::domain::index::IndexTaskKind::Rebuilding => "rebuilding",
+    };
+    let total = task
+        .progress
+        .total
+        .map_or_else(|| "?".to_owned(), |total| total.to_string());
+    let phase = task
+        .progress
+        .phase
+        .as_ref()
+        .map(|phase| format!(" · {}", sanitize(phase)))
+        .unwrap_or_default();
+    format!(
+        "{kind} · job {} · {}/{total}{phase}",
+        task.job_id, task.progress.done
+    )
 }
 
 fn centered_overlay(size: (u16, u16)) -> Rect {
@@ -2030,5 +3656,1734 @@ fn draw_box(grid: &mut CellGrid, rect: Rect, title: &str, active: bool, muted: C
             style,
             usize::from(rect.width - 2),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use mdctrl_protocol::domain::document::{
+        Backlink, DocumentBacklinks, DocumentChangedEvent, DocumentChangedReason,
+        DocumentLifecycle, DocumentLifecycleState, DocumentMetadata, DocumentOutline,
+        DocumentState, DocumentSummary, OutlineNode,
+    };
+    use mdctrl_protocol::domain::index::{
+        IndexCoverage, IndexJobResult, IndexState, IndexStatus, IndexTask, IndexTaskKind,
+        IndexTaskProgress, IndexUpdatedEvent,
+    };
+    use mdctrl_protocol::domain::search::{FindHit, SearchHit, SearchSnippet};
+    use mdctrl_protocol::domain::view::{LineKind, Span, View, ViewLine, tokens};
+    use mdctrl_protocol::domain::workspace::WorkspaceScanUpdatedEvent;
+    use mdctrl_protocol::runtime::{Accepted, JobProgress, Subscribed};
+    use mdctrl_protocol::{
+        AnchorId, BlockId, DocumentFingerprint, DocumentRevision, ErrorCode, ErrorInfo,
+        IndexVersion, PageInfo, Reply, SourcePosition, Value, Warning,
+    };
+
+    use super::*;
+    use crate::app::TuiOptions;
+    use crate::backend::{
+        Backend, BackendError, BackendMessage, BackendReply, JobEvent, UiRequest, UiResponse,
+    };
+    use crate::input::{Action, TextInputEvent};
+    use crate::testkit::{MemoryTerminal, ScriptedBackend};
+    use crate::theme::{ColorChoice, ThemeName};
+
+    fn options(initial_path: Option<&str>) -> TuiOptions {
+        TuiOptions {
+            initial_path: initial_path.map(|path| path.parse().unwrap()),
+            initial_pane: None,
+            color: ColorChoice::Never,
+            theme: Some(ThemeName::Dark),
+            interrupt: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn request_id(index: usize) -> RequestId {
+        RequestId::new(format!("r-{index}")).unwrap()
+    }
+
+    fn timestamp(value: &str) -> Timestamp {
+        Timestamp::new(value).unwrap()
+    }
+
+    fn version(revision: u64) -> DocumentVersion {
+        DocumentVersion {
+            fingerprint: DocumentFingerprint::new("fp").unwrap(),
+            revision: DocumentRevision(revision),
+        }
+    }
+
+    fn summary(path: &str, title: Option<&str>, revision: u64) -> DocumentSummary {
+        DocumentSummary {
+            path: path.parse().unwrap(),
+            title: title.map(str::to_owned),
+            state: DocumentState::Present,
+            version: Some(version(revision)),
+            size: None,
+            modified_at: None,
+            lifecycle: DocumentLifecycle {
+                state: DocumentLifecycleState::Unknown,
+                reviewed_at: None,
+                owner: None,
+            },
+            tags: Vec::new(),
+        }
+    }
+
+    fn list_reply(
+        documents: Vec<DocumentSummary>,
+        truncated: bool,
+        scan_complete: bool,
+        updated_at: Timestamp,
+    ) -> DocumentListReply {
+        DocumentListReply {
+            documents,
+            page: PageInfo {
+                truncated,
+                total: None,
+            },
+            scan_complete,
+            scan_updated_at: updated_at,
+        }
+    }
+
+    fn source_span(line: u32, start: u32, end: u32) -> SourceSpan {
+        SourceSpan::new(
+            SourcePosition::new(line, start).unwrap(),
+            SourcePosition::new(line, end).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn view(path: &str, start_line: u32, width: u32, height: u32) -> View {
+        let block_id = BlockId::new("b1").unwrap();
+        let span = Span {
+            text: "hello".to_owned(),
+            style_token: tokens::TEXT,
+            emphasis: None,
+            strong: None,
+            strikethrough: None,
+            code: None,
+            display_width: 5,
+            source_span: None,
+            anchor: None,
+            link: None,
+        };
+        View {
+            document: path.parse().unwrap(),
+            version: version(1),
+            viewport: Viewport {
+                start_line,
+                height,
+                width,
+            },
+            total_lines: 40,
+            lines: vec![ViewLine {
+                block_id,
+                kind: LineKind::Text,
+                display_width: 5,
+                source_span: None,
+                media_id: None,
+                spans: vec![span],
+            }],
+            media: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn subscribed(scope: EventScope, id: &str) -> UiResponse {
+        UiResponse::Subscribed(BackendReply::from(Reply::success(Subscribed {
+            subscription_id: SubscriptionId::new(id).unwrap(),
+            scopes: vec![scope],
+            topics: Vec::new(),
+        })))
+    }
+
+    fn document_list_response(reply: DocumentListReply) -> UiResponse {
+        UiResponse::DocumentList(BackendReply::from(Reply::success(reply)))
+    }
+
+    fn outline_response() -> UiResponse {
+        UiResponse::DocumentOutline(BackendReply::from(Reply::success(DocumentOutline {
+            version: version(1),
+            nodes: vec![OutlineNode {
+                level: 1,
+                title: "Intro".to_owned(),
+                anchor: AnchorId::new("intro").unwrap(),
+                block_id: None,
+                source_span: source_span(1, 1, 6),
+            }],
+        })))
+    }
+
+    fn backlinks_response() -> UiResponse {
+        UiResponse::DocumentBacklinks(BackendReply::from(Reply::success(DocumentBacklinks {
+            backlinks: vec![Backlink {
+                source: "docs/src.md".parse().unwrap(),
+                source_span: source_span(4, 2, 8),
+                anchor: None,
+            }],
+            page: PageInfo {
+                truncated: false,
+                total: Some(1),
+            },
+            index_version: IndexVersion(3),
+        })))
+    }
+
+    fn metadata_response(path: &str) -> UiResponse {
+        UiResponse::DocumentMetadata(BackendReply::from(Reply::success(DocumentMetadata {
+            summary: summary(path, Some("Title"), 2),
+            frontmatter: BTreeMap::from([("owner".to_owned(), Value::String("team".to_owned()))]),
+        })))
+    }
+
+    fn error(code: ErrorCode, message: &str) -> ErrorInfo {
+        ErrorInfo {
+            code,
+            message: message.to_owned(),
+            retryable: false,
+            details: None,
+            hint: None,
+        }
+    }
+
+    fn search_hit(
+        path: &str,
+        title: Option<&str>,
+        text: &str,
+        line: u32,
+        highlights: Vec<SourceSpan>,
+    ) -> SearchHit {
+        SearchHit {
+            path: path.parse().unwrap(),
+            title: title.map(str::to_owned),
+            score: 1.0,
+            snippet: SearchSnippet {
+                text: text.to_owned(),
+                source_span: source_span(line, 1, 12),
+                highlights,
+            },
+        }
+    }
+
+    fn search_query_response(hits: Vec<SearchHit>, truncated: bool, version: u64) -> UiResponse {
+        UiResponse::SearchQuery(BackendReply::from(Reply::success(SearchQueryReply {
+            hits,
+            page: PageInfo {
+                truncated,
+                total: None,
+            },
+            index_version: IndexVersion(version),
+        })))
+    }
+
+    fn index_status(
+        state: IndexState,
+        task: Option<IndexTask>,
+        version: u64,
+        documents: u64,
+    ) -> IndexStatus {
+        let updated_at = timestamp("2026-01-02T03:04:05.006Z");
+        IndexStatus {
+            state,
+            task,
+            index_version: IndexVersion(version),
+            documents,
+            updated_at: updated_at.clone(),
+            coverage: IndexCoverage {
+                complete: true,
+                failed_regions: Vec::new(),
+                updated_at,
+            },
+            last_error: None,
+        }
+    }
+
+    fn index_task(kind: IndexTaskKind, job_id: &str, done: u64, total: u64) -> IndexTask {
+        IndexTask {
+            kind,
+            job_id: JobId::new(job_id).unwrap(),
+            progress: IndexTaskProgress {
+                done,
+                total: Some(total),
+                phase: Some("scan".to_owned()),
+            },
+        }
+    }
+
+    fn index_task_view(job_id: &str, state: JobState, done: u64, total: u64) -> JobInfo {
+        JobInfo {
+            job_id: JobId::new(job_id).unwrap(),
+            primitive: IndexUpdatePrimitive::descriptor().id.clone(),
+            state,
+            progress: JobProgress {
+                done,
+                total: Some(total),
+                message: Some("working".to_owned()),
+            },
+            result: None,
+        }
+    }
+
+    fn index_status_response(status: IndexStatus) -> UiResponse {
+        UiResponse::IndexStatus(BackendReply::from(Reply::success(status)))
+    }
+
+    fn accepted_response(job_id: &str) -> UiResponse {
+        UiResponse::JobAccepted(BackendReply::from(Reply::success(Accepted {
+            job_id: JobId::new(job_id).unwrap(),
+        })))
+    }
+
+    fn job_info_response(info: JobInfo) -> UiResponse {
+        UiResponse::JobInfo(BackendReply::from(Reply::success(info)))
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let area = buffer.area;
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .filter_map(|x| buffer.cell((x, y)).map(|cell| cell.symbol()))
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn tree_pages_are_loaded_and_expand_locally() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.start_tree_load();
+        assert_eq!(event_loop.backend.sent.len(), 1);
+        let first = list_reply(
+            vec![
+                summary("docs/a.md", Some("A"), 1),
+                summary("docs/nested/b.md", None, 1),
+            ],
+            true,
+            false,
+            timestamp("2026-01-02T03:04:05.006Z"),
+        );
+        event_loop.handle_response(request_id(1), None, document_list_response(first));
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        match &event_loop.backend.sent[1] {
+            UiRequest::DocumentList { request } => {
+                assert_eq!(request.page.offset, 2);
+                assert_eq!(request.page.limit, FILES_LIMIT);
+            }
+            other => panic!("expected document list request, got {other:?}"),
+        }
+        let second = list_reply(
+            vec![summary("root.md", None, 1)],
+            false,
+            false,
+            timestamp("2026-01-02T03:04:05.006Z"),
+        );
+        event_loop.handle_response(request_id(2), None, document_list_response(second));
+        assert!(event_loop.tree_load.is_none());
+        assert!(!event_loop.state.tree.scan_complete);
+        let names: Vec<String> = event_loop
+            .state
+            .tree
+            .visible_rows()
+            .iter()
+            .map(|row| format!("{}{}", row.depth, row.node.name))
+            .collect();
+        assert_eq!(names, ["0docs", "0root.md"]);
+        event_loop.state.focus = PaneId::FileTree;
+        let requests = event_loop.backend.sent.len();
+        let _ = event_loop.dispatch_action(Action::ExpandSelected).unwrap();
+        assert_eq!(event_loop.backend.sent.len(), requests);
+        let visible: Vec<String> = event_loop
+            .state
+            .tree
+            .visible_rows()
+            .iter()
+            .map(|row| format!("{}{}", row.depth, row.node.name))
+            .collect();
+        assert_eq!(visible, ["0docs", "1a.md", "1nested", "0root.md"]);
+    }
+
+    #[test]
+    fn a_changed_scan_version_restarts_pagination_from_zero() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.start_tree_load();
+        let page = list_reply(
+            vec![summary("old.md", None, 1)],
+            true,
+            false,
+            timestamp("2026-01-02T03:04:05.006Z"),
+        );
+        event_loop.handle_response(request_id(1), None, document_list_response(page));
+        let changed_page = list_reply(
+            vec![summary("other.md", None, 1)],
+            false,
+            false,
+            timestamp("2026-01-02T03:04:06.006Z"),
+        );
+        event_loop.handle_response(request_id(2), None, document_list_response(changed_page));
+        assert_eq!(event_loop.backend.sent.len(), 3);
+        match &event_loop.backend.sent[2] {
+            UiRequest::DocumentList { request } => assert_eq!(request.page.offset, 0),
+            other => panic!("expected restarted page request, got {other:?}"),
+        }
+        let restarted = list_reply(
+            vec![summary("new.md", None, 1)],
+            false,
+            false,
+            timestamp("2026-01-02T03:04:06.006Z"),
+        );
+        event_loop.handle_response(request_id(3), None, document_list_response(restarted));
+        let rows = event_loop.state.tree.visible_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].node.name, "new.md");
+    }
+
+    #[test]
+    fn scan_updates_throttle_refresh_while_incomplete() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.start_tree_load();
+        let reply = list_reply(
+            vec![summary("a.md", None, 1)],
+            false,
+            false,
+            timestamp("2026-01-02T03:04:05.006Z"),
+        );
+        event_loop.handle_response(request_id(1), None, document_list_response(reply));
+        event_loop.tree_last_load_started = Some(Instant::now());
+        let before = event_loop.backend.sent.len();
+        let _ = event_loop.handle_event(BackendEvent::WorkspaceScanUpdated(
+            WorkspaceScanUpdatedEvent {
+                complete: false,
+                documents: 1,
+                failed_regions: Vec::new(),
+                updated_at: timestamp("2026-01-02T03:04:06.006Z"),
+            },
+        ));
+        assert!(event_loop.state.tree.refresh_pending);
+        assert!(event_loop.tree_retry_at.is_some());
+        assert!(
+            !event_loop.backend.sent[before..]
+                .iter()
+                .any(|request| matches!(request, UiRequest::DocumentList { .. }))
+        );
+        event_loop.tree_last_load_started = Some(Instant::now() - Duration::from_secs(2));
+        event_loop.prune_timers(Instant::now());
+        assert!(event_loop.tree_load.is_some());
+        assert!(
+            event_loop.backend.sent[before..]
+                .iter()
+                .any(|request| matches!(request, UiRequest::DocumentList { .. }))
+        );
+    }
+
+    #[test]
+    fn context_queries_render_and_outline_and_backlink_jumps_request_spans() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        event_loop
+            .state
+            .open_document(path.clone(), ViewGeneration(0));
+        let _ = event_loop.start_document_queries(&path);
+        assert_eq!(event_loop.backend.sent.len(), 4);
+        let view_width = match &event_loop.backend.sent[3] {
+            UiRequest::DocumentView { request, .. } => request.viewport.width,
+            other => panic!("expected view request, got {other:?}"),
+        };
+        event_loop.handle_response(request_id(1), None, outline_response());
+        event_loop.handle_response(request_id(2), None, backlinks_response());
+        event_loop.handle_response(request_id(3), None, metadata_response("docs/a.md"));
+        event_loop.handle_response(
+            request_id(4),
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::success(view(
+                "docs/a.md",
+                0,
+                view_width,
+                10,
+            )))),
+        );
+        assert_eq!(event_loop.state.context.outline.nodes.len(), 1);
+        assert_eq!(event_loop.state.context.backlinks.backlinks.len(), 1);
+        assert_eq!(
+            event_loop
+                .state
+                .context
+                .metadata
+                .frontmatter
+                .as_ref()
+                .unwrap()["owner"],
+            Value::String("team".to_owned())
+        );
+        assert!(event_loop.state.document.as_ref().unwrap().view.is_some());
+        event_loop.render().unwrap();
+        let outline_text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(outline_text.contains("Intro"));
+        event_loop.state.context_tab = ContextTab::Backlinks;
+        event_loop.render().unwrap();
+        let backlinks_text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(backlinks_text.contains("docs/src.md:4"));
+        event_loop.state.context_tab = ContextTab::Metadata;
+        event_loop.render().unwrap();
+        let metadata_text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(metadata_text.contains("owner:"));
+
+        event_loop.state.focus = PaneId::Context;
+        event_loop.state.context_tab = ContextTab::Outline;
+        event_loop.state.context.outline.selected = 0;
+        let before = event_loop.backend.sent.len();
+        let _ = event_loop.dispatch_action(Action::OpenSelected).unwrap();
+        assert_eq!(event_loop.backend.sent.len(), before + 1);
+        match event_loop.backend.sent.last().unwrap() {
+            UiRequest::DocumentView { request, .. } => {
+                assert_eq!(request.version, Some(version(1)));
+                assert_eq!(request.source_span, Some(source_span(1, 1, 6)));
+            }
+            other => panic!("expected outline jump view, got {other:?}"),
+        }
+        assert!(event_loop.state.navigation.can_go_back());
+
+        event_loop.state.context_tab = ContextTab::Backlinks;
+        event_loop.state.context.backlinks.selected = 0;
+        let before = event_loop.backend.sent.len();
+        let _ = event_loop.dispatch_action(Action::OpenSelected).unwrap();
+        assert_eq!(event_loop.backend.sent.len(), before + 1);
+        match event_loop.backend.sent.last().unwrap() {
+            UiRequest::Subscribe { scopes, .. } => {
+                assert_eq!(
+                    scopes,
+                    &[EventScope::Document("docs/src.md".parse().unwrap())]
+                );
+            }
+            other => panic!("expected document subscription, got {other:?}"),
+        }
+        let subscribe_index = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_index),
+            None,
+            subscribed(
+                EventScope::Document("docs/src.md".parse().unwrap()),
+                "s-doc",
+            ),
+        );
+        let view_request = event_loop
+            .backend
+            .sent
+            .iter()
+            .rev()
+            .find_map(|request| match request {
+                UiRequest::DocumentView { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("a view request after the document subscription");
+        assert_eq!(view_request.path.as_str(), "docs/src.md");
+        assert_eq!(view_request.source_span, Some(source_span(4, 2, 8)));
+    }
+
+    #[test]
+    fn document_changed_refreshes_current_view_and_context_without_listing() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        event_loop
+            .state
+            .open_document(path.clone(), ViewGeneration(0));
+        let _ = event_loop.start_document_queries(&path);
+        let before = event_loop.backend.sent.len();
+        let _ = event_loop.handle_event(BackendEvent::DocumentChanged(DocumentChangedEvent {
+            path: path.clone(),
+            version: Some(version(2)),
+            state: DocumentState::Present,
+            reason: DocumentChangedReason::Modified,
+            history_state: HistoryState::Lagged,
+            changed_at: timestamp("2026-01-02T03:04:05.006Z"),
+        }));
+        let added = &event_loop.backend.sent[before..];
+        assert!(
+            !added
+                .iter()
+                .any(|request| matches!(request, UiRequest::DocumentList { .. }))
+        );
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::DocumentOutline { .. }))
+        );
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::DocumentBacklinks { .. }))
+        );
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::DocumentMetadata { .. }))
+        );
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::DocumentView { .. }))
+        );
+        assert!(!event_loop.state.toasts.is_empty());
+    }
+
+    #[test]
+    fn switching_documents_unsubscribes_the_old_scope() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let old: DocumentPath = "docs/a.md".parse().unwrap();
+        let id = SubscriptionId::new("s-old").unwrap();
+        event_loop.document_subscription = Some((old.clone(), id.clone()));
+        event_loop.state.subscriptions.push(id.clone());
+        event_loop.state.open_document(old, ViewGeneration(0));
+        let _ = event_loop.open_path("docs/b.md".parse().unwrap(), true);
+        assert!(matches!(
+            event_loop.backend.sent.first(),
+            Some(UiRequest::Unsubscribe { subscription_id }) if *subscription_id == id
+        ));
+        assert!(matches!(
+            event_loop.backend.sent.get(1),
+            Some(UiRequest::Subscribe { scopes, .. })
+                if scopes == &[EventScope::Document("docs/b.md".parse().unwrap())]
+        ));
+        assert!(!event_loop.state.subscriptions.contains(&id));
+    }
+
+    #[test]
+    fn limit_exceeded_retries_with_a_smaller_view_height() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        event_loop
+            .state
+            .open_document(path.clone(), ViewGeneration(0));
+        let _ = event_loop.start_document_queries(&path);
+        let original_height = match &event_loop.backend.sent[3] {
+            UiRequest::DocumentView { request, .. } => request.viewport.height,
+            other => panic!("expected view request, got {other:?}"),
+        };
+        let error = ErrorInfo {
+            code: mdctrl_protocol::base::error::LIMIT_EXCEEDED,
+            message: "too many view lines".to_owned(),
+            retryable: false,
+            details: None,
+            hint: None,
+        };
+        event_loop.handle_response(
+            request_id(4),
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::failure(error))),
+        );
+        assert_eq!(event_loop.backend.sent.len(), 5);
+        match event_loop.backend.sent.last().unwrap() {
+            UiRequest::DocumentView { request, .. } => {
+                assert_eq!(request.viewport.height, (original_height / 2).max(1));
+            }
+            other => panic!("expected a retried view request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scrolling_back_uses_the_view_cache_without_a_request() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        event_loop
+            .state
+            .open_document(path.clone(), ViewGeneration(0));
+        let _ = event_loop.start_document_queries(&path);
+        let (width, height) = match &event_loop.backend.sent[3] {
+            UiRequest::DocumentView { request, .. } => {
+                (request.viewport.width, request.viewport.height)
+            }
+            other => panic!("expected view request, got {other:?}"),
+        };
+        event_loop.handle_response(
+            request_id(4),
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::success(view(
+                "docs/a.md",
+                0,
+                width,
+                height,
+            )))),
+        );
+        event_loop.state.focus = PaneId::Document;
+        let before = event_loop.backend.sent.len();
+        let _ = event_loop
+            .dispatch_action(Action::MoveSelection { delta: 1 })
+            .unwrap();
+        assert_eq!(event_loop.backend.sent.len(), before + 1);
+        match event_loop.backend.sent.last().unwrap() {
+            UiRequest::DocumentView { request, .. } => {
+                assert_eq!(request.viewport.start_line, 1);
+                assert_eq!(request.version, Some(version(1)));
+            }
+            other => panic!("expected exact scroll request, got {other:?}"),
+        }
+        let scroll_request = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(scroll_request),
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::success(view(
+                "docs/a.md",
+                1,
+                width,
+                height,
+            )))),
+        );
+        let after_scroll = event_loop.backend.sent.len();
+        let _ = event_loop
+            .dispatch_action(Action::MoveSelection { delta: -1 })
+            .unwrap();
+        assert_eq!(event_loop.backend.sent.len(), after_scroll);
+        assert_eq!(
+            event_loop
+                .state
+                .document
+                .as_ref()
+                .and_then(|document| document.view.as_ref())
+                .unwrap()
+                .viewport
+                .start_line,
+            0
+        );
+    }
+
+    #[test]
+    fn outline_version_mismatch_refetches_and_relocates_the_anchor() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        event_loop
+            .state
+            .open_document(path.clone(), ViewGeneration(0));
+        let _ = event_loop.start_document_queries(&path);
+        event_loop.handle_response(request_id(1), None, outline_response());
+        event_loop.state.focus = PaneId::Context;
+        event_loop.state.context_tab = ContextTab::Outline;
+        let _ = event_loop.dispatch_action(Action::OpenSelected).unwrap();
+        let first_jump = event_loop.backend.sent.len();
+        let version_mismatch = ErrorInfo {
+            code: document::errors::VERSION_MISMATCH,
+            message: "version mismatch".to_owned(),
+            retryable: false,
+            details: None,
+            hint: None,
+        };
+        event_loop.handle_response(
+            request_id(first_jump),
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::failure(version_mismatch))),
+        );
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::DocumentOutline { path: pending }) if pending == &path
+        ));
+        let outline_request = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(outline_request),
+            None,
+            UiResponse::DocumentOutline(BackendReply::from(Reply::success(DocumentOutline {
+                version: version(2),
+                nodes: vec![OutlineNode {
+                    level: 1,
+                    title: "Intro".to_owned(),
+                    anchor: AnchorId::new("intro").unwrap(),
+                    block_id: None,
+                    source_span: source_span(1, 1, 6),
+                }],
+            }))),
+        );
+        match event_loop.backend.sent.last().unwrap() {
+            UiRequest::DocumentView { request, .. } => {
+                assert_eq!(request.version, Some(version(2)));
+                assert_eq!(request.source_span, Some(source_span(1, 1, 6)));
+            }
+            other => panic!("expected relocated view request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tree_and_context_text_is_display_safe() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.start_tree_load();
+        let reply = list_reply(
+            vec![summary("docs/a.md", Some("bad\u{1b}[31m"), 1)],
+            false,
+            true,
+            timestamp("2026-01-02T03:04:05.006Z"),
+        );
+        event_loop.handle_response(request_id(1), None, document_list_response(reply));
+        event_loop.state.focus = PaneId::FileTree;
+        let _ = event_loop.dispatch_action(Action::ExpandSelected).unwrap();
+        let _ = event_loop
+            .dispatch_action(Action::MoveSelection { delta: 1 })
+            .unwrap();
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("\u{FFFD}"));
+        assert!(!text.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn search_debounces_discards_stale_and_opens_at_first_highlight() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/original.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('中')))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('文')))
+            .unwrap();
+        assert!(event_loop.backend.sent.is_empty());
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        assert_eq!(event_loop.backend.sent.len(), 1);
+        match &event_loop.backend.sent[0] {
+            UiRequest::SearchQuery { request } => {
+                assert_eq!(request.query, "中文");
+                assert_eq!(request.path, None);
+                assert_eq!(request.page.offset, 0);
+                assert_eq!(request.page.limit, SEARCH_PAGE_SIZE);
+            }
+            other => panic!("expected a search query, got {other:?}"),
+        }
+
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('x')))
+            .unwrap();
+        assert_eq!(event_loop.backend.cancelled, vec![request_id(1)]);
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/stale.md",
+                    None,
+                    "stale",
+                    1,
+                    vec![source_span(1, 1, 2)],
+                )],
+                false,
+                1,
+            ),
+        );
+        assert!(event_loop.state.search.as_ref().unwrap().hits.is_empty());
+
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        match &event_loop.backend.sent[1] {
+            UiRequest::SearchQuery { request } => assert_eq!(request.query, "中文x"),
+            other => panic!("expected a second search query, got {other:?}"),
+        }
+        let highlighted = source_span(6, 2, 5);
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/hit.md",
+                    Some("Hit\u{1b}"),
+                    "safe\u{1b}[31m",
+                    5,
+                    vec![highlighted, source_span(5, 1, 2)],
+                )],
+                true,
+                7,
+            ),
+        );
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert_eq!(session.hits.len(), 1);
+        assert_eq!(session.index_version, Some(IndexVersion(7)));
+        assert_eq!(
+            session.selected_hit().unwrap().jump_span(),
+            Some(highlighted)
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("index v7"));
+        assert!(text.contains("truncated"));
+        assert!(text.contains("safe\u{FFFD}"));
+        assert!(!text.contains('\u{1b}'));
+
+        event_loop.dispatch_action(Action::SearchConfirm).unwrap();
+        assert_eq!(event_loop.state.mode, InputMode::Normal);
+        assert_eq!(
+            event_loop.state.path.as_ref().unwrap().as_ref(),
+            "docs/hit.md"
+        );
+        assert!(event_loop.state.search.is_some());
+        assert!(event_loop.state.navigation.can_go_back());
+        let target: DocumentPath = "docs/hit.md".parse().unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::Subscribe { scopes, .. })
+                if scopes == &[EventScope::Document(target.clone())]
+        ));
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Document(target), "s-doc"),
+        );
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                assert_eq!(request.source_span, Some(highlighted));
+                assert_eq!(request.viewport.start_line, 0);
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_find_opens_start_and_unavailable_retries_after_index_ready() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FileName))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('f')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        match &event_loop.backend.sent[0] {
+            UiRequest::SearchFind { request } => {
+                assert_eq!(request.pattern, "f");
+                assert_eq!(request.page.offset, 0);
+            }
+            other => panic!("expected a find request, got {other:?}"),
+        }
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::SearchFind(BackendReply::from(Reply::success(SearchFindReply {
+                hits: vec![FindHit {
+                    path: "docs/f.md".parse().unwrap(),
+                    title: Some("F".to_owned()),
+                    score: None,
+                }],
+                page: PageInfo {
+                    truncated: false,
+                    total: Some(1),
+                },
+                index_version: IndexVersion(2),
+            }))),
+        );
+        event_loop.dispatch_action(Action::SearchConfirm).unwrap();
+        let target: DocumentPath = "docs/f.md".parse().unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Document(target), "s-find"),
+        );
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                assert_eq!(request.source_span, None);
+                assert_eq!(request.viewport.start_line, 0);
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        }
+
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/keep.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::SearchQuery(BackendReply::from(Reply::failure(error(
+                index::errors::UNAVAILABLE,
+                "no usable index",
+            )))),
+        );
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert!(session.retry_on_index);
+        assert!(session.hits.is_empty());
+        assert_eq!(
+            event_loop.state.path.as_ref().unwrap().as_ref(),
+            "docs/keep.md"
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("Index unavailable"));
+        assert!(!text.contains("No results"));
+
+        event_loop.send_index_status();
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::IndexStatus)
+        ));
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            index_status_response(index_status(IndexState::Ready, None, 2, 3)),
+        );
+        assert_eq!(event_loop.backend.sent.len(), 3);
+        match &event_loop.backend.sent[2] {
+            UiRequest::SearchQuery { request } => assert_eq!(request.query, "q"),
+            other => panic!("expected a retried query, got {other:?}"),
+        }
+        event_loop.handle_response(
+            request_id(3),
+            None,
+            search_query_response(
+                vec![search_hit("docs/retry.md", None, "retry", 2, vec![])],
+                false,
+                2,
+            ),
+        );
+        assert!(!event_loop.state.search.as_ref().unwrap().retry_on_index);
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        event_loop.dispatch_action(Action::SearchConfirm).unwrap();
+        let target: DocumentPath = "docs/retry.md".parse().unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Document(target), "s-retry"),
+        );
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                assert_eq!(request.source_span, None);
+                assert_eq!(request.viewport.start_line, 0);
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_pinyin_warning_keeps_results_and_pagination_uses_offsets() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/keep.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('中')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        let warning = Warning {
+            code: index::warnings::PINYIN_UNSUPPORTED,
+            message: "pinyin unsupported".to_owned(),
+            details: None,
+        };
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::SearchQuery(BackendReply::from(
+                Reply::success(SearchQueryReply {
+                    hits: vec![
+                        search_hit("docs/a.md", None, "一", 1, vec![source_span(1, 1, 2)]),
+                        search_hit("docs/b.md", None, "二", 2, vec![source_span(2, 1, 2)]),
+                    ],
+                    page: PageInfo {
+                        truncated: true,
+                        total: Some(4),
+                    },
+                    index_version: IndexVersion(3),
+                })
+                .with_warnings(vec![warning]),
+            )),
+        );
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert_eq!(session.hits.len(), 2);
+        assert!(session.error.is_none());
+        assert!(
+            event_loop
+                .state
+                .warnings
+                .iter()
+                .any(|warning| warning.code == index::warnings::PINYIN_UNSUPPORTED)
+        );
+
+        event_loop
+            .dispatch_action(Action::SearchPage { delta: 1 })
+            .unwrap();
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        match &event_loop.backend.sent[1] {
+            UiRequest::SearchQuery { request } => {
+                assert_eq!(request.page.offset, 2);
+                assert_eq!(request.page.limit, SEARCH_PAGE_SIZE);
+            }
+            other => panic!("expected next page request, got {other:?}"),
+        }
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/c.md",
+                    None,
+                    "三",
+                    3,
+                    vec![source_span(3, 1, 2)],
+                )],
+                false,
+                3,
+            ),
+        );
+        event_loop
+            .dispatch_action(Action::SearchPage { delta: -1 })
+            .unwrap();
+        match &event_loop.backend.sent[2] {
+            UiRequest::SearchQuery { request } => assert_eq!(request.page.offset, 0),
+            other => panic!("expected previous page request, got {other:?}"),
+        }
+        event_loop.dispatch_action(Action::SearchCancel).unwrap();
+        assert_eq!(event_loop.state.mode, InputMode::Normal);
+        assert!(event_loop.state.search.is_none());
+        assert_eq!(
+            event_loop.state.path.as_ref().unwrap().as_ref(),
+            "docs/keep.md"
+        );
+        assert!(event_loop.backend.cancelled.contains(&request_id(3)));
+    }
+
+    #[test]
+    fn index_panel_auto_build_has_no_cancel_and_manual_job_runs_to_terminal() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::IndexStatus)
+        ));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            index_status_response(index_status(
+                IndexState::Missing,
+                Some(index_task(IndexTaskKind::Building, "auto-1", 2, 10)),
+                0,
+                0,
+            )),
+        );
+        assert!(event_loop.state.index.cancelable_job().is_none());
+        assert!(event_loop.state.index.manual_jobs.is_empty());
+        assert!(
+            event_loop
+                .state
+                .index
+                .active_task()
+                .is_some_and(|task| task.job_id.as_ref() == "auto-1")
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("State: missing"));
+        assert!(text.contains("building"));
+        assert!(text.contains("auto-1"));
+        assert!(text.contains("2/10"));
+        assert!(!text.to_lowercase().contains("cancel"));
+        event_loop.dispatch_action(Action::IndexCancelJob).unwrap();
+        assert!(
+            !event_loop
+                .backend
+                .sent
+                .iter()
+                .any(|request| matches!(request, UiRequest::JobCancel { .. }))
+        );
+
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        let update_key = match &event_loop.backend.sent[1] {
+            UiRequest::IndexUpdate {
+                paths,
+                idempotency_key,
+            } => {
+                assert!(paths.is_none());
+                assert_eq!(idempotency_key, "tui-update-1");
+                idempotency_key.clone()
+            }
+            other => panic!("expected an index update request, got {other:?}"),
+        };
+        event_loop.handle_response(request_id(2), None, accepted_response("man-1"));
+        let job_id = JobId::new("man-1").unwrap();
+        assert!(event_loop.state.index.manual_jobs.contains_key(&job_id));
+        assert!(event_loop.state.index.cancelable_job().is_some());
+        assert!(!update_key.is_empty());
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::Subscribe { scopes, .. })
+                if scopes == &[EventScope::Job(job_id.clone())]
+        ));
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Job(job_id.clone()), "s-job"),
+        );
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::JobStatus { job_id: queried }) if queried == &job_id
+        ));
+        let status_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(status_id),
+            None,
+            job_info_response(index_task_view("man-1", JobState::Running, 1, 3)),
+        );
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Running
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("cancel manual job man-1"));
+
+        let coverage = event_loop
+            .state
+            .index
+            .status
+            .as_ref()
+            .unwrap()
+            .coverage
+            .clone();
+        let result = IndexJobResult {
+            state: IndexState::Ready,
+            index_version: IndexVersion(5),
+            updated: 2,
+            skipped: 1,
+            errors: 0,
+            coverage,
+        };
+        let mut completed = index_task_view("man-1", JobState::Succeeded, 3, 3);
+        completed.result = Some(mdctrl_protocol::codec::encode_value(&result).unwrap());
+        let before_terminal = event_loop.backend.sent.len();
+        event_loop.handle_event(BackendEvent::Job(JobEvent::Completed(completed)));
+        let added = &event_loop.backend.sent[before_terminal..];
+        assert!(added.iter().any(|request| matches!(
+            request,
+            UiRequest::Unsubscribe { subscription_id }
+                if *subscription_id == SubscriptionId::new("s-job").unwrap()
+        )));
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::IndexStatus))
+        );
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Succeeded
+        );
+        assert!(event_loop.state.index.cancelable_job().is_none());
+        assert!(event_loop.state.index.last_result.is_some());
+        event_loop.handle_event(BackendEvent::Job(JobEvent::Progress(index_task_view(
+            "man-1",
+            JobState::Running,
+            9,
+            10,
+        ))));
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Succeeded
+        );
+        let status_request = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(status_request),
+            None,
+            index_status_response(index_status(IndexState::Ready, None, 5, 10)),
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("State: ready"));
+        assert!(text.contains("Version 5"));
+        assert!(text.contains("Documents 10"));
+        assert!(!text.contains("cancel manual job"));
+    }
+
+    #[test]
+    fn index_resync_queries_manual_jobs_only_and_clears_missing_ones() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            index_status_response(index_status(
+                IndexState::Stale,
+                Some(index_task(IndexTaskKind::Rebuilding, "auto-1", 1, 4)),
+                2,
+                1,
+            )),
+        );
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        event_loop.handle_response(request_id(2), None, accepted_response("man-1"));
+        let job_id = JobId::new("man-1").unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Job(job_id.clone()), "s-resync"),
+        );
+        let status_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(status_id),
+            None,
+            job_info_response(index_task_view("man-1", JobState::Running, 1, 2)),
+        );
+        let before = event_loop.backend.sent.len();
+        event_loop.handle_event(BackendEvent::ResyncRequired {
+            scopes: vec![
+                EventScope::Job(JobId::new("auto-1").unwrap()),
+                EventScope::Job(job_id.clone()),
+            ],
+        });
+        let added = &event_loop.backend.sent[before..];
+        match added.first() {
+            Some(UiRequest::JobStatus { job_id: queried }) => assert_eq!(queried, &job_id),
+            other => panic!("expected a job status request, got {other:?}"),
+        }
+        assert_eq!(
+            added
+                .iter()
+                .filter(|request| matches!(request, UiRequest::JobStatus { .. }))
+                .count(),
+            1
+        );
+        assert!(
+            !added
+                .iter()
+                .any(|request| matches!(request, UiRequest::JobStatus { job_id } if job_id.as_ref() == "auto-1"))
+        );
+        assert!(
+            event_loop
+                .state
+                .index
+                .active_task()
+                .is_some_and(|task| task.job_id.as_ref() == "auto-1")
+        );
+        let resync_status_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(before + 1),
+            None,
+            UiResponse::JobInfo(BackendReply::from(Reply::failure(error(
+                mdctrl_protocol::runtime::errors::JOB_NOT_FOUND,
+                "job unknown",
+            )))),
+        );
+        assert!(!event_loop.state.index.manual_jobs.contains_key(&job_id));
+        assert!(!event_loop.accepted_jobs.contains(&job_id));
+        assert_eq!(event_loop.backend.sent.len(), resync_status_id + 1);
+    }
+
+    #[derive(Default)]
+    struct TimeoutOnceBackend {
+        inner: ScriptedBackend,
+        fail_next: bool,
+        attempted_keys: Vec<String>,
+    }
+
+    impl Backend for TimeoutOnceBackend {
+        fn send(&mut self, request: UiRequest) -> Result<RequestId, BackendError> {
+            match &request {
+                UiRequest::IndexUpdate {
+                    idempotency_key, ..
+                }
+                | UiRequest::IndexRebuild { idempotency_key } => {
+                    self.attempted_keys.push(idempotency_key.clone());
+                }
+                _ => {}
+            }
+            if self.fail_next {
+                self.fail_next = false;
+                return Err(BackendError::Protocol(error(
+                    mdctrl_protocol::runtime::errors::TIMEOUT,
+                    "local wait timed out",
+                )));
+            }
+            self.inner.send(request)
+        }
+
+        fn poll(&mut self, timeout: Duration) -> Result<Option<BackendMessage>, BackendError> {
+            self.inner.poll(timeout)
+        }
+
+        fn cancel(&mut self, id: RequestId) -> Result<(), BackendError> {
+            self.inner.cancel(id)
+        }
+
+        fn close(&mut self) -> Result<(), BackendError> {
+            self.inner.close()
+        }
+    }
+
+    #[test]
+    fn index_local_timeout_retries_once_with_same_key() {
+        let mut backend = TimeoutOnceBackend {
+            fail_next: true,
+            ..TimeoutOnceBackend::default()
+        };
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        assert_eq!(event_loop.backend.attempted_keys.len(), 2);
+        assert_eq!(
+            event_loop.backend.attempted_keys[0],
+            event_loop.backend.attempted_keys[1]
+        );
+        let key = event_loop.backend.attempted_keys[0].clone();
+        assert_eq!(event_loop.backend.inner.sent.len(), 1);
+        match &event_loop.backend.inner.sent[0] {
+            UiRequest::IndexUpdate {
+                idempotency_key, ..
+            } => assert_eq!(idempotency_key, &key),
+            other => panic!("expected an index update, got {other:?}"),
+        }
+        event_loop.handle_response(request_id(1), None, accepted_response("man-1"));
+        assert_eq!(event_loop.state.index.manual_jobs.len(), 1);
+        assert_eq!(event_loop.backend.inner.sent.len(), 2);
+    }
+
+    #[test]
+    fn index_rebuild_confirms_and_failure_keeps_old_results() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit("docs/old.md", None, "old", 1, vec![])],
+                false,
+                1,
+            ),
+        );
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            index_status_response(index_status(IndexState::Ready, None, 1, 1)),
+        );
+        event_loop
+            .dispatch_action(Action::IndexRebuildRequest)
+            .unwrap();
+        assert_eq!(
+            event_loop.state.mode,
+            InputMode::Confirm(ConfirmKind::RebuildIndex)
+        );
+        let before_cancel = event_loop.backend.sent.len();
+        event_loop.dispatch_action(Action::Confirm(false)).unwrap();
+        assert_eq!(event_loop.backend.sent.len(), before_cancel);
+        assert_eq!(event_loop.state.mode, InputMode::IndexPanel);
+        event_loop
+            .dispatch_action(Action::IndexRebuildRequest)
+            .unwrap();
+        event_loop.dispatch_action(Action::Confirm(true)).unwrap();
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::IndexRebuild { idempotency_key }) => {
+                assert_eq!(idempotency_key, "tui-rebuild-1");
+            }
+            other => panic!("expected a rebuild request, got {other:?}"),
+        }
+        let accepted_id = event_loop.backend.sent.len();
+        event_loop.handle_response(request_id(accepted_id), None, accepted_response("man-r"));
+        let job_id = JobId::new("man-r").unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Job(job_id.clone()), "s-r"),
+        );
+        let before_fail = event_loop.backend.sent.len();
+        event_loop.handle_event(BackendEvent::Job(JobEvent::Failed(index_task_view(
+            "man-r",
+            JobState::Failed,
+            1,
+            2,
+        ))));
+        let added = &event_loop.backend.sent[before_fail..];
+        assert!(
+            !added
+                .iter()
+                .any(|request| matches!(request, UiRequest::SearchQuery { .. }))
+        );
+        assert!(
+            added
+                .iter()
+                .any(|request| matches!(request, UiRequest::IndexStatus))
+        );
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        assert_eq!(
+            event_loop
+                .state
+                .index
+                .manual_jobs
+                .get(&job_id)
+                .unwrap()
+                .state,
+            JobState::Failed
+        );
+        assert!(event_loop.state.index.last_result.is_none());
+        event_loop.handle_event(BackendEvent::IndexFailed(
+            mdctrl_protocol::domain::index::IndexFailedEvent {
+                job_id: Some(job_id),
+                error: error(index::errors::FAILED, "rebuild failed"),
+            },
+        ));
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        assert!(
+            event_loop
+                .state
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("index.failed"))
+        );
+    }
+
+    #[test]
+    fn index_busy_reports_existing_task_and_has_no_cancel_entry() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::OpenIndexPanel).unwrap();
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            index_status_response(index_status(
+                IndexState::Missing,
+                Some(index_task(IndexTaskKind::Building, "auto-1", 1, 5)),
+                0,
+                0,
+            )),
+        );
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        event_loop.handle_response(
+            request_id(2),
+            None,
+            UiResponse::JobAccepted(BackendReply::from(Reply::failure(error(
+                index::errors::BUSY,
+                "another task is running",
+            )))),
+        );
+        assert!(event_loop.state.index.manual_jobs.is_empty());
+        assert_eq!(
+            event_loop.state.index.error.as_ref().unwrap().code,
+            index::errors::BUSY
+        );
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::IndexStatus)
+        ));
+        event_loop.handle_response(
+            request_id(3),
+            None,
+            index_status_response(index_status(
+                IndexState::Stale,
+                Some(index_task(IndexTaskKind::Updating, "auto-9", 3, 4)),
+                1,
+                2,
+            )),
+        );
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("updating"));
+        assert!(text.contains("auto-9"));
+        assert!(!text.to_lowercase().contains("cancel"));
+        event_loop.dispatch_action(Action::IndexCancelJob).unwrap();
+        assert!(
+            !event_loop
+                .backend
+                .sent
+                .iter()
+                .any(|request| matches!(request, UiRequest::JobCancel { .. }))
+        );
+    }
+
+    #[test]
+    fn index_updated_discards_old_search_results_and_requeries() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit("docs/a.md", None, "old", 1, vec![])],
+                false,
+                1,
+            ),
+        );
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+        let coverage = event_loop.state.index.status.as_ref().map_or_else(
+            || IndexCoverage {
+                complete: true,
+                failed_regions: Vec::new(),
+                updated_at: timestamp("2026-01-02T03:04:05.006Z"),
+            },
+            |status| status.coverage.clone(),
+        );
+        event_loop.handle_event(BackendEvent::IndexUpdated(IndexUpdatedEvent {
+            index_version: IndexVersion(2),
+            state: IndexState::Ready,
+            coverage,
+            updated_at: timestamp("2026-01-02T03:04:05.006Z"),
+        }));
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert!(session.hits.is_empty());
+        assert!(session.index_version.is_none());
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::SearchQuery { request }) => {
+                assert_eq!(request.query, "q");
+                assert_eq!(request.page.offset, 0);
+            }
+            other => panic!("expected a requery after index.updated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_snippet_segments_map_source_columns_and_line_breaks() {
+        let snippet = crate::state::search::SearchSnippetView {
+            text: "ab\ncd".to_owned(),
+            source_span: source_span(2, 1, 4),
+            highlights: vec![source_span(2, 2, 3), source_span(3, 1, 2)],
+        };
+        let segments = snippet_segments(&snippet);
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "a" && !*highlighted)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "b" && *highlighted)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "c" && *highlighted)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(text, highlighted)| text == "d" && !*highlighted)
+        );
+        assert!(source_position_in_span(2, 2, source_span(2, 2, 3)));
+        assert!(!source_position_in_span(2, 3, source_span(2, 2, 3)));
+    }
+
+    #[test]
+    fn index_request_in_progress_retries_same_key_after_delay() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.dispatch_action(Action::IndexUpdate).unwrap();
+        let key = match &event_loop.backend.sent[0] {
+            UiRequest::IndexUpdate {
+                idempotency_key, ..
+            } => idempotency_key.clone(),
+            other => panic!("expected an index update, got {other:?}"),
+        };
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::JobAccepted(BackendReply::from(Reply::failure(error(
+                mdctrl_protocol::runtime::errors::REQUEST_IN_PROGRESS,
+                "request still running",
+            )))),
+        );
+        assert!(event_loop.index_retry.is_some());
+        assert!(event_loop.state.index.manual_jobs.is_empty());
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(1_100));
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        match &event_loop.backend.sent[1] {
+            UiRequest::IndexUpdate {
+                idempotency_key, ..
+            } => assert_eq!(idempotency_key, &key),
+            other => panic!("expected a retried index update, got {other:?}"),
+        }
+        event_loop.handle_response(request_id(2), None, accepted_response("man-2"));
+        assert_eq!(event_loop.state.index.manual_jobs.len(), 1);
     }
 }

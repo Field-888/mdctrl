@@ -3,10 +3,15 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod cli;
 mod client;
+mod commands;
 mod error;
+mod output;
+mod path;
 mod signal;
 mod tui_backend;
+mod wait;
 
 pub use signal::install_signals;
 
@@ -16,6 +21,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+
+use cli::{Command, GlobalOptions};
+use error::CliFailure;
+use output::CliEnvelope;
 
 /// Everything a command may use from its process. Tests pass their own values.
 pub struct CliIo {
@@ -41,33 +50,134 @@ pub struct CliEnv {
 }
 
 /// Runs the command line. `args` does not include the program name.
-///
-/// Workspace commands are not available yet and are reported as unknown arguments. Clients tasks 4
-/// and 8 add them.
 pub fn run(args: impl IntoIterator<Item = OsString>, io: &mut CliIo) -> ExitCode {
-    let argument = args.into_iter().next();
-    let (written, code) = match argument.as_ref().map(|argument| argument.to_str()) {
-        Some(Some("--version" | "-V")) => (print_version(&mut io.out), ExitCode::SUCCESS),
-        Some(Some("--help" | "-h")) | None => (print_help(&mut io.out), ExitCode::SUCCESS),
-        Some(_) => {
-            let argument = argument.unwrap_or_default();
-            let written = writeln!(io.err, "unknown argument: {}", argument.display())
-                .and_then(|()| print_help(&mut io.out));
-            (written, ExitCode::FAILURE)
+    let parsed = match cli::parse(args) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let failure = CliFailure::Usage(error);
+            if let Some(usage) = failure.as_usage() {
+                let _ = output::error::write_usage(&mut *io.err, usage);
+                let _ = io.err.flush();
+            }
+            return ExitCode::from(failure.exit_code());
         }
     };
-    match written.and_then(|()| io.out.flush()) {
-        // The reader closed the pipe. That is not a failure of the command.
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => ExitCode::FAILURE,
-        _ => code,
+    let command_name = parsed.command.name();
+    let json_mode = parsed.global.json;
+    let quiet = parsed.global.quiet;
+    let result = execute_command(parsed.command, parsed.global, io)
+        .and_then(|()| io.out.flush().map_err(CliFailure::Io));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(CliFailure::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+            ExitCode::SUCCESS
+        }
+        Err(failure) => {
+            write_failure(&failure, command_name, json_mode, quiet, io);
+            ExitCode::from(failure.exit_code())
+        }
     }
 }
 
-fn print_version(out: &mut dyn Write) -> io::Result<()> {
-    writeln!(out, "mdctrl {}", env!("CARGO_PKG_VERSION"))
+fn execute_command(
+    command: Command,
+    global: GlobalOptions,
+    io: &mut CliIo,
+) -> Result<(), CliFailure> {
+    if global.verbose {
+        let _ = writeln!(
+            io.err,
+            "verbose: json={} no_color={} quiet={} workspace_explicit={}",
+            global.json,
+            global.no_color,
+            global.quiet,
+            global.workspace.is_some()
+        );
+    }
+    match command {
+        Command::Help(name) => write!(io.out, "{}", cli::help_text(name)).map_err(CliFailure::Io),
+        Command::Version => {
+            writeln!(io.out, "mdctrl {}", env!("CARGO_PKG_VERSION")).map_err(CliFailure::Io)
+        }
+        Command::Init => commands::init::run(&global, io),
+        Command::Status => commands::status::run(&global, io),
+        Command::Open(args) => commands::open::run(&global, io, &args),
+        Command::Search(args) => commands::search::run(&global, io, &args),
+        Command::Find(args) => commands::find::run(&global, io, &args),
+    }
 }
 
-fn print_help(out: &mut dyn Write) -> io::Result<()> {
-    print_version(out)?;
-    writeln!(out, "Usage: mdctrl [--version] [--help]")
+fn write_failure(
+    failure: &CliFailure,
+    command_name: Option<&'static str>,
+    json_mode: bool,
+    quiet: bool,
+    io: &mut CliIo,
+) {
+    if let Some(usage) = failure.as_usage() {
+        let _ = output::error::write_usage(&mut *io.err, usage);
+        let _ = io.err.flush();
+        return;
+    }
+    if json_mode {
+        if let (Some(command), Some(error)) = (command_name, failure.error_info()) {
+            let envelope = CliEnvelope::<serde_json::Value>::failure(
+                command,
+                error,
+                failure.warnings().to_vec(),
+            );
+            let _ = output::write_envelope(&mut *io.out, &envelope);
+            let _ = io.out.flush();
+        }
+    } else {
+        let _ = output::error::write_failure(&mut *io.err, failure, quiet);
+        let _ = io.err.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Buffer(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Buffer {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.borrow().clone()).unwrap()
+        }
+    }
+
+    #[test]
+    fn post_handshake_usage_errors_use_stderr_even_in_json_mode() {
+        let (out, err) = (Buffer::default(), Buffer::default());
+        let mut io = CliIo {
+            out: Box::new(out.clone()),
+            err: Box::new(err.clone()),
+            cwd: PathBuf::from("."),
+            env: CliEnv::default(),
+            interrupt: Arc::new(AtomicBool::new(false)),
+        };
+        let failure = CliFailure::Usage(cli::UsageError::new(
+            "--limit 51 exceeds the server limit of 50",
+        ));
+        write_failure(&failure, Some("search"), true, false, &mut io);
+        assert!(out.text().is_empty());
+        let stderr = err.text();
+        assert!(stderr.starts_with("error: --limit 51 exceeds"));
+        assert!(stderr.contains("Run 'mdctrl --help' for usage."));
+    }
 }
