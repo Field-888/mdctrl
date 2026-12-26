@@ -1136,6 +1136,18 @@ fn container_code_blocks_strip_source_markers_in_layout() {
 }
 
 #[test]
+fn text_after_an_unclosed_fence_is_shown_once() {
+    let texts = |source| -> Vec<String> {
+        let layout = layout_text(source, 40);
+        layout.lines.iter().map(line_text).collect()
+    };
+    assert_eq!(texts("> ```\n> 代码\n\n后文\n"), ["> 代码", "", "后文"]);
+    assert_eq!(texts("- ```\n  代码\n- 后文\n"), ["- 代码", "- 后文"]);
+    let diagram = texts("> ```mermaid\n> graph\n\n后文\n").concat();
+    assert_eq!(diagram.matches("后文").count(), 1, "{diagram}");
+}
+
+#[test]
 fn k04_shared_corpus_covers_all_widths_and_generated_decorations() {
     let source = "a&amp;b\t中文 x\\.y&#x4e2d;z `a\nb` x\u{1b}\u{301}y e&#x301;\n\n- item\n\n| a | b |\n|---|---|\n| c | d |\n";
     let model = build_model(source);

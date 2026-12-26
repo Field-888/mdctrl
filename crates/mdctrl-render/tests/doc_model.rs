@@ -801,7 +801,7 @@ fn cache_keys_and_shareability_follow_the_contract() {
     ] {
         assert_ne!(other, key("a", "0", 1, 80));
     }
-    assert_eq!(PARSER_VERSION, ParserVersion("1"));
+    assert_eq!(PARSER_VERSION, ParserVersion("2"));
 
     fn assert_shareable<T: Send + Sync>() {}
     assert_shareable::<DocModel>();

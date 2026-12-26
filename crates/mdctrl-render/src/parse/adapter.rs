@@ -599,10 +599,51 @@ fn code_block_layout(
         let content = span_opt(content_start, content_end)?;
         Some((node_span, content, info))
     } else {
-        let extended = span_opt(node_span.start() as usize, lines.len)?;
-        let content = span_opt(content_start, lines.len)?;
+        // An unclosed block ends with its innermost container. `comrak` keeps one line of text for
+        // each line of the block, but may report the end of the block too early.
+        let content_lines = text_line_count(&block.literal);
+        if content_lines == 0 {
+            let content = span_opt(node_span.end() as usize, node_span.end() as usize)?;
+            return Some((node_span, content, info));
+        }
+        let last_line = first_line
+            .checked_add(content_lines)
+            .filter(|index| *index < lines.line_count())?;
+        let content_end = lines.terminator_end(last_line);
+        let extended = span_opt(node_span.start() as usize, content_end)?;
+        let content = span_opt(content_start, content_end)?;
         Some((extended, content, info))
     }
+}
+
+/// Number of lines in `text`. The last line may lack its line ending.
+fn text_line_count(text: &str) -> usize {
+    let lines = LineIndex::new(text);
+    let ends_with_line_ending = lines.starts.last() == Some(&lines.len);
+    lines.line_count() - usize::from(ends_with_line_ending)
+}
+
+/// Extends the ranges of containers that end before their last child does.
+///
+/// Children always follow their parent in `nodes`.
+fn cover_children(nodes: &mut [AstNode]) -> Result<(), ParseError> {
+    for id in (0..nodes.len()).rev() {
+        let node = &nodes[id];
+        let end = node
+            .children
+            .iter()
+            .map(|child| nodes[*child as usize].span.end())
+            .fold(node.span.end(), u32::max);
+        if end > node.span.end() {
+            let start = node.span.start() as usize;
+            nodes[id].span = span(
+                start,
+                end as usize,
+                "container does not fit into a byte span",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn ends_with_fence(line: &[u8], fence_char: u8, fence_length: usize) -> bool {
@@ -773,6 +814,7 @@ struct Converter<'a> {
     nodes: Vec<AstNode>,
     diagnostics: Vec<ParseDiagnostic>,
     warned_depth: bool,
+    has_unclosed_code: bool,
     footnote_labels: Vec<ByteSpan>,
     text_spans: Vec<ByteSpan>,
     footnote_text_spans: Vec<ByteSpan>,
@@ -793,6 +835,7 @@ impl<'a> Converter<'a> {
             nodes: Vec::new(),
             diagnostics: Vec::new(),
             warned_depth: false,
+            has_unclosed_code: false,
             footnote_labels: Vec::new(),
             text_spans: Vec::new(),
             footnote_text_spans: Vec::new(),
@@ -918,6 +961,9 @@ impl<'a> Converter<'a> {
                 self.footnote_text_spans.push(node_span);
             }
         }
+        if self.has_unclosed_code {
+            cover_children(&mut self.nodes)?;
+        }
         Ok(Ast {
             nodes: std::mem::take(&mut self.nodes),
             root: 0,
@@ -984,6 +1030,7 @@ impl<'a> Converter<'a> {
                 else {
                     return Ok(self.fallback(base_span, Some(ParseIssue::UnsupportedSyntax)));
                 };
+                self.has_unclosed_code |= block.fenced && !block.closed;
                 let mut info = info;
                 if let Some(info_span) = info {
                     let info_text = self.raw(info_span);
