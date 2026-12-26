@@ -15,9 +15,10 @@ use mdctrl_protocol::{PageRequest, Reply, SourcePosition, SourceSpan, Value, Vie
 
 use super::index_tests::{DATABASE, Fault, Pause, damage_positions, indexed, status, workspace};
 use super::session_tests::export_corpus;
+use super::view_tests::{request as view_request, viewport};
 use super::workspace_tests::{Fixture, path, result, value};
 use crate::index::IndexStep;
-use crate::index::testing::Reference;
+use crate::index::testing::{Lines, Reference};
 use crate::util::testing::TempDir;
 use crate::workspace::Host;
 
@@ -305,14 +306,14 @@ fn view(fixture: &mut Fixture, name: &str, target: Option<SourceSpan>) -> View {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum Verdict {
+pub(super) enum Verdict {
     Match,
     Mismatch,
     Unknown,
 }
 
 /// Compares a view with a snippet, as far as these tests need the rules of the client.
-fn compare(view: &View, snippet: &SearchSnippet) -> Verdict {
+pub(super) fn compare(view: &View, snippet: &SearchSnippet) -> Verdict {
     let original = |range: SourceSpan| -> String {
         let start = snippet.source_span.start();
         assert_eq!(start.line(), snippet.source_span.end().line());
@@ -330,7 +331,8 @@ fn compare(view: &View, snippet: &SearchSnippet) -> Verdict {
     };
     let mut is_complete = true;
     for highlight in &snippet.highlights {
-        let mut covered = 0;
+        // A stacked table shows its header once for every row.
+        let mut covered = BTreeSet::new();
         for span in view.lines.iter().flat_map(|line| &line.spans) {
             let Some(source) = span.source_span else {
                 continue;
@@ -352,9 +354,10 @@ fn compare(view: &View, snippet: &SearchSnippet) -> Verdict {
             if !is_equal {
                 return Verdict::Mismatch;
             }
-            covered += end.column() - start.column();
+            covered.extend(start.column()..end.column());
         }
-        is_complete &= covered == highlight.end().column() - highlight.start().column();
+        let columns = highlight.start().column()..highlight.end().column();
+        is_complete &= covered.len() == columns.len();
     }
     if is_complete {
         Verdict::Match
@@ -555,5 +558,91 @@ fn the_fixed_queries_find_every_document() {
     let target = snippet.highlights[0];
     let view = view(&mut fixture, "docs/devPlan.md", Some(target));
     assert_eq!(compare(&view, snippet), Verdict::Match);
+    fixture.stop();
+}
+
+/// The fifth step of the plan to validate searches: every hit of every query shows its words in the
+/// source, and a terminal that opens it shows the same words.
+#[test]
+#[ignore = "needs a clone that has the commit ef59ab8"]
+fn every_hit_leads_to_its_words() {
+    std::thread::scope(|scope| {
+        for width in [120, 80, 60, 40] {
+            scope.spawn(move || open_every_hit(width));
+        }
+    });
+}
+
+fn open_every_hit(width: u32) {
+    let directory: TempDir = workspace(&[("a.md", ""), ("b.md", "")]);
+    export_corpus(directory.path());
+    let mut fixture = indexed(directory);
+    let sources = sources(&mut fixture);
+    let normal = |text: &str| -> String {
+        let characters = text.chars().filter(|found| !found.is_whitespace());
+        characters.map(|found| found.to_ascii_lowercase()).collect()
+    };
+    let (mut hits, mut in_blocks, mut cut) = (0, 0, Vec::new());
+    let mut plain = Vec::new();
+    for query in QUERIES.iter().copied().flatten() {
+        let words: Vec<_> = query.split(' ').map(normal).collect();
+        for hit in search(&mut fixture, query).hits {
+            let name = hit.path.as_str();
+            let case = format!("{query}: {name} at {width}");
+            let source = sources.iter().find(|(path, _)| path == name);
+            let source = Lines::new(&source.unwrap().1);
+            let snippet = &hit.snippet;
+            assert_eq!(snippet.text, source.cut(snippet.source_span), "{case}");
+            hits += 1;
+            let Some(first) = snippet.highlights.first().copied() else {
+                // Only the path has the words.
+                assert!(
+                    words.iter().all(|word| normal(name).contains(word)),
+                    "{case}"
+                );
+                plain.push(case);
+                continue;
+            };
+            // A word whose parts are formatted differently has one mark for each of them.
+            let marks = snippet.highlights.iter();
+            let marked: String = marks.map(|mark| normal(&source.cut(*mark))).collect();
+            let is_found = words.iter().any(|word| marked.contains(word));
+            assert!(is_found, "{case} marks {marked}");
+
+            let mut target = view_request(name, viewport(0, 24, width));
+            target.source_span = Some(first);
+            let reply = fixture.ask::<DocumentViewPrimitive>(target);
+            let view = value::<DocumentViewPrimitive>(&reply);
+            let verdict = compare(&view, snippet);
+            if verdict == Verdict::Match {
+                continue;
+            }
+            assert_eq!(verdict, Verdict::Unknown, "{case}");
+            let first_only = SearchSnippet {
+                highlights: vec![first],
+                ..snippet.clone()
+            };
+            if compare(&view, &first_only) == Verdict::Match {
+                cut.push(case);
+                continue;
+            }
+            // Render gives each text of a diagram the range of the whole diagram, so a client
+            // cannot tell. The words have to be on the screen all the same.
+            let spans = || view.lines.iter().flat_map(|line| &line.spans);
+            let is_in_block = spans().filter_map(|span| span.source_span).any(|range| {
+                let lines = range.start().line()..range.end().line();
+                lines.len() > 1 && lines.contains(&first.start().line())
+            });
+            assert!(is_in_block, "{case}");
+            let shown: String = spans().map(|span| normal(&span.text)).collect();
+            assert!(words.iter().any(|word| shown.contains(word)), "{case}");
+            in_blocks += 1;
+        }
+    }
+    println!(
+        "{width}: {hits} hits, {in_blocks} in diagrams, only the path: {plain:?}, \
+         later marks below the screen: {cut:?}"
+    );
+    assert!(hits > 0);
     fixture.stop();
 }

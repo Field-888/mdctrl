@@ -25,10 +25,10 @@ pub(super) fn model(source: &str) -> Arc<DocModel> {
 }
 
 /// Source that can be cut by lines and characters only, like a client would do it.
-pub(super) struct Lines(Vec<Vec<char>>);
+pub(crate) struct Lines(Vec<Vec<char>>);
 
 impl Lines {
-    pub(super) fn new(source: &str) -> Self {
+    pub(crate) fn new(source: &str) -> Self {
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         Self::stored(&source.replace("\r\n", "\n"))
     }
@@ -39,7 +39,7 @@ impl Lines {
         Self(lines.collect())
     }
 
-    pub(super) fn cut(&self, span: SourceSpan) -> String {
+    pub(crate) fn cut(&self, span: SourceSpan) -> String {
         let index = |number: u32| number as usize - 1;
         let (start, end) = (span.start(), span.end());
         let lines = &self.0[index(start.line())..=index(end.line())];

@@ -134,7 +134,12 @@ fn target_line(layout: &DocLayout, source: &SourceMap, locate: Locate) -> Option
 4. 文档没有任何布局行时返回 `None`，View 为 `start_line = 0`、`total_lines = 0` 和空行列表。
 5. 位置超出当前源码的行列范围时忽略定位，使用请求的 `start_line`。
 
-目标行已经在请求的视口内时保持 `start_line` 不变，避免相邻命中之间跳动。否则把目标行放在视口约三分之一处：`start_line = min(target − height / 3, total_lines − height)`，下限为 0。按第 3 步取到最后一行时，视口停在文档末尾。响应中的 `viewport.start_line` 是实际值。
+目标行已经在请求的视口内时保持 `start_line` 不变，避免相邻命中之间跳动。以下两种情况例外，照常移动视口：
+
+- 区间折行，最后一行落在视口下方，而移动后能看全。client 要看到完整的命中才显示高亮。区间太长、移动后仍看不全时不移动。
+- 目标行是按比例推算的，且落在视口底部三分之一。折行会使推算偏小，文字可能还在更下面。
+
+移动时把目标行放在视口约三分之一处：`start_line = min(target − height / 3, total_lines − height)`，下限为 0。按第 3 步取到最后一行时，视口停在文档末尾。响应中的 `viewport.start_line` 是实际值。
 
 ### 4.3 各类跳转
 

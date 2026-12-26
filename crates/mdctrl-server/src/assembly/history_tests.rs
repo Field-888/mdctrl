@@ -17,10 +17,10 @@ use crate::util::Clock;
 use crate::util::testing::TempDir;
 use crate::workspace::{Host, Reconcile};
 
-const DATABASE: &str = ".mdctrl/history/history.db";
+pub(super) const DATABASE: &str = ".mdctrl/history/history.db";
 
 /// Values of all rows, separated by spaces.
-fn rows(directory: &TempDir, query: &str) -> Vec<String> {
+pub(super) fn rows(directory: &TempDir, query: &str) -> Vec<String> {
     let connection = Connection::open(directory.path().join(DATABASE)).unwrap();
     let mut statement = connection.prepare(query).unwrap();
     let count = statement.column_count();
@@ -40,7 +40,7 @@ fn rows(directory: &TempDir, query: &str) -> Vec<String> {
 }
 
 /// Every recorded change in order.
-fn changes(directory: &TempDir) -> Vec<String> {
+pub(super) fn changes(directory: &TempDir) -> Vec<String> {
     rows(directory, "SELECT path, kind FROM changes ORDER BY seq")
 }
 
@@ -66,24 +66,24 @@ fn restarted_with(directory: TempDir, faults: &Faults) -> Fixture {
 
 /// Error of SQLite at one step of the history.
 #[derive(Clone, Default)]
-struct Faults(Arc<Mutex<Option<(Step, i32)>>>);
+pub(super) struct Faults(Arc<Mutex<Option<(Step, i32)>>>);
 
 impl Faults {
-    fn new(step: Step, code: i32) -> Self {
+    pub(super) fn new(step: Step, code: i32) -> Self {
         let faults = Self::default();
         faults.set(step, code);
         faults
     }
 
-    fn set(&self, step: Step, code: i32) {
+    pub(super) fn set(&self, step: Step, code: i32) {
         *self.0.lock().unwrap() = Some((step, code));
     }
 
-    fn repair(&self) {
+    pub(super) fn repair(&self) {
         *self.0.lock().unwrap() = None;
     }
 
-    fn host(&self) -> Host {
+    pub(super) fn host(&self) -> Host {
         let faults = Arc::clone(&self.0);
         Host {
             history_hook: Arc::new(move |step| match *faults.lock().unwrap() {
@@ -98,7 +98,7 @@ impl Faults {
 }
 
 /// Lets the time of the next attempts come, however often they failed.
-fn wait_and_settle(fixture: &mut Fixture) {
+pub(super) fn wait_and_settle(fixture: &mut Fixture) {
     fixture.clock.advance(Duration::from_secs(30));
     fixture.settle();
 }

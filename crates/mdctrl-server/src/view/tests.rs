@@ -365,6 +365,50 @@ fn the_viewport_moves_only_when_it_has_to() {
     assert_eq!(start(u32::MAX, 80, None), 0);
 }
 
+/// Wrapped lines make the estimate wrong, so the last lines of the screen are not good enough.
+#[test]
+fn a_position_in_a_diagram_with_wrapped_lines_is_on_the_screen() {
+    let long = format!("  a[\"{}\"]\n", "文".repeat(50));
+    let model = model(&format!(
+        "```mermaid\n{}  目标\n  b\n  c\n  d\n```\n",
+        long.repeat(4)
+    ));
+    let layout = layout(&model, 40, &placeholder_metrics(&model)).unwrap();
+    let locate = Some(Locate::Span(span((6, 3), (6, 5))));
+    // The last height nearly reaches the end of the document.
+    for height in [9, 12, 15, layout.total_lines - 4] {
+        let requested = viewport(0, height, 40);
+        let start = start_line(&layout, &model.source_map, requested, locate);
+        let mut shown =
+            (start..layout.total_lines.min(start + height)).map(|line| text_of(&model, 40, line));
+        assert!(shown.any(|line| line.contains("目标")), "{height}");
+        // The same request again changes nothing.
+        let requested = viewport(start, height, 40);
+        let again = start_line(&layout, &model.source_map, requested, locate);
+        assert_eq!(again, start);
+    }
+}
+
+/// Clients highlight a hit only when they see all of it.
+#[test]
+fn a_wrapped_target_is_shown_with_its_last_line() {
+    let model = model(&format!("{}\n", "文".repeat(200)));
+    let layout = layout(&model, 40, &placeholder_metrics(&model)).unwrap();
+    assert_eq!(layout.total_lines, 10);
+    let start = |requested: u32, height: u32, columns: (u32, u32)| {
+        let locate = Some(Locate::Span(span((1, columns.0), (1, columns.1))));
+        let requested = viewport(requested, height, 40);
+        start_line(&layout, &model.source_map, requested, locate)
+    };
+    // The third line ends with column 60.
+    assert_eq!(start(0, 3, (59, 61)), 0);
+    assert_eq!(start(0, 3, (60, 62)), 1);
+    assert_eq!(start(0, 4, (60, 62)), 0);
+    // It does not fit, so nothing is gained.
+    assert_eq!(start(0, 3, (60, 150)), 0);
+    assert_eq!(start(2, 1, (60, 62)), 2);
+}
+
 /// V-06.
 #[test]
 fn a_viewport_beyond_the_limits_is_refused() {

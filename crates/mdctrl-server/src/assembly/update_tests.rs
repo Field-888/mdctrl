@@ -260,7 +260,7 @@ fn an_older_content_never_replaces_a_newer_one() {
     }
 }
 
-/// I-05, as long as nobody else reports that the history is behind.
+/// I-05 with a failure that the test makes up. `failure_tests` has a real one.
 #[test]
 fn documents_without_a_history_are_indexed() {
     let directory = indexed(workspace(&[("a.md", "甲")])).stop();

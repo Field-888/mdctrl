@@ -64,7 +64,7 @@ pub struct RenderInput<'a> {
     pub diagnostics: bool,
     /// Search or selection highlights.
     pub highlights: &'a [RenderHighlight],
-    /// Selected link index, if any.
+    /// Selected logical link group index, if any.
     pub selected_link: Option<usize>,
 }
 
@@ -97,7 +97,7 @@ pub fn render_view_with_diagnostics(input: &RenderInput<'_>) -> (CellGrid, Vec<R
         return (grid, Vec::new());
     }
     let mut diagnostics = Vec::new();
-    let mut link_index = 0usize;
+    let link_ids = crate::links::link_group_ids(input.view);
 
     for (row, line) in input
         .view
@@ -107,13 +107,12 @@ pub fn render_view_with_diagnostics(input: &RenderInput<'_>) -> (CellGrid, Vec<R
         .enumerate()
     {
         let y = u16::try_from(row).unwrap_or(input.area.height - 1);
+        let line_groups = link_ids.get(row);
         let mut pen = 0usize;
-        for span in &line.spans {
-            let link_this_span = span.link.is_some();
-            let selected = link_this_span && input.selected_link == Some(link_index);
-            if link_this_span {
-                link_index += 1;
-            }
+        for (span_index, span) in line.spans.iter().enumerate() {
+            let selected = line_groups
+                .and_then(|groups| groups.get(span_index).copied().flatten())
+                .is_some_and(|group| input.selected_link == Some(group));
 
             let sanitized = sanitize(&span.text);
             if matches!(sanitized, std::borrow::Cow::Owned(_)) {
@@ -551,5 +550,52 @@ mod tests {
         // Server declared width 1 for a wide grapheme; it is clipped rather than overlapping.
         assert_eq!(grid.width, 8);
         assert!(!grid.row_has_control(0));
+    }
+
+    #[test]
+    fn widths_and_color_modes_render_without_overflow_or_control_leaks() {
+        let view = view(vec![
+            line(
+                vec![
+                    span("中文", tokens::TEXT, 4),
+                    span(" quick ", tokens::TEXT, 7),
+                    span("链接", tokens::LINK, 4),
+                ],
+                15,
+            ),
+            line(
+                vec![span("abc", tokens::CODE, 3), span(" é", tokens::TEXT, 2)],
+                5,
+            ),
+        ]);
+        let modes = [
+            (ColorDepth::TrueColor, ColorChoice::Always, false),
+            (ColorDepth::Ansi256, ColorChoice::Always, false),
+            (ColorDepth::Ansi16, ColorChoice::Always, false),
+            (ColorDepth::Mono, ColorChoice::Always, false),
+            (ColorDepth::TrueColor, ColorChoice::Never, false),
+            (ColorDepth::TrueColor, ColorChoice::Auto, true),
+        ];
+        for width in [120u16, 100, 80, 60, 40] {
+            for (depth, choice, no_color) in modes {
+                for theme in [
+                    crate::theme::ThemeName::Dark,
+                    crate::theme::ThemeName::Light,
+                ] {
+                    let mut input =
+                        RenderInput::new(&view, Rect::new(0, 0, width, 2), Theme::new(theme));
+                    input.color_depth = depth;
+                    input.color_choice = choice;
+                    input.no_color = no_color;
+                    let (grid, _diagnostics) = render_view_with_diagnostics(&input);
+                    assert_eq!(grid.width, width);
+                    assert_eq!(grid.height, 2);
+                    for row in 0..grid.height {
+                        assert!(!grid.row_has_control(row));
+                        assert_eq!(display_width(&grid.row_text(row)), usize::from(width));
+                    }
+                }
+            }
+        }
     }
 }
