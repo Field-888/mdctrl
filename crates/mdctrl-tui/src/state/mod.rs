@@ -301,6 +301,7 @@ impl ViewSession {
             message: message.into(),
             expires_at,
         });
+        self.status_message = None;
         self.dirty.set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
     }
 
@@ -317,11 +318,13 @@ impl ViewSession {
     }
 
     pub(crate) fn set_status(&mut self, message: impl Into<String>) {
+        self.toasts.clear();
         self.status_message = Some(message.into());
         self.dirty.set(DirtyFlags::STATUS);
     }
 
     pub(crate) fn set_error(&mut self, error: &ErrorInfo) {
+        self.toasts.clear();
         self.status_message = Some(format!("{}: {}", error.code, error.message));
         self.dirty.set(DirtyFlags::STATUS);
     }
