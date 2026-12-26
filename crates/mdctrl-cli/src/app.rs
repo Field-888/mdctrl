@@ -1,36 +1,70 @@
 //! Server life cycle of a command.
 
-use mdctrl_server::{ServerHandle, ServerOptions, report_to_error_info, start_embedded};
+use std::time::Instant;
+
+use mdctrl_protocol::runtime::{ColorDepth, ImageProtocol, TerminalProfile, ThemeMode};
+use mdctrl_protocol::{ClientKind, Primitive, PrimitiveId, Reply};
+use mdctrl_server::{
+    ClientError, ServerHandle, ServerOptions, report_to_error_info, start_embedded,
+};
 use mdctrl_tui::{TuiError, TuiOptions, TuiOutcome};
 
 use crate::client::{EmbeddedClientAdapter, HelloProfile};
-use crate::error::CliFailure;
+use crate::error::{CliFailure, internal};
 use crate::tui_backend::CliBackend;
+
+/// Builds the CLI handshake profile for one command.
+pub(crate) fn cli_hello(required: Vec<PrimitiveId>) -> HelloProfile {
+    HelloProfile {
+        kind: ClientKind::Cli,
+        required,
+        optional: Vec::new(),
+        terminal: TerminalProfile {
+            width: 80,
+            height: 24,
+            cell_width_px: None,
+            cell_height_px: None,
+            color_depth: ColorDepth::Mono,
+            image_protocol: ImageProtocol::None,
+            theme_mode: ThemeMode::Unknown,
+        },
+    }
+}
 
 /// Server and session of one command.
 ///
 /// Field order matters: the client is dropped before the handle.
 pub(crate) struct ServerSession {
-    client: EmbeddedClientAdapter,
+    pub(crate) client: EmbeddedClientAdapter,
     handle: ServerHandle,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by commands, clients tasks 4 and 8")
-)]
 impl ServerSession {
     /// Starts a server and opens the session.
     pub(crate) fn start(options: ServerOptions, hello: HelloProfile) -> Result<Self, CliFailure> {
         let (handle, client) = start_embedded(options)
-            .map_err(|report| CliFailure::Startup(report_to_error_info(report)))?;
+            .map_err(|report| CliFailure::from_error(report_to_error_info(report)))?;
         match EmbeddedClientAdapter::handshake(client, hello) {
             Ok(client) => Ok(Self { client, handle }),
             Err(error) => {
                 stop(handle)?;
-                Err(error.into())
+                Err(CliFailure::from_client(error, Vec::new()))
             }
         }
+    }
+
+    /// Sends a request and waits until `deadline`.
+    pub(crate) fn wait<P: Primitive>(
+        &mut self,
+        request: P::Request,
+        deadline: Instant,
+    ) -> Result<Reply<P::Reply>, ClientError> {
+        self.client.wait::<P>(request, deadline)
+    }
+
+    /// Largest number of results the server allows in one page.
+    pub(crate) fn max_results(&self) -> u32 {
+        self.client.max_results()
     }
 
     /// Runs the terminal interface on this session. Call [`finish`](Self::finish) afterwards.
@@ -42,15 +76,19 @@ impl ServerSession {
     pub(crate) fn finish(self) -> Result<(), CliFailure> {
         let Self { client, handle } = self;
         let closed = client.close();
-        stop(handle)?;
-        closed.map_err(CliFailure::from)
+        if handle.shutdown().is_err() {
+            return Err(CliFailure::from_error(internal(
+                "failed to stop the server",
+            )));
+        }
+        closed.map_err(|_| CliFailure::from_error(internal("failed to close the session")))
     }
 }
 
 fn stop(handle: ServerHandle) -> Result<(), CliFailure> {
     handle
         .shutdown()
-        .map_err(|report| CliFailure::Startup(report_to_error_info(report)))
+        .map_err(|report| CliFailure::from_error(report_to_error_info(report)))
 }
 
 #[cfg(test)]
@@ -94,10 +132,10 @@ mod tests {
         };
         let started = ServerSession::start(options, hello);
         std::fs::remove_dir_all(directory).unwrap();
-        let Err(CliFailure::Startup(info)) = started else {
+        let Err(CliFailure::Failed { error, .. }) = started else {
             panic!("expected a startup failure");
         };
-        assert_eq!(info.code.as_ref(), "workspace.not_initialized");
+        assert_eq!(error.code.as_ref(), "workspace.not_initialized");
 
         // The rest of the life cycle needs a running server. Only the signatures are checked.
         let _: fn(ServerSession) -> Result<(), CliFailure> = ServerSession::finish;
