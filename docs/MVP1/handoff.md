@@ -81,7 +81,7 @@ CLI 已无占位实现；`init`/`status`/`search`/`find`/`open` 均已接入真�
 由各方向补充：
 
 - clients 4/5：`TerminalIo` 的 `poll`/`draw`/`set_cursor`/`capabilities`、主题、输入与栅格化已随 `c45cab8` 合入；CLI 通过 `report_to_error_info` 映射服务端错误，不依赖 `ErrorReport` 公开导出。
-  - clients 6/7/8：任务 8 的 CLI `open` 与 TUI 真实 server 联调已接通，真实会话与进程级测试见 `cli/src/commands/open.rs`、`cli/tests/cli.rs`；任务 6/7 收尾已完成：完整 `JumpCheck` 区间核对、元数据命中切换、反链目标核对、链接分组与边缘翻页、50,000 篇截断与文件树重启上限，见 `tui/src/state/jump.rs`、`tui/src/links.rs`、`tui/src/event.rs`；GAP-01 `open` 伪终端中断/挂断与 GAP-03 配置热加载回归测试已补齐，见 `cli/tests/open_hang.rs`、`tui/src/event.rs`。
+- clients 6/7/8：任务 8 的 CLI `open` 与 TUI 真实 server 联调已接通，真实会话与进程级测试见 `cli/src/commands/open.rs`、`cli/tests/cli.rs`；任务 6/7 收尾已完成：完整 `JumpCheck` 区间核对、元数据命中切换、反链目标核对、链接分组与边缘翻页、50,000 篇截断与文件树重启上限，见 `tui/src/state/jump.rs`、`tui/src/links.rs`、`tui/src/event.rs`；GAP-01 `open` 伪终端中断/挂断与 GAP-03 配置热加载回归测试已补齐，见 `cli/tests/open_hang.rs`、`tui/src/event.rs`。
 - clients 9/10：只读 DocumentView/Search 在 `runtime.timeout`/`runtime.overloaded`/`busy` 下保留旧内容并延迟重试一次，`protocol.limit_exceeded` 缩小搜索分页后重试；`history.lagged` 警告显示期间每 5 s 查询 `workspace.status` 并在恢复后清除；补齐 resize 50 ms 合并、40～120 列与颜色矩阵、媒体降级文本与健康占位测试；新增 `scripts/check_docs.py`（含 `--self-test`）、CI 文档检查/版本 smoke/MSRV 1.92 独立 job，release 体积基线 12,008,048 B（约 11.45 MiB）。
 - clients 10：固定语料用例已决定纳入 CI，工作流使用完整历史 checkout，并单独运行 `the_fixed_corpus`（ignored）用例，见 `.github/workflows/ci.yml`。
 

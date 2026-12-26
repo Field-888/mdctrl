@@ -59,7 +59,11 @@ crates/mdctrl-tui/src/
 - `state/` 不调用终端，不持有 `ratatui` 类型；`pane/` 依赖 `state/` 与 `raster/`；
   `raster/` 只依赖 protocol View 与 `theme`；`terminal.rs` 封装 crossterm。
 - 所有状态只在事件循环线程修改；后端消息通过 channel 进入循环，避免锁与并发状态。
-- 不引入异步运行时；渲染、输入、状态转换保持同步，嵌入式 server 在独立线程运行。
+- 不引入异步运行时；渲染、输入处理、状态转换保持同步，嵌入式 server 在独立线程运行。
+- `CrosstermTerminal` 用独立线程读取终端事件，经 channel 转发，`TerminalIo::poll` 只在 channel
+  上等待至多 `timeout`。crossterm 0.29 在终端挂断后可能对 EIO 自旋而不返回，隔离到单独线程后，
+  事件循环仍能检查中断标志并完成清理。该线程不访问任何状态；退出时通知它停止，最多等待 100 ms，
+  未停止则不再等待，随进程结束。
 
 ## 3 公共入口与 Backend 接口
 
