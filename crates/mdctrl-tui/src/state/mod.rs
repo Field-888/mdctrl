@@ -12,7 +12,9 @@ use std::time::Instant;
 use mdctrl_protocol::domain::view::View;
 use mdctrl_protocol::domain::workspace::WorkspaceStatus;
 use mdctrl_protocol::runtime::JobInfo;
-use mdctrl_protocol::{DocumentPath, ErrorInfo, SubscriptionId, ViewGeneration, Viewport, Warning};
+use mdctrl_protocol::{
+    DocumentPath, ErrorCode, ErrorInfo, SubscriptionId, ViewGeneration, Viewport, Warning,
+};
 
 use crate::input::{InputMode, TextInput};
 use context::ContextState;
@@ -222,6 +224,8 @@ pub(crate) struct ViewSession {
     pub tree_scroll: usize,
     pub context_scroll: usize,
     pub generation_counter: u64,
+    /// Code of the error that `status_message` reports, if it reports one.
+    status_error: Option<ErrorCode>,
     overlay_stack: Vec<(InputMode, PaneId)>,
 }
 
@@ -249,6 +253,7 @@ impl ViewSession {
             tree_scroll: 0,
             context_scroll: 0,
             generation_counter: 0,
+            status_error: None,
             overlay_stack: Vec::new(),
         }
     }
@@ -302,6 +307,7 @@ impl ViewSession {
             expires_at,
         });
         self.status_message = None;
+        self.status_error = None;
         self.dirty.set(DirtyFlags::STATUS | DirtyFlags::OVERLAY);
     }
 
@@ -320,12 +326,31 @@ impl ViewSession {
     pub(crate) fn set_status(&mut self, message: impl Into<String>) {
         self.toasts.clear();
         self.status_message = Some(message.into());
+        self.status_error = None;
         self.dirty.set(DirtyFlags::STATUS);
     }
 
     pub(crate) fn set_error(&mut self, error: &ErrorInfo) {
         self.toasts.clear();
         self.status_message = Some(format!("{}: {}", error.code, error.message));
+        self.status_error = Some(error.code.clone());
+        self.dirty.set(DirtyFlags::STATUS);
+    }
+
+    /// Drops the status message if it reports this error, once its cause is gone.
+    pub(crate) fn clear_error(&mut self, code: &ErrorCode) {
+        if self.status_error.as_ref() == Some(code) {
+            self.status_message = None;
+            self.status_error = None;
+            self.dirty.set(DirtyFlags::STATUS);
+        }
+    }
+
+    /// Drops every message, so that the status line shows what the user does now.
+    pub(crate) fn clear_messages(&mut self) {
+        self.toasts.clear();
+        self.status_message = None;
+        self.status_error = None;
         self.dirty.set(DirtyFlags::STATUS);
     }
 
