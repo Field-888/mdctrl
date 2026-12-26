@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
 | ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-17 已实现。下一项是 SV-18，在第二次合并后与三方联调 |
-| silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 第二轮任务 4、6、7、8 与 9、10（`feat/1-clients`），接入真实 server 联调 |
+| silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 第二轮任务 4、6、7、8 已接入真实 server 联调；后续任务 9、10（`feat/1-clients`） |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
 
@@ -48,13 +48,13 @@
 | SC-14 | DTO 与描述符在 `protocol/src/domain/`，服务在 `server/src/document/`，链接图在 `server/src/index/links.rs` | 实现 | 协议往返测试，`server/src/assembly/workspace_tests.rs`、`link_tests.rs`、`update_tests.rs`、`server/src/index/links_tests.rs` |
 | SC-15 | `server/src/index/` 的 `search.rs`、`query.rs`、`snippet.rs`、`find.rs` | 实现 | `server/src/index/search_tests.rs`、`find_tests.rs`、`server/src/assembly/search_tests.rs` |
 | SC-16 | `server/src/index/` | 实现 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`update_tests.rs`、`rebuild_tests.rs`、`session_tests.rs` |
-| SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 实现；`CliBackend` 以脚本化会话测试为主 | `cli/src/error.rs`、`cli/tests/cli.rs`、`tui/src/backend.rs` |
+| SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 实现；`CliBackend` 已由脚本化与真实 server 会话测试覆盖 | `cli/src/error.rs`、`cli/tests/cli.rs`、`cli/src/commands/open.rs`、`tui/src/backend.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
 | SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，已由会话调用 | 同上，`server/src/assembly/tests.rs` |
 | SX-03 | `server/src/assembly/catalog.rs`、`route.rs` | 实现 | `server/src/assembly/catalog.rs`、`tests.rs` |
 | SX-05、SX-06 | `server/src/dispatch/event.rs`、`context.rs` | 实现，Job 的运行、进度、取消与终态已由 `index.update` 与 `index.rebuild` 使用 | `transport/tests.rs`、`server/src/assembly/session_tests.rs` |
 
-`Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，目前主要用脚本化会话测试；`start_embedded` 开放后需补真实会话复核。
+`Backend` 与 TUI 入口在 `tui/src/backend.rs`、`app.rs`。`CliBackend` 在 `cli/src/tui_backend.rs`，请求、回复与事件的映射已实现，并由 `cli/src/commands/open.rs` 的真实 server 会话测试与 `cli/tests/cli.rs` 的真实进程测试复核。
 
 测试替身：`server/src/dispatch/testing.rs` 提供内存 `ServerCore` 与回复、事件、Job 记录器，`tui/src/testkit.rs` 提供脚本化后端与内存终端。`server/src/assembly/session_tests.rs` 使用真实 transport、分派线程与工作区锁，部分用例以测试服务代替业务服务。以上都只在单元测试中编译，使用替身的用例通过不代表真实联调通过。
 
@@ -68,9 +68,8 @@
 | `render/src/parse/mod.rs` | 检查大小与源码后返回 `ParserFailure` | FD-08 |
 | `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
 | `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
-| `cli/src/lib.rs` | 仅 `open` 生命周期仍返回占位错误；`init`/`status`/`search`/`find` 已实现并接入真实 server | clients 8 |
 
-clients 相关模块当前没有残留的 `expect(dead_code)`/`allow(dead_code)` 标注；后续接通临时项时若编译器提示标注多余，需一并清理。
+CLI 已无占位实现；`init`/`status`/`search`/`find`/`open` 均已接入真实 server。clients 相关模块当前没有残留的 `expect(dead_code)`/`allow(dead_code)` 标注；后续接通临时项时若编译器提示标注多余，需一并清理。
 
 ## 4 待确认与后续补充
 
@@ -82,10 +81,10 @@ clients 相关模块当前没有残留的 `expect(dead_code)`/`allow(dead_code)`
 由各方向补充：
 
 - clients 4/5：`TerminalIo` 的 `poll`/`draw`/`set_cursor`/`capabilities`、主题、输入与栅格化已随 `c45cab8` 合入；CLI 通过 `report_to_error_info` 映射服务端错误，不依赖 `ErrorReport` 公开导出。
-- clients 6/7/8：任务 8 的 CLI `open`、TUI 真实 server 联调，以及任务 6/7 的完整 `JumpCheck`、元数据命中切换与多片段折行链接分组等细节仍待收敛，见 #27。
+- clients 6/7/8：任务 8 的 CLI `open` 与 TUI 真实 server 联调已接通，真实会话与进程级测试见 `cli/src/commands/open.rs`、`cli/tests/cli.rs`；任务 6/7 的完整 `JumpCheck`、元数据命中切换与多片段折行链接分组等细节仍待收敛，见 #27。
 - clients 10：固定语料用例已决定纳入 CI，工作流使用完整历史 checkout，并单独运行 `the_fixed_corpus`（ignored）用例，见 `.github/workflows/ci.yml`。
 
-embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联调，包括 E-04、E-12、E-14 与 A-15 的 server 部分。`index.update` 与 `index.rebuild` 的 Job 事件、取消与溢出后的重新同步也已联调，包括 E-03、E-13 的 server 部分与 E-15 乙。`start_embedded` 的 `Inspect` 与 `Full` 模式均已开放，CLI 与终端界面正在接入真实 server 联调。
+embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联调，包括 E-04、E-12、E-14 与 A-15 的 server 部分。`index.update` 与 `index.rebuild` 的 Job 事件、取消与溢出后的重新同步也已联调，包括 E-03、E-13 的 server 部分与 E-15 乙。`start_embedded` 的 `Inspect` 与 `Full` 模式均已开放；CLI 全部命令与 TUI `CliBackend` 已接入真实 server，进程测试覆盖真实工作区的 `init`、`status`、`search`、`find`、`open`、锁冲突与锁释放。
 
 ## 5 依赖
 
