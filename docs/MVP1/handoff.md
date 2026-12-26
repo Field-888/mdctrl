@@ -81,8 +81,8 @@ CLI 已无占位实现；`init`/`status`/`search`/`find`/`open` 均已接入真�
 由各方向补充：
 
 - clients 4/5：`TerminalIo` 的 `poll`/`draw`/`set_cursor`/`capabilities`、主题、输入与栅格化已随 `c45cab8` 合入；CLI 通过 `report_to_error_info` 映射服务端错误，不依赖 `ErrorReport` 公开导出。
-- clients 6/7/8：任务 8 的 CLI `open` 与 TUI 真实 server 联调已接通，真实会话与进程级测试见 `cli/src/commands/open.rs`、`cli/tests/cli.rs`；任务 6/7 收尾已完成：完整 `JumpCheck` 区间核对、元数据命中切换、反链目标核对、链接分组与边缘翻页、50,000 篇截断与文件树重启上限，见 `tui/src/state/jump.rs`、`tui/src/links.rs`、`tui/src/event.rs`。
-- clients 9/10：只读 DocumentView/Search 在 `runtime.timeout`/`runtime.overloaded`/`busy` 下保留旧内容并延迟重试一次，`protocol.limit_exceeded` 缩小搜索分页后重试；`history.lagged` 警告显示期间每 5 s 查询 `workspace.status` 并在恢复后清除；补齐 resize 50 ms 合并、40～120 列与颜色矩阵、媒体降级文本与健康占位测试；新增 `scripts/check_docs.py`（含 `--self-test`）、CI 文档检查/版本 smoke/MSRV 1.92 独立 job，release 体积基线 11,948,656 B（约 11.39 MiB）。
+- clients 6/7/8：任务 8 的 CLI `open` 与 TUI 真实 server 联调已接通，真实会话与进程级测试见 `cli/src/commands/open.rs`、`cli/tests/cli.rs`；任务 6/7 收尾已完成：完整 `JumpCheck` 区间核对、元数据命中切换、反链目标核对、链接分组与边缘翻页、50,000 篇截断与文件树重启上限，见 `tui/src/state/jump.rs`、`tui/src/links.rs`、`tui/src/event.rs`；GAP-01 `open` 伪终端中断/挂断与 GAP-03 配置热加载回归测试已补齐，见 `cli/tests/open_hang.rs`、`tui/src/event.rs`。
+- clients 9/10：只读 DocumentView/Search 在 `runtime.timeout`/`runtime.overloaded`/`busy` 下保留旧内容并延迟重试一次，`protocol.limit_exceeded` 缩小搜索分页后重试；`history.lagged` 警告显示期间每 5 s 查询 `workspace.status` 并在恢复后清除；补齐 resize 50 ms 合并、40～120 列与颜色矩阵、媒体降级文本与健康占位测试；新增 `scripts/check_docs.py`（含 `--self-test`）、CI 文档检查/版本 smoke/MSRV 1.92 独立 job，release 体积基线 12,008,048 B（约 11.45 MiB）。
 - clients 10：固定语料用例已决定纳入 CI，工作流使用完整历史 checkout，并单独运行 `the_fixed_corpus`（ignored）用例，见 `.github/workflows/ci.yml`。
 
 embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联调，包括 E-04、E-12、E-14 与 A-15 的 server 部分。`index.update` 与 `index.rebuild` 的 Job 事件、取消与溢出后的重新同步也已联调，包括 E-03、E-13 的 server 部分与 E-15 乙。`start_embedded` 的 `Inspect` 与 `Full` 模式均已开放；CLI 全部命令与 TUI `CliBackend` 已接入真实 server，进程测试覆盖真实工作区的 `init`、`status`、`search`、`find`、`open`、锁冲突与锁释放。
@@ -108,4 +108,4 @@ embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联
 | `unicode-segmentation` 1 | 字素簇切分与组合字符处理 | MIT OR Apache-2.0 |
 | `signal-hook` 0.3 | SIGINT/SIGTERM 处理与有序关闭 | MIT OR Apache-2.0 |
 
-开发依赖：`insta`（Apache-2.0）、`proptest`（MIT OR Apache-2.0），仅用于测试构建。`libsimple` 使 release 程序增大约 866 KB；clients 第一轮记录 release 体积基线为 341 KiB；合并 server 依赖后，任务 9/10 在 Ubuntu 24.04 LTS（WSL2，Rust 1.100.1）复测 `target/release/mdctrl` 为 11,948,656 B（约 11.39 MiB）。其余已批准的依赖由使用它们的任务加入，见 [interfaces.md 第 8.2 节](interfaces.md#82-接口与依赖决策)。
+开发依赖：`insta`（Apache-2.0）、`proptest`（MIT OR Apache-2.0），仅用于测试构建。`libsimple` 使 release 程序增大约 866 KB；clients 第一轮记录 release 体积基线为 341 KiB；合并 server 依赖后，任务 9/10 在 Ubuntu 24.04 LTS（WSL2，Rust 1.100.1）复测 `target/release/mdctrl` 为 12,008,048 B（约 11.45 MiB）。其余已批准的依赖由使用它们的任务加入，见 [interfaces.md 第 8.2 节](interfaces.md#82-接口与依赖决策)。

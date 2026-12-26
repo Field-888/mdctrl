@@ -76,6 +76,13 @@ pub fn run_with_terminal(
     terminal.enter()?;
     let result = event::run_loop(backend, terminal, &options);
     let restore = terminal.restore();
+    if options.interrupt.load(Ordering::Relaxed) {
+        // The terminal may have vanished because of a hangup while a frame was
+        // being drawn. External interruption has priority so the caller can
+        // still finish its session cleanup and map the exit code to 130.
+        let _ = restore;
+        return Ok(TuiOutcome::Interrupted);
+    }
     match result {
         Err(error) => Err(error),
         Ok(outcome) => match restore {
@@ -87,6 +94,8 @@ pub fn run_with_terminal(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     use mdctrl_protocol::runtime::Subscribed;
@@ -264,6 +273,42 @@ mod tests {
         terminal.push_event(quit_event());
         let result = run_with_terminal(&mut backend, &mut terminal, options(false));
         assert!(matches!(result, Err(TuiError::Terminal(_))));
+    }
+
+    struct InterruptingTerminal {
+        interrupt: Arc<AtomicBool>,
+    }
+
+    impl TerminalIo for InterruptingTerminal {
+        fn enter(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn restore(&mut self) -> io::Result<()> {
+            Err(io::Error::other("terminal disappeared"))
+        }
+
+        fn size(&self) -> io::Result<(u16, u16)> {
+            Ok((80, 24))
+        }
+
+        fn poll(&mut self, _timeout: Duration) -> io::Result<Option<Event>> {
+            self.interrupt.store(true, Ordering::Relaxed);
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn an_interrupt_wins_when_the_terminal_cannot_be_restored() {
+        let mut backend = ScriptedBackend::default();
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let mut terminal = InterruptingTerminal {
+            interrupt: Arc::clone(&interrupt),
+        };
+        let mut opts = options(false);
+        opts.interrupt = interrupt;
+        let outcome = run_with_terminal(&mut backend, &mut terminal, opts).unwrap();
+        assert_eq!(outcome, TuiOutcome::Interrupted);
     }
 
     #[test]

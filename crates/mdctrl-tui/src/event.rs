@@ -4249,9 +4249,9 @@ mod tests {
     };
     use mdctrl_protocol::domain::search::{FindHit, SearchHit, SearchSnippet};
     use mdctrl_protocol::domain::view::{LineKind, Span, View, ViewLine, ViewLink, tokens};
-    use mdctrl_protocol::domain::workspace::WorkspaceScanUpdatedEvent;
     use mdctrl_protocol::domain::workspace::{
-        ConfigSummary, ScanState, ScanSummary, WorkspaceState, WorkspaceStatus,
+        ConfigLayerKind, ConfigSummary, ScanState, ScanSummary, WorkspaceConfigChangedEvent,
+        WorkspaceScanUpdatedEvent, WorkspaceState, WorkspaceStatus,
     };
     use mdctrl_protocol::runtime::{Accepted, JobProgress, Subscribed};
     use mdctrl_protocol::{
@@ -4519,8 +4519,8 @@ mod tests {
         }
     }
 
-    fn workspace_status_response(with_history_lag: bool) -> UiResponse {
-        let status = WorkspaceStatus {
+    fn workspace_status() -> WorkspaceStatus {
+        WorkspaceStatus {
             workspace_id: WorkspaceId::new("w-test").unwrap(),
             schema_version: WorkspaceSchemaVersion(1),
             state: WorkspaceState::Ready,
@@ -4537,8 +4537,11 @@ mod tests {
                 updated_at: timestamp("2026-12-26T00:00:00.000Z"),
             },
             lock: None,
-        };
-        let reply = Reply::success(status);
+        }
+    }
+
+    fn workspace_status_response(with_history_lag: bool) -> UiResponse {
+        let reply = Reply::success(workspace_status());
         let reply = if with_history_lag {
             reply.with_warnings(vec![history_lagged_warning()])
         } else {
@@ -4858,6 +4861,91 @@ mod tests {
                 .any(|request| matches!(request, UiRequest::DocumentView { .. }))
         );
         assert!(!event_loop.state.toasts.is_empty());
+    }
+
+    #[test]
+    fn config_changed_refreshes_workspace_status_without_changing_ui_preferences() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let mut stale = workspace_status();
+        stale.display_name = "stale".to_owned();
+        stale.config_summary.sections = vec!["stale".to_owned()];
+        event_loop.state.workspace_status = Some(stale);
+        event_loop.state.dirty.clear();
+
+        let theme_before = event_loop.theme.name();
+        let mode_before = event_loop.state.mode;
+        let focus_before = event_loop.state.focus;
+        let quit = crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('q'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(matches!(
+            event_loop.map_terminal_event(&quit),
+            Some(Action::Quit)
+        ));
+
+        let changed = || {
+            BackendEvent::WorkspaceConfigChanged(WorkspaceConfigChangedEvent {
+                layer: ConfigLayerKind::Shared,
+                sections: vec!["search".to_owned()],
+                changed_paths: vec!["search.pinyin".to_owned()],
+                effective_at: timestamp("2026-12-26T00:00:00.000Z"),
+            })
+        };
+        assert!(event_loop.handle_event(changed()).is_none());
+        assert_eq!(event_loop.backend.sent.len(), 1);
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::WorkspaceStatus)
+        ));
+        assert!(event_loop.state.dirty.contains(DirtyFlags::STATUS));
+
+        // A second config event while the status query is in flight must not
+        // start a duplicate request.
+        assert!(event_loop.handle_event(changed()).is_none());
+        assert_eq!(event_loop.backend.sent.len(), 1);
+
+        event_loop.state.dirty.clear();
+        let warning = Warning {
+            code: index::warnings::PINYIN_UNSUPPORTED,
+            message: "pinyin unsupported".to_owned(),
+            details: None,
+        };
+        let reply = Reply::success(workspace_status()).with_warnings(vec![warning]);
+        event_loop.handle_response(
+            request_id(event_loop.backend.sent.len()),
+            None,
+            UiResponse::WorkspaceStatus(BackendReply::from(reply)),
+        );
+        let cached = event_loop
+            .state
+            .workspace_status
+            .as_ref()
+            .expect("workspace.status cache was refreshed");
+        assert_eq!(cached.display_name, "test");
+        assert!(cached.config_summary.sections.is_empty());
+        assert!(
+            event_loop
+                .state
+                .warnings
+                .iter()
+                .any(|warning| warning.code == index::warnings::PINYIN_UNSUPPORTED)
+        );
+        assert!(event_loop.state.dirty.contains(DirtyFlags::STATUS));
+
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("[warn]"));
+        assert_eq!(event_loop.theme.name(), theme_before);
+        assert_eq!(event_loop.state.mode, mode_before);
+        assert_eq!(event_loop.state.focus, focus_before);
+        assert!(matches!(
+            event_loop.map_terminal_event(&quit),
+            Some(Action::Quit)
+        ));
     }
 
     #[test]

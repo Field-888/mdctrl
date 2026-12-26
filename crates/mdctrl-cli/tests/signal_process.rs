@@ -108,6 +108,16 @@ fn second_signal_exits_with_130(signal: &str) {
 }
 
 #[test]
+fn first_sighup_sets_the_flag_and_exits_cleanly() {
+    first_signal_is_graceful("HUP");
+}
+
+#[test]
+fn second_sighup_exits_immediately_with_130() {
+    second_signal_exits_with_130("HUP");
+}
+
+#[test]
 fn first_sigint_sets_the_flag_and_exits_cleanly() {
     first_signal_is_graceful("INT");
 }

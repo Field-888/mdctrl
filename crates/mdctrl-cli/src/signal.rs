@@ -8,17 +8,20 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use signal_hook::consts::signal::{SIGINT, SIGTERM};
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 
-/// Registers `SIGINT` and `SIGTERM` handlers and returns the interrupt flag.
+/// Registers `SIGINT`, `SIGTERM`, and `SIGHUP` handlers and returns the
+/// interrupt flag.
 ///
 /// Call this before starting the server or entering the TUI. The conditional
 /// shutdown must be registered before the flag setter so the first signal
-/// only sets the flag and the second one exits immediately.
+/// only sets the flag and the second one exits immediately. `SIGHUP` follows
+/// the same cleanup path as an external interrupt so `open` restores the
+/// terminal and releases its lock when the terminal hangs up.
 pub fn install_signals() -> io::Result<Arc<AtomicBool>> {
     let interrupted = Arc::new(AtomicBool::new(false));
-    for signal in [SIGINT, SIGTERM] {
+    for signal in [SIGHUP, SIGINT, SIGTERM] {
         flag::register_conditional_shutdown(signal, 130, Arc::clone(&interrupted))?;
         flag::register(signal, Arc::clone(&interrupted))?;
     }

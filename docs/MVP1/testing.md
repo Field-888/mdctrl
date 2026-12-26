@@ -687,7 +687,7 @@ SV-09 在 Ubuntu 24.04 LTS 的独立工程中执行[验证步骤](design/server/
 | 大型工作区与文件树 | 上限 50,000 篇，分页期间输入不受影响，没有加载耗时阈值 | TUI“文件树”，记录加载耗时 | silkage15 · clients 6、9 | 自动用例已覆盖 50,000 篇截断、分页与重启；加载耗时待测 |
 | 大文档解析 | 8 MiB、100 万节点、嵌套 128 层以内 | D-14、foundation 4.3 | ylgd0915、Field-888 · SV-05 | 待验证 |
 | 布局与 TUI 响应 | 只有[策略要求](design/clients/tui-rendering.md#7-性能预算)，如搜索去抖 150 ms，没有帧时间阈值 | TUI“事件循环”，记录基线 | silkage15 · clients 9 | 策略用例已覆盖 resize 50 ms 合并、搜索去抖 150 ms、40～120 列与颜色矩阵；帧时间待测 |
-| CLI release 体积 | 没有阈值，记录体积与 `cargo bloat` 的主要来源 | release 构建 | silkage15 · clients 1，SV-09 后更新 | 已记录：11,948,656 B（约 11.39 MiB），见[会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
+| CLI release 体积 | 没有阈值，记录体积与 `cargo bloat` 的主要来源 | release 构建 | silkage15 · clients 1，SV-09 后更新 | 已记录：12,008,048 B（约 11.45 MiB），见[会话记录](../archive/sessions/2026-12-26-silkage15-gap01-03.md) |
 
 测量报告注明机器、系统、编译配置、程序提交与语料提交。没有基线的项目在首次测量后由负责人提出阈值，经确认再写入本表。
 
@@ -791,9 +791,11 @@ SV-09 在 Ubuntu 24.04 LTS 的独立工程中执行[验证步骤](design/server/
 | 检索性能 | 2026-12-25 | 见第 10.1 节 | 热查询 50 ms、冷查询 100 ms | 达到 | — |
 | GAP-07 前十精确率 | — | — | 初始目标 0.8，附逐条标注与零结果清单 | 待验证 | — |
 | 扫描、建库与重建基线 | 2026-12-25 | 见第 10.2 节 | 待建立基线 | 已测固定语料，大型工作区待测 | — |
-| TUI 与文件树基线 | 2026-12-26 | TUI 125 项单元测试通过；50,000 篇截断、分页与重启用例通过；未测真实加载耗时 | 待建立基线 | 待验证 | [会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
-| CLI release 体积 | 2026-12-26 | `target/release/mdctrl` = 11,948,656 B（11,668.6 KiB / 11.39 MiB），`strip=true` | 待建立基线 | 通过（已记录体积；`cargo bloat` 未运行） | [会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
+| TUI 与文件树基线 | 2026-12-26 | TUI 127 项单元测试通过；50,000 篇截断、分页与重启用例通过；未测真实加载耗时 | 待建立基线 | 待验证 | [会话记录](../archive/sessions/2026-12-26-silkage15-gap01-03.md) |
+| CLI release 体积 | 2026-12-26 | `target/release/mdctrl` = 12,008,048 B（11,726.6 KiB / 11.45 MiB），`strip=true` | 待建立基线 | 通过（已记录体积；`cargo bloat` 未运行） | [会话记录](../archive/sessions/2026-12-26-silkage15-gap01-03.md) |
 | TV-04 信号依赖与 MSRV | 2026-12-26 | `cargo +1.92.0 check --workspace` 通过；`signal-hook` 0.3 与版本复用保持 | clients 1，Rust 1.92 与版本复用 | 通过 | [会话记录](../archive/sessions/2026-12-26-silkage15-tasks6-9-10.md) |
+| GAP-01 `open` 挂断 | 2026-12-26 | 伪终端 `SIGINT`/`SIGTERM`/`SIGHUP` 均退出 130、恢复终端属性并释放锁；关闭主端后退出并可立即重开工作区 | GAP-01（clients 8） | 通过 | [会话记录](../archive/sessions/2026-12-26-silkage15-gap01-03.md) |
+| GAP-03 配置热加载 | 2026-12-26 | 收到 `workspace.config_changed` 后重取 `workspace.status`（同刻单请求），刷新缓存与状态栏提示，主题/键位不变 | GAP-03（clients 6） | 通过 | [会话记录](../archive/sessions/2026-12-26-silkage15-gap01-03.md) |
 | TBC-14 YAML 解析与体积 | — | — | FD-09、K-02、F6 | 待验证 | — |
 | TV-06 真实终端宽度 | — | — | 第 6.2 节与手工矩阵 | 待验证 | — |
 

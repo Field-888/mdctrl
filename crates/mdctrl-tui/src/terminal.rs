@@ -2,6 +2,10 @@
 
 use std::io::{self, Stdout, Write};
 use std::panic;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -177,9 +181,84 @@ pub trait TerminalIo {
     }
 }
 
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const INPUT_STOP_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Reads crossterm events on a helper thread so the synchronous event loop can
+/// keep checking its interrupt flag if the terminal disappears.
+///
+/// Crossterm 0.29's mio event source can spin on `EIO` after a PTY hangup
+/// instead of returning from `event::poll`; forwarding events through a channel
+/// keeps the loop timeout bounded and lets `restore` proceed. The thread stops
+/// on normal restore; on a vanished terminal it is detached and the process
+/// exits right after cleanup.
+struct InputReader {
+    events: Receiver<io::Result<Event>>,
+    finished: Receiver<()>,
+    stop: Arc<AtomicBool>,
+}
+
+impl InputReader {
+    fn spawn() -> io::Result<Self> {
+        let (events_tx, events) = mpsc::channel();
+        let (finished_tx, finished) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("mdctrl-input".to_owned())
+            .spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match event::poll(INPUT_POLL_INTERVAL) {
+                        Ok(true) => match event::read() {
+                            Ok(event) => {
+                                if events_tx.send(Ok(event)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                let _ = events_tx.send(Err(error));
+                                break;
+                            }
+                        },
+                        Ok(false) => {}
+                        Err(error) => {
+                            let _ = events_tx.send(Err(error));
+                            break;
+                        }
+                    }
+                }
+                let _ = finished_tx.send(());
+            })
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            events,
+            finished,
+            stop,
+        })
+    }
+
+    fn receive(&self, timeout: Duration) -> io::Result<Option<Event>> {
+        match self.events.recv_timeout(timeout) {
+            Ok(Ok(event)) => Ok(Some(event)),
+            Ok(Err(error)) => Err(error),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "terminal input reader stopped",
+            )),
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.finished.recv_timeout(INPUT_STOP_TIMEOUT);
+    }
+}
+
 /// The real process terminal implemented with crossterm and ratatui.
 pub struct CrosstermTerminal {
     terminal: Option<Terminal<CrosstermBackend<Stdout>>>,
+    reader: Option<InputReader>,
     entered: bool,
     capabilities: TerminalCapabilities,
 }
@@ -191,6 +270,7 @@ impl CrosstermTerminal {
         let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
         Self {
             terminal: None,
+            reader: None,
             entered: false,
             capabilities: TerminalCapabilities::detect(width, height),
         }
@@ -224,6 +304,21 @@ impl TerminalIo for CrosstermTerminal {
             Ok(terminal) => {
                 self.terminal = Some(terminal);
                 self.entered = true;
+                match InputReader::spawn() {
+                    Ok(reader) => self.reader = Some(reader),
+                    Err(error) => {
+                        self.entered = false;
+                        self.terminal = None;
+                        let _ = execute!(
+                            io::stdout(),
+                            DisableBracketedPaste,
+                            Show,
+                            LeaveAlternateScreen
+                        );
+                        let _ = disable_raw_mode();
+                        return Err(error);
+                    }
+                }
                 if let Ok((width, height)) = self.size() {
                     self.capabilities = TerminalCapabilities::detect(width, height);
                 }
@@ -248,6 +343,9 @@ impl TerminalIo for CrosstermTerminal {
         }
         self.entered = false;
         self.terminal = None;
+        if let Some(reader) = self.reader.take() {
+            reader.stop();
+        }
         let raw = disable_raw_mode();
         let screen = execute!(
             io::stdout(),
@@ -263,17 +361,13 @@ impl TerminalIo for CrosstermTerminal {
     }
 
     fn poll(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
-        if !self.entered {
+        let Some(reader) = self.reader.as_ref() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "terminal is not entered",
             ));
-        }
-        if event::poll(timeout)? {
-            Ok(Some(event::read()?))
-        } else {
-            Ok(None)
-        }
+        };
+        reader.receive(timeout)
     }
 
     fn draw(&mut self, frame: &Buffer) -> io::Result<()> {
