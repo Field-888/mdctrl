@@ -439,6 +439,8 @@ fn an_exchange_can_be_interrupted_everywhere() {
             let job = fixture.begin_rebuild();
             TestJob::result(fixture.finish_job(&job).0);
         }
+        // The job ends before the files of the old one are removed.
+        wait_until(|| is_clean(fixture.directory.path()));
         keep();
         is_armed.store(false, Ordering::SeqCst);
         let expected = contents(&fixture);
