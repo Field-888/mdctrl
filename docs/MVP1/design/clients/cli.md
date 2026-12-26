@@ -373,7 +373,8 @@ struct CliEnvelope<T> {
 - `find`：每行相对路径与可选标题；末尾显示结果数/截断；
 - `status`：键值对，含工作区状态、扫描覆盖、索引状态/版本/任务、错误摘要；
 - `init`：显示创建项、跳过项与工作区状态（不输出绝对路径/敏感内容）；
-- 错误统一写 stderr：`error[<code>]: <message>`，可选 `hint`；警告也写 stderr，不改变
+- 错误统一写 stderr：`error[<code>]: <message>`，可选 `hint`；`details` 附带 `last_error` 时，在两者
+  之间加一行 `cause[<code>]: <message>`；警告也写 stderr，不改变
   退出码；不依赖颜色；
 - 人类输出不承诺逐字稳定，字段/错误码与退出码稳定；快照测试固定示例文本。
 
