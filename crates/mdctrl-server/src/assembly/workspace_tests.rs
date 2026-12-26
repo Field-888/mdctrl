@@ -149,6 +149,8 @@ pub(super) struct Fixture {
     lock: WorkspaceLock,
     /// Missing without an index thread.
     pub(super) index: Option<IndexHandle>,
+    /// Waits for the reports of the index thread.
+    fence: Option<Box<dyn Fn()>>,
 }
 
 impl Fixture {
@@ -251,6 +253,7 @@ impl Fixture {
         let state = workspace::start(&mut context).unwrap();
         let index = index::start(&mut context, &state).unwrap();
         let handle = index.handle.clone();
+        let fence = index.fence();
         let mut services = vec![
             workspace::service(&context, &state),
             document::service(&context, &state, &LIMITS, handle.clone()),
@@ -288,6 +291,7 @@ impl Fixture {
             threads,
             lock,
             index: handle,
+            fence,
         }
     }
 
@@ -316,14 +320,24 @@ impl Fixture {
     }
 
     /// Handles messages until the workspace rests and the index matches it, and lets the short
-    /// timers end meanwhile.
+    /// timers end meanwhile. Afterwards all events about that were recorded.
     pub(super) fn rest(&mut self) {
-        self.rest_until(|fixture| {
-            let status = fixture.index.as_ref().unwrap().status();
-            fixture.state.borrow().is_idle()
-                && status.state == IndexState::Ready
-                && status.task.is_none()
-        });
+        loop {
+            self.rest_until(|fixture| {
+                let status = fixture.index.as_ref().unwrap().status();
+                fixture.state.borrow().is_idle()
+                    && status.state == IndexState::Ready
+                    && status.task.is_none()
+            });
+            self.fence.as_ref().unwrap()();
+            let messages: Vec<_> = self.inbox.try_iter().collect();
+            if messages.is_empty() {
+                return;
+            }
+            for message in messages {
+                self.handle(message);
+            }
+        }
     }
 
     /// Same for any state.
