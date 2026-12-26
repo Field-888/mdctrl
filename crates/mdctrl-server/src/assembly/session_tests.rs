@@ -82,7 +82,10 @@ fn connect(started: Started) -> (ServerHandle, EmbeddedClient, Welcome) {
     (handle, client, welcome)
 }
 
-fn ask<P: Primitive>(client: &mut EmbeddedClient, payload: P::Request) -> Reply<P::Reply> {
+pub(super) fn ask<P: Primitive>(
+    client: &mut EmbeddedClient,
+    payload: P::Request,
+) -> Reply<P::Reply> {
     let meta = RequestMeta::default();
     client.request_wait::<P>(payload, meta, LIMIT).unwrap()
 }
@@ -1151,12 +1154,12 @@ fn a_closed_client_does_not_stop_the_index() {
     }
 }
 
-fn index_status(client: &mut EmbeddedClient) -> IndexStatus {
+pub(super) fn index_status(client: &mut EmbeddedClient) -> IndexStatus {
     let reply = ask::<IndexStatusPrimitive>(client, IndexStatusRequest {});
     reply.into_data().unwrap()
 }
 
-fn wait_for_index(client: &mut EmbeddedClient) -> IndexStatus {
+pub(super) fn wait_for_index(client: &mut EmbeddedClient) -> IndexStatus {
     let mut found = None;
     wait_until(|| {
         let status = index_status(client);
@@ -1167,7 +1170,7 @@ fn wait_for_index(client: &mut EmbeddedClient) -> IndexStatus {
     found.unwrap()
 }
 
-fn search(client: &mut EmbeddedClient, query: &str) -> SearchQueryReply {
+pub(super) fn search(client: &mut EmbeddedClient, query: &str) -> SearchQueryReply {
     let request = SearchQueryRequest {
         query: query.to_owned(),
         path: None,
@@ -1216,7 +1219,7 @@ fn prepare_index(step: IndexStep) -> (Prepared, Arc<Gate>) {
     (prepared, gate)
 }
 
-fn start_indexed(prepared: &Prepared) -> (ServerHandle, EmbeddedClient, Welcome) {
+pub(super) fn start_indexed(prepared: &Prepared) -> (ServerHandle, EmbeddedClient, Welcome) {
     let options = prepared.options(StartupMode::Full);
     connect(start_with(
         &prepared.host,

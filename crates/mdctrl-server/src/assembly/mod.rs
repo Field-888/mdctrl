@@ -12,6 +12,8 @@ mod subscriptions;
 mod threads;
 
 #[cfg(test)]
+mod failure_tests;
+#[cfg(test)]
 mod history_tests;
 #[cfg(test)]
 mod index_tests;

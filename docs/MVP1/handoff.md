@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-17 已实现。下一项是 SV-18，在第二次合并后与三方联调 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-17 已实现。SV-18 已完成历史故障恢复与检索复测，clients 已合入，下一步做四种宽度的真实界面联调与 E 组复测 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 第二轮任务 4、6、7、8 已接入真实 server 联调；任务 6/7 收尾与任务 9/10 已在 `feat/1-clients` 完成，待联调反馈 |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
@@ -47,7 +47,7 @@
 | SC-13 | `server/src/document/`、`model/`、`view/`、`history/`、`assembly/pipeline.rs` | 实现。目标的模型不在缓存、索引也没有同一内容时，跨文档锚点不核验 | 同上，`server/src/assembly/pipeline_tests.rs`、`view_tests.rs`、`history_tests.rs`、`server/src/view/tests.rs`、`server/src/history/` |
 | SC-14 | DTO 与描述符在 `protocol/src/domain/`，服务在 `server/src/document/`，链接图在 `server/src/index/links.rs` | 实现 | 协议往返测试，`server/src/assembly/workspace_tests.rs`、`link_tests.rs`、`update_tests.rs`、`server/src/index/links_tests.rs` |
 | SC-15 | `server/src/index/` 的 `search.rs`、`query.rs`、`snippet.rs`、`find.rs` | 实现 | `server/src/index/search_tests.rs`、`find_tests.rs`、`server/src/assembly/search_tests.rs` |
-| SC-16 | `server/src/index/` | 实现 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`update_tests.rs`、`rebuild_tests.rs`、`session_tests.rs` |
+| SC-16 | `server/src/index/` | 实现 | `server/src/index/`、`server/src/assembly/index_tests.rs`、`update_tests.rs`、`rebuild_tests.rs`、`failure_tests.rs`、`session_tests.rs` |
 | SC-17 | `cli/src/error.rs`、`tui/src/backend.rs` | 实现；`CliBackend` 已由脚本化与真实 server 会话测试覆盖 | `cli/src/error.rs`、`cli/tests/cli.rs`、`cli/src/commands/open.rs`、`tui/src/backend.rs` |
 | SX-01 | `server/src/transport/mod.rs` 的 `start` | 实现 | `transport/tests.rs`，用内存 `ServerCore`；`server/src/assembly/session_tests.rs`，用真实分派线程 |
 | SX-02 | `server/src/dispatch/core.rs`、`context.rs`，分派线程在 `assembly/runtime.rs` | 实现，已由会话调用 | 同上，`server/src/assembly/tests.rs` |
