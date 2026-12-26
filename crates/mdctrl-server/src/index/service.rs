@@ -116,6 +116,14 @@ pub(crate) struct IndexService {
     planner: Option<Planner>,
 }
 
+#[cfg(test)]
+impl IndexService {
+    /// See [`IndexQueue::fence`]. Missing in inspection.
+    pub(crate) fn fence(&self) -> Option<Box<dyn Fn()>> {
+        self.planner.as_ref().map(|planner| planner.queue.fence())
+    }
+}
+
 /// Decides when the thread has to do what. Lives on the dispatcher thread.
 struct Planner {
     state: SharedState,

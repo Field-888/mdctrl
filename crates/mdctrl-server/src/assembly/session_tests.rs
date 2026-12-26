@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -1300,6 +1300,100 @@ fn a_shutdown_during_other_work_ends_in_order() {
     }
 }
 
+/// E-02 as a whole: every event of the services, as a client gets it.
+#[test]
+fn a_client_receives_every_kind_of_event() {
+    let mut prepared = Prepared::new(Arc::new(RealFs));
+    let is_full = Arc::new(AtomicBool::new(false));
+    let shared = Arc::clone(&is_full);
+    prepared.host.index_hook = Arc::new(move |step| {
+        if step == IndexStep::Commit && shared.load(Ordering::SeqCst) {
+            let full = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+            return Err(rusqlite::Error::SqliteFailure(full, None));
+        }
+        Ok(())
+    });
+    let root = prepared.directory.path().to_path_buf();
+    // Its name is in every absolute path, however separators are escaped.
+    let private = root.file_name().unwrap().to_str().unwrap().to_owned();
+    let (handle, mut client, _) = start_indexed(&prepared);
+    wait_for_index(&mut client);
+
+    let changed = mdctrl_protocol::domain::document::topics::CHANGED;
+    let (scanned, configured) = (
+        workspace_domain::topics::SCAN_UPDATED,
+        workspace_domain::topics::CONFIG_CHANGED,
+    );
+    let (updated, failed) = (
+        mdctrl_protocol::domain::index::topics::UPDATED,
+        mdctrl_protocol::domain::index::topics::FAILED,
+    );
+    let recorded = history_domain::topics::CHANGED;
+    let topics = [
+        &changed,
+        &scanned,
+        &configured,
+        &updated,
+        &failed,
+        &recorded,
+    ];
+    let scopes = vec![EventScope::Workspace, EventScope::Document(path())];
+    client
+        .subscribe(scopes, Some(topics.map(Clone::clone).to_vec()))
+        .unwrap();
+
+    // Reads until all of these have arrived, in any order, and checks whatever comes.
+    let mut expect = |wanted: &[&EventTopic]| {
+        let mut missing: Vec<_> = wanted.to_vec();
+        while !missing.is_empty() {
+            let event = next_event(&mut client);
+            let text = serde_json::to_string(&event).unwrap();
+            assert!(!text.contains(&private), "{text}");
+            let scope = if event.topic == changed {
+                EventScope::Document(path())
+            } else {
+                EventScope::Workspace
+            };
+            assert_eq!(event.scope, scope, "{text}");
+            let payload = &event.payload;
+            let is_valid = match &event.topic {
+                topic if *topic == changed => {
+                    codec::decode_value::<DocumentChangedEvent>(payload).is_ok()
+                }
+                topic if *topic == scanned => {
+                    codec::decode_value::<WorkspaceScanUpdatedEvent>(payload).is_ok()
+                }
+                topic if *topic == configured => {
+                    codec::decode_value::<workspace_domain::WorkspaceConfigChangedEvent>(payload)
+                        .is_ok()
+                }
+                topic if *topic == updated => {
+                    codec::decode_value::<IndexUpdatedEvent>(payload).is_ok()
+                }
+                topic if *topic == failed => {
+                    codec::decode_value::<IndexFailedEvent>(payload).is_ok()
+                }
+                _ => codec::decode_value::<history_domain::HistoryChangedEvent>(payload).is_ok(),
+            };
+            assert!(is_valid, "{text}");
+            missing.retain(|topic| **topic != event.topic);
+        }
+    };
+    prepared.directory.write("a.md", "# Changed\n");
+    expect(&[&changed, &recorded, &updated]);
+    std::fs::rename(root.join("b.md"), root.join("c.md")).unwrap();
+    expect(&[&scanned]);
+    prepared
+        .directory
+        .write("mdctrl.toml", "[workspace]\nexclude = [\"c.md\"]\n");
+    expect(&[&configured]);
+    is_full.store(true, Ordering::SeqCst);
+    prepared.directory.write("a.md", "# Not indexed\n");
+    expect(&[&changed, &failed]);
+    client.close().unwrap();
+    handle.shutdown().unwrap();
+}
+
 /// The part of E-13 about rebuilds: whoever has asked for one can end it, and nobody else.
 #[test]
 fn a_client_controls_its_own_rebuild() {
@@ -1481,7 +1575,9 @@ fn a_client_learns_the_end_of_its_job_whenever_it_looks() {
 /// The second part of E-15: a client that has missed events finds out what is true.
 #[test]
 fn a_client_that_missed_events_recovers() {
-    let (prepared, gate) = prepare_index(IndexStep::Commit);
+    let (mut prepared, gate) = prepare_index(IndexStep::Commit);
+    let scan = Arc::new(Gate::default());
+    prepared.host.fs = gated(&scan);
     let names: Vec<_> = (0..10).map(|number| format!("d{number}.md")).collect();
     for name in &names {
         prepared.directory.write(name, "# 从前");
@@ -1492,6 +1588,8 @@ fn a_client_that_missed_events_recovers() {
     handle.shutdown().unwrap();
     prepared.directory.write("b.md", "# 任务");
 
+    // The request has to be first, or the server begins an update of its own after the scan.
+    scan.set(Some("mdctrl-scan"));
     gate.set(Some(INDEX_THREAD));
     let limits = RuntimeLimits {
         max_event_queue: 8,
@@ -1501,6 +1599,7 @@ fn a_client_that_missed_events_recovers() {
     let started = start_limited(&prepared.host, &options, limits, catalog(), build_services);
     let (handle, mut client, _) = connect(started);
     let job = update(&mut client, None).into_data().unwrap().job_id;
+    scan.set(None);
     let document = |name: &String| EventScope::Document(DocumentPath::new(name.clone()).unwrap());
     let mut scopes = vec![
         EventScope::Job(job.clone()),

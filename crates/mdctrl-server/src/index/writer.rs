@@ -72,6 +72,9 @@ pub(super) enum IndexMessage {
         answer: ModelAnswer,
     },
     Stop,
+    /// Is answered when everything that the thread has to tell about its work so far was sent.
+    #[cfg(test)]
+    Fence(std::sync::mpsc::Sender<()>),
 }
 
 /// Side of the dispatcher. Dropping it ends the thread at the next safe point.
@@ -84,6 +87,21 @@ impl IndexQueue {
     /// Returns the message when the thread has ended, which was reported.
     pub(super) fn send(&self, message: IndexMessage) -> Result<(), IndexMessage> {
         self.sender.send(message).map_err(|error| error.0)
+    }
+
+    /// Returns a function that waits until the reports of the thread have arrived. The status
+    /// alone does not tell that, because it changes a moment before.
+    #[cfg(test)]
+    pub(super) fn fence(&self) -> Box<dyn Fn()> {
+        let sender = self.sender.clone();
+        Box::new(move || {
+            let (done, passed) = channel();
+            // A thread that has ended sends nothing more.
+            if sender.send(IndexMessage::Fence(done)).is_ok() {
+                let result = passed.recv_timeout(Duration::from_secs(20));
+                assert_ne!(result, Err(RecvTimeoutError::Timeout), "the index is stuck");
+            }
+        })
     }
 }
 
@@ -266,6 +284,10 @@ impl Worker {
                 }
             }
             IndexMessage::Stop => self.cancel.cancel(),
+            #[cfg(test)]
+            IndexMessage::Fence(done) => {
+                let _ = done.send(());
+            }
         }
     }
 
