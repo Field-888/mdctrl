@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use mdctrl_cli::{CliEnv, CliIo, run};
+use mdctrl_server::{ServerOptions, StartupMode, start_embedded};
 use serde_json::Value;
 
 const VERSION: &str = concat!("mdctrl ", env!("CARGO_PKG_VERSION"), "\n");
@@ -98,6 +99,158 @@ fn run_binary(args: &[&str], cwd: &Path) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn real_server_drives_search_find_and_first_index() {
+    let cwd = TempDir::new("real-search");
+    let docs = cwd.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("alpha.md"), "# Alpha\n\nA needle in the body.\n").unwrap();
+    std::fs::write(docs.join("beta.md"), "# Beta\n\nOther text.\n").unwrap();
+
+    let (stdout, stderr, code) = run_entry(&["init", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["ok"], true);
+
+    // A small corpus on a fresh workspace builds the index and returns the hit.
+    let (stdout, stderr, code) = run_binary(&["search", "needle", "--json"], cwd.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    let envelope: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(envelope["ok"], true);
+    let hits = envelope["data"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["path"], "docs/alpha.md");
+    assert_eq!(hits[0]["title"], "Alpha");
+    assert!(
+        hits[0]["snippet"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("needle"))
+    );
+    assert!(envelope["data"]["index_version"].as_u64().unwrap() >= 1);
+    let first_version = envelope["data"]["index_version"].clone();
+
+    let (stdout, stderr, code) = run_binary(
+        &["search", "needle", "--json", "--path", "./docs/"],
+        cwd.path(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let prefixed: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(prefixed["data"]["hits"].as_array().unwrap().len(), 1);
+
+    let (stdout, stderr, code) = run_binary(
+        &["search", "needle", "--json", "--path", "other/"],
+        cwd.path(),
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let empty: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(empty["data"]["hits"].as_array().unwrap().is_empty());
+
+    let (stdout, stderr, code) = run_binary(&["search", "needle", "--no-color"], cwd.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("docs/alpha.md:3"));
+    assert!(stdout.contains("Alpha"));
+    assert!(stdout.contains("1 result, index version"));
+    assert!(!stdout.contains('\u{1b}'));
+
+    let (stdout, stderr, code) = run_binary(&["find", "alpha", "--json"], cwd.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    let found: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(found["ok"], true);
+    let hits = found["data"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["path"], "docs/alpha.md");
+    assert_eq!(found["data"]["page"]["total"], 1);
+
+    // After a document changes, the next real query observes a newer index version.
+    let first_version = first_version.as_u64().unwrap();
+    std::fs::write(
+        docs.join("alpha.md"),
+        "# Alpha\n\nA needle in the body. Fresh horizon added.\n",
+    )
+    .unwrap();
+    let (stdout, stderr, code) = run_binary(&["search", "horizon", "--json"], cwd.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    let updated: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(updated["ok"], true);
+    let hits = updated["data"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["path"], "docs/alpha.md");
+    assert!(updated["data"]["index_version"].as_u64().unwrap() > first_version);
+}
+
+#[test]
+fn open_starts_a_real_server_and_always_releases_the_lock() {
+    let cwd = TempDir::new("open-real");
+    let docs = cwd.path().join("docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("alpha.md"), "# Alpha\n\nBody.\n").unwrap();
+    let (_, _, code) = run_entry(&["init", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    // A piped process has no interactive terminal: open must report the terminal error,
+    // exit 1, and still close the session and release the workspace lock.
+    let (stdout, stderr, code) = run_binary(&["open", "docs/alpha.md"], cwd.path());
+    assert_eq!(code, Some(1));
+    assert!(stdout.is_empty());
+    assert!(stderr.starts_with("error[internal]: "));
+    assert!(stderr.contains("interactive terminal"));
+
+    let (stdout, stderr, code) = run_binary(&["status", "--json"], cwd.path());
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.is_empty());
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["ok"], true);
+
+    let (_, stderr, code) = run_binary(&["open", "docs/alpha.md"], cwd.path());
+    assert_eq!(code, Some(1));
+    assert!(!stderr.contains("workspace.locked"));
+
+    let missing = cwd.path().join("missing-workspace");
+    let (stdout, stderr, code) = run_binary(
+        &[
+            "open",
+            "docs/alpha.md",
+            "--workspace",
+            missing.to_str().unwrap(),
+        ],
+        cwd.path(),
+    );
+    assert_eq!(code, Some(3));
+    assert!(stdout.is_empty());
+    assert!(stderr.starts_with("error[workspace.not_found]: "));
+}
+
+#[test]
+fn a_locked_workspace_rejects_search_and_open_with_exit_three() {
+    let cwd = TempDir::new("locked");
+    let (_, _, code) = run_entry(&["init", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    let (handle, client) = start_embedded(ServerOptions {
+        root_hint: Some(cwd.path().to_path_buf()),
+        cwd: cwd.path().to_path_buf(),
+        mode: StartupMode::Full,
+    })
+    .unwrap();
+
+    let (stdout, stderr, code) = run_entry(&["search", "q", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::from(3));
+    assert!(stderr.is_empty());
+    let envelope: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], "workspace.locked");
+
+    let (stdout, stderr, code) = run_binary(&["open", "docs/a.md"], cwd.path());
+    assert_eq!(code, Some(3));
+    assert!(stdout.is_empty());
+    assert!(stderr.starts_with("error[workspace.locked]: "));
+
+    drop(client);
+    handle.shutdown().unwrap();
+    let (stdout, stderr, code) = run_entry(&["status", "--json"], cwd.path());
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(stderr.is_empty());
+    assert_eq!(serde_json::from_str::<Value>(&stdout).unwrap()["ok"], true);
+}
+
+#[test]
 fn help_and_version_are_available_without_a_server() {
     let cwd = TempDir::new("help");
     for args in [&[][..], &["--help"][..], &["-h"][..]] {
@@ -134,6 +287,7 @@ fn usage_errors_exit_two_and_never_write_a_json_envelope() {
         (&["bogus"][..], "unknown command: bogus"),
         (&["--workspace"][..], "missing value for --workspace"),
         (&["search"][..], "missing <query>"),
+        (&["open"][..], "missing <path> for open"),
         (&["search", "q", "--limit", "0"][..], "positive integer"),
         (
             &["open", "a.md", "--json"][..],
@@ -192,7 +346,7 @@ fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise()
         &["search", "q", "--json", "--path", "./docs/"][..],
     ] {
         let (stdout, stderr, code) = run_entry(args, cwd.path());
-        assert_eq!(code, ExitCode::FAILURE, "{args:?}");
+        assert_eq!(code, ExitCode::from(3), "{args:?}");
         assert!(stderr.is_empty(), "{args:?}: {stderr:?}");
         assert_eq!(stdout.lines().count(), 1, "{args:?}");
         let envelope: Value = serde_json::from_str(&stdout).unwrap();
@@ -200,7 +354,7 @@ fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise()
         assert_eq!(envelope["command"], args[0]);
         assert_eq!(envelope["ok"], false);
         assert!(envelope["data"].is_null());
-        assert_eq!(envelope["error"]["code"], "internal");
+        assert_eq!(envelope["error"]["code"], "workspace.not_found");
         assert!(
             envelope["error"]["message"]
                 .as_str()
@@ -223,10 +377,10 @@ fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise()
 
     for args in [&["status"][..], &["search", "q"][..]] {
         let (stdout, stderr, code) = run_entry(args, cwd.path());
-        assert_eq!(code, ExitCode::FAILURE, "{args:?}");
+        assert_eq!(code, ExitCode::from(3), "{args:?}");
         assert!(stdout.is_empty(), "{args:?}");
         assert!(
-            stderr.starts_with("error[internal]: "),
+            stderr.starts_with("error[workspace.not_found]: "),
             "{args:?}: {stderr:?}"
         );
     }
@@ -237,9 +391,11 @@ fn command_failures_write_one_envelope_in_json_mode_and_human_errors_otherwise()
     assert!(stderr.starts_with("error[workspace.not_found]: "));
 
     let (stdout, stderr, code) = run_entry(&["search", "q", "--json", "--verbose"], cwd.path());
-    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(code, ExitCode::from(3));
     assert!(stderr.contains("verbose: search query_bytes=1 limit=20"));
-    assert!(serde_json::from_str::<Value>(&stdout).is_ok());
+    let envelope: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(envelope["ok"], false);
+    assert_eq!(envelope["error"]["code"], "workspace.not_found");
 }
 
 #[test]
@@ -308,7 +464,6 @@ fn binary_and_entry_point_agree_on_representative_commands() {
         &["search", "--help"][..],
         &["open", "a.md", "--json"][..],
         &["init", "--json"][..],
-        &["status", "--json"][..],
         &["search", "q", "--path", "/docs", "--json"][..],
     ] {
         let (entry_out, entry_err, entry_code) = run_entry(args, cwd.path());
@@ -324,6 +479,38 @@ fn binary_and_entry_point_agree_on_representative_commands() {
         };
         assert_eq!(binary_code, entry_code, "{args:?}");
     }
+
+    // `status` succeeds now; compare the stable fields and ignore timestamps and pid.
+    let (entry_out, entry_err, entry_code) = run_entry(&["status", "--json"], cwd.path());
+    let (binary_out, binary_err, binary_code) = run_binary(&["status", "--json"], cwd.path());
+    assert_eq!(entry_code, ExitCode::SUCCESS);
+    assert_eq!(binary_code, Some(0));
+    assert!(entry_err.is_empty());
+    assert!(binary_err.is_empty());
+    let entry_status: Value = serde_json::from_str(&entry_out).unwrap();
+    let binary_status: Value = serde_json::from_str(&binary_out).unwrap();
+    assert_eq!(entry_status["ok"], true);
+    assert_eq!(binary_status["ok"], true);
+    assert_eq!(
+        normalize_status(entry_status),
+        normalize_status(binary_status)
+    );
+}
+
+fn normalize_status(mut value: Value) -> Value {
+    for pointer in [
+        "/data/workspace/updated_at",
+        "/data/workspace/scan_summary/updated_at",
+        "/data/workspace/lock/pid",
+        "/data/workspace/lock/started_at",
+        "/data/index/updated_at",
+        "/data/index/coverage/updated_at",
+    ] {
+        if let Some(slot) = value.pointer_mut(pointer) {
+            *slot = Value::Null;
+        }
+    }
+    value
 }
 
 #[test]

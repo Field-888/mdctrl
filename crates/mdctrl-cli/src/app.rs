@@ -35,14 +35,10 @@ pub(crate) fn cli_hello(required: Vec<PrimitiveId>) -> HelloProfile {
 ///
 /// Field order matters: the client is dropped before the handle.
 pub(crate) struct ServerSession {
-    client: EmbeddedClientAdapter,
+    pub(crate) client: EmbeddedClientAdapter,
     handle: ServerHandle,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by commands, clients tasks 4 and 8")
-)]
 impl ServerSession {
     /// Starts a server and opens the session.
     pub(crate) fn start(options: ServerOptions, hello: HelloProfile) -> Result<Self, CliFailure> {

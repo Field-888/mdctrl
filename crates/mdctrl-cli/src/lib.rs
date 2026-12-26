@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use cli::{Command, GlobalOptions};
-use error::{CliFailure, internal};
+use error::CliFailure;
 use output::CliEnvelope;
 
 /// Everything a command may use from its process. Tests pass their own values.
@@ -101,22 +101,10 @@ fn execute_command(
         }
         Command::Init => commands::init::run(&global, io),
         Command::Status => commands::status::run(&global, io),
-        Command::Open(args) => {
-            let _ = path::document_path(&args.path)?;
-            if global.verbose {
-                let _ = writeln!(io.err, "verbose: open pane={:?}", args.pane);
-            }
-            Err(placeholder("open", 8))
-        }
+        Command::Open(args) => commands::open::run(&global, io, &args),
         Command::Search(args) => commands::search::run(&global, io, &args),
         Command::Find(args) => commands::find::run(&global, io, &args),
     }
-}
-
-fn placeholder(command: &str, task: u8) -> CliFailure {
-    CliFailure::from_error(internal(format!(
-        "{command} is implemented in clients task {task}"
-    )))
 }
 
 fn write_failure(

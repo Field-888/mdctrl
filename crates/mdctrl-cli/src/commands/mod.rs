@@ -5,6 +5,7 @@ use crate::error::CliFailure;
 
 pub(crate) mod find;
 pub(crate) mod init;
+pub(crate) mod open;
 pub(crate) mod search;
 pub(crate) mod status;
 
