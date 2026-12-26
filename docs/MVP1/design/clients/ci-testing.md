@@ -36,15 +36,15 @@ cargo test --workspace
 cargo doc --workspace --no-deps
 ```
 
-MVP1 实施阶段新增/强化的检查（写入 CI 前先在对应任务 PR 中实现）：
+MVP1 实施阶段新增/强化的检查（已在对应任务 PR 中实现）：
 
 | 检查 | 命令/方式 | 目的 | 失败处理 |
 | --- | --- | --- | --- |
 | 客户端单元/契约/集成测试 | `cargo test --workspace`（目标 crate 的 `#[test]`、`tests/`） | 覆盖 TUI、CLI、transport/policy | 阻断 |
 | CLI 进程级契约 | `cargo test -p mdctrl-cli --test cli`（`assert_cmd`） | 校验真实二进制参数、stdout/stderr、退出码 | 阻断 |
-| 文档链接与格式检查 | `python3 scripts/check_docs.py`（待新增，纯标准库） | 校验 `docs/**/*.md` 相对链接、锚点、代码围栏、UTF-8/空白 | 阻断 |
+| 文档链接与格式检查 | `python3 scripts/check_docs.py` 与 `--self-test`（纯标准库） | 校验 `docs/**/*.md` 相对链接、锚点、代码围栏、UTF-8/空白与 JSON 围栏 | 阻断 |
 | 版本 smoke | `cargo run -p mdctrl-cli -- --version` | 确认二进制可构建并输出版本 | 阻断 |
-| MSRV 检查 | `cargo +1.92.0 check --workspace`（新增 job 或步骤） | 保持 AGENTS/MSRV 约束 | 阻断（若 CI 工具链支持） |
+| MSRV 检查 | `cargo +1.92.0 check --workspace`（独立 `msrv` job） | 保持 AGENTS/MSRV 约束 | 阻断（若 CI 工具链支持） |
 | `insta` 快照策略 | CI 环境 `INSTA_UPDATE=no` | 禁止 CI 自动写入快照 | 阻断 |
 | 文档示例/JSON 校验 | 由 `cargo test` 中契约测试与 `check_docs.py` 共同覆盖 | 防止 `--json` 示例漂移 | 阻断 |
 

@@ -10,12 +10,14 @@ use mdctrl_protocol::domain::document::{
     self, DocumentBacklinks, DocumentListReply, DocumentListRequest, DocumentMetadata,
     DocumentOutline, DocumentSummary, DocumentViewRequest,
 };
+use mdctrl_protocol::domain::history::warnings::LAGGED as HISTORY_LAGGED;
 use mdctrl_protocol::domain::index::{
     self, IndexRebuildPrimitive, IndexState, IndexUpdatePrimitive,
 };
 use mdctrl_protocol::domain::search::{
-    SearchFindReply, SearchFindRequest, SearchQueryReply, SearchQueryRequest,
+    SearchFindReply, SearchFindRequest, SearchQueryReply, SearchQueryRequest, SearchSnippet,
 };
+use mdctrl_protocol::domain::view::View;
 use mdctrl_protocol::domain::workspace;
 use mdctrl_protocol::runtime::{JobInfo, JobState, ThemeMode};
 use mdctrl_protocol::{
@@ -34,9 +36,10 @@ use crate::backend::{
 use crate::input::{self, Action, ConfirmKind, InputMode, KeyMap, SearchKind};
 use crate::pane::{LayoutBounds, PaneLayout, Rect, compute_layout};
 use crate::raster::{
-    CellGrid, RenderInput, display_width, fit_width, render_view_with_diagnostics, sanitize,
-    truncate_to_width,
+    CellGrid, RenderHighlight, RenderInput, display_width, fit_width, render_view_with_diagnostics,
+    sanitize, truncate_to_width,
 };
+use crate::state::jump::{JumpCheck, JumpObservation, JumpVerdict, MetadataJumpInfo};
 use crate::state::search::SEARCH_PAGE_SIZE;
 use crate::state::{ContextTab, DirtyFlags, DocumentViewState, Location, PaneId, ViewSession};
 use crate::terminal::{TerminalCapabilities, TerminalIo};
@@ -56,6 +59,9 @@ const INDEX_PANEL_POLL: Duration = Duration::from_millis(500);
 const INDEX_IDLE_POLL: Duration = Duration::from_secs(2);
 const INDEX_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_INDEX_RETRIES: u8 = 5;
+const READ_RETRY_DELAY: Duration = Duration::from_millis(200);
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(50);
+const HISTORY_LAGGED_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
 enum Pending {
@@ -80,6 +86,7 @@ enum Pending {
         anchor: Option<AnchorId>,
         version: Option<DocumentVersion>,
         source_span: Option<SourceSpan>,
+        attempt: u8,
     },
     DocumentOutline {
         path: DocumentPath,
@@ -94,6 +101,7 @@ enum Pending {
         kind: SearchKind,
         sequence: u64,
         offset: u32,
+        attempt: u8,
     },
     JobAccepted {
         rebuild: bool,
@@ -131,6 +139,25 @@ struct IndexRetry {
     attempt: u8,
 }
 
+#[derive(Clone, Debug)]
+struct ViewRetry {
+    at: Instant,
+    latest: bool,
+    version: Option<DocumentVersion>,
+    source_span: Option<SourceSpan>,
+    start_line: u32,
+    anchor: Option<AnchorId>,
+    attempt: u8,
+}
+
+#[derive(Clone, Debug)]
+struct SearchRetry {
+    at: Instant,
+    kind: SearchKind,
+    offset: u32,
+    attempt: u8,
+}
+
 /// Runs the synchronous interface loop. The caller has already entered the
 /// terminal and is responsible for restoring it.
 pub(crate) fn run_loop(
@@ -161,7 +188,11 @@ struct EventLoop<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> {
     finished_jobs: BTreeSet<JobId>,
     job_subscriptions: BTreeMap<JobId, SubscriptionId>,
     index_poll_at: Option<Instant>,
+    history_poll_at: Option<Instant>,
     index_retry: Option<IndexRetry>,
+    view_retry: Option<ViewRetry>,
+    search_retry: Option<SearchRetry>,
+    resize_debounce: Option<Instant>,
     idempotency_counter: u64,
     tree_load: Option<TreeLoad>,
     tree_load_counter: u64,
@@ -172,6 +203,7 @@ struct EventLoop<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> {
     anchor_retry_used: bool,
     pending_open_span: Option<(DocumentPath, SourceSpan)>,
     pending_open_start: Option<(DocumentPath, u32)>,
+    pending_link_select: Option<i32>,
     view_height_limit: Option<u32>,
     last_cursor: Option<(u16, u16)>,
 }
@@ -229,7 +261,11 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             finished_jobs: BTreeSet::new(),
             job_subscriptions: BTreeMap::new(),
             index_poll_at: None,
+            history_poll_at: None,
             index_retry: None,
+            view_retry: None,
+            search_retry: None,
+            resize_debounce: None,
             idempotency_counter: 0,
             tree_load: None,
             tree_load_counter: 0,
@@ -240,6 +276,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             anchor_retry_used: false,
             pending_open_span: None,
             pending_open_start: None,
+            pending_link_select: None,
             view_height_limit: None,
             last_cursor: None,
         })
@@ -345,12 +382,19 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         self.send_request(workspace_request, Pending::SubscribeWorkspace)
     }
 
+    fn send_request_result(
+        &mut self,
+        request: UiRequest,
+        pending: Pending,
+    ) -> Result<(), BackendError> {
+        let id = self.backend.send(request)?;
+        self.pending.insert(id, pending);
+        Ok(())
+    }
+
     fn send_request(&mut self, request: UiRequest, pending: Pending) -> Option<TuiOutcome> {
-        match self.backend.send(request) {
-            Ok(id) => {
-                self.pending.insert(id, pending);
-                None
-            }
+        match self.send_request_result(request, pending) {
+            Ok(()) => None,
             Err(BackendError::Disconnected | BackendError::InvalidState) => {
                 Some(TuiOutcome::ServerClosed)
             }
@@ -362,6 +406,16 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 self.state.set_status("server busy; retry shortly");
                 None
             }
+        }
+    }
+
+    fn overloaded_error() -> ErrorInfo {
+        ErrorInfo {
+            code: mdctrl_protocol::runtime::errors::OVERLOADED.clone(),
+            message: "too many open requests".to_owned(),
+            retryable: true,
+            details: None,
+            hint: None,
         }
     }
 
@@ -571,7 +625,21 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 None
             }
             UiResponse::WorkspaceStatus(reply) => {
+                let has_history_lag = reply
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.code == HISTORY_LAGGED);
+                let has_error = reply.error.is_some();
                 self.apply_reply_metadata(&reply);
+                if !has_error {
+                    if has_history_lag {
+                        self.history_poll_at = Some(Instant::now() + HISTORY_LAGGED_POLL);
+                    } else {
+                        self.clear_history_lag_warning();
+                    }
+                } else {
+                    self.schedule_history_lag_poll();
+                }
                 match reply.data {
                     Some(status) => {
                         self.state.workspace_status = Some(status);
@@ -765,6 +833,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             self.state
                 .dirty
                 .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+            self.refresh_jump_from_document();
             return;
         }
         if let Some(metadata) = reply.data {
@@ -776,6 +845,91 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             self.state
                 .dirty
                 .set(DirtyFlags::CONTEXT | DirtyFlags::STATUS);
+            self.refresh_jump_from_document();
+        }
+    }
+
+    fn refresh_jump_from_document(&mut self) {
+        let view = self
+            .state
+            .document
+            .as_ref()
+            .and_then(|document| document.view.clone());
+        if let Some(view) = view {
+            self.refresh_jump(&view);
+        }
+    }
+
+    fn refresh_jump(&mut self, view: &View) {
+        if self.state.path.as_ref() != Some(&view.document) {
+            return;
+        }
+        let metadata = {
+            let metadata = &self.state.context.metadata;
+            if metadata.error.is_some() {
+                MetadataJumpInfo {
+                    unavailable: true,
+                    ..MetadataJumpInfo::default()
+                }
+            } else {
+                MetadataJumpInfo {
+                    path: metadata
+                        .summary
+                        .as_ref()
+                        .map(|summary| summary.path.clone()),
+                    version: metadata
+                        .summary
+                        .as_ref()
+                        .and_then(|summary| summary.version.clone()),
+                    frontmatter_present: metadata
+                        .frontmatter
+                        .as_ref()
+                        .is_some_and(|frontmatter| !frontmatter.is_empty()),
+                    unavailable: false,
+                }
+            }
+        };
+        let observation = {
+            let Some(document) = self.state.document.as_mut() else {
+                return;
+            };
+            let Some(jump) = document.jump.as_mut() else {
+                return;
+            };
+            jump.observe(view, &metadata)
+        };
+        self.apply_jump_observation(observation);
+    }
+
+    fn apply_jump_observation(&mut self, observation: JumpObservation) {
+        if observation.metadata_hit {
+            if observation.metadata_changed || self.state.context_tab != ContextTab::Metadata {
+                self.state.context_tab = ContextTab::Metadata;
+                let narrow = !self.current_layout().shows_inline(PaneId::Context);
+                let message = if narrow {
+                    "hit may be in metadata; press m to view"
+                } else {
+                    "hit may be in metadata"
+                };
+                self.push_toast(message);
+                self.state
+                    .dirty
+                    .set(DirtyFlags::CONTEXT | DirtyFlags::DOCUMENT | DirtyFlags::STATUS);
+            }
+            return;
+        }
+        if observation.verdict_changed {
+            match observation.verdict {
+                JumpVerdict::Match => {}
+                JumpVerdict::Mismatch => self.push_toast("position may have changed"),
+                JumpVerdict::Unknown => self.push_toast("cannot confirm hit position"),
+            }
+        }
+    }
+
+    fn clear_jump(&mut self) {
+        if let Some(document) = self.state.document.as_mut() {
+            document.jump = None;
         }
     }
 
@@ -888,13 +1042,68 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         }
     }
 
+    fn history_lag_active(&self) -> bool {
+        self.state
+            .warnings
+            .iter()
+            .any(|warning| warning.code == HISTORY_LAGGED)
+    }
+
+    fn schedule_history_lag_poll(&mut self) {
+        if self.history_lag_active()
+            && self.history_poll_at.is_none()
+            && !self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::WorkspaceStatus))
+        {
+            self.history_poll_at = Some(Instant::now() + HISTORY_LAGGED_POLL);
+        }
+    }
+
+    fn clear_history_lag_warning(&mut self) {
+        let had_warning = self.history_lag_active();
+        self.state
+            .warnings
+            .retain(|warning| warning.code != HISTORY_LAGGED);
+        self.history_poll_at = None;
+        if had_warning {
+            self.state.dirty.set(DirtyFlags::STATUS);
+        }
+    }
+
     fn store_warnings(&mut self, warnings: &[Warning]) {
+        let mut toast: Option<Warning> = None;
+        let mut has_history_lag = false;
         for warning in warnings {
-            if self.state.warnings.len() < 64 {
+            if warning.code == HISTORY_LAGGED {
+                let was_active = self.history_lag_active();
+                self.state
+                    .warnings
+                    .retain(|existing| existing.code != HISTORY_LAGGED);
                 self.state.warnings.push(warning.clone());
+                if !was_active {
+                    toast.get_or_insert_with(|| warning.clone());
+                }
+                has_history_lag = true;
+            } else if !self
+                .state
+                .warnings
+                .iter()
+                .any(|existing| existing.code == warning.code)
+            {
+                if self.state.warnings.len() < 64 {
+                    self.state.warnings.push(warning.clone());
+                }
+                if toast.is_none() {
+                    toast = Some(warning.clone());
+                }
             }
         }
-        if let Some(warning) = warnings.first() {
+        if has_history_lag {
+            self.schedule_history_lag_poll();
+        }
+        if let Some(warning) = toast {
             self.push_toast(format!("{}: {}", warning.code, warning.message));
         }
         self.state.dirty.set(DirtyFlags::STATUS);
@@ -1025,6 +1234,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             anchor,
             version,
             source_span,
+            attempt,
         }) = pending
         else {
             return;
@@ -1037,6 +1247,29 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 document.path == path && document.requested_generation == expected_generation
             });
             if !is_current {
+                return;
+            }
+            if attempt == 0
+                && matches!(
+                    error.code.as_ref(),
+                    "runtime.timeout" | "runtime.overloaded"
+                )
+            {
+                if let Some(document) = self.state.document.as_mut() {
+                    document.pending = false;
+                    document.stale = false;
+                }
+                self.view_retry = Some(ViewRetry {
+                    at: Instant::now() + READ_RETRY_DELAY,
+                    latest,
+                    version,
+                    source_span,
+                    start_line,
+                    anchor,
+                    attempt: 1,
+                });
+                self.state
+                    .set_status(format!("{}: retrying document view", error.code));
                 return;
             }
             if error.code == mdctrl_protocol::base::error::LIMIT_EXCEEDED {
@@ -1103,6 +1336,13 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
             return;
         }
+        let jump_view = self
+            .state
+            .document
+            .as_ref()
+            .is_some_and(|document| document.jump.is_some())
+            .then(|| view.clone());
+        let pending_link = self.pending_link_select;
         let mut accepted = false;
         if let Some(document) = self.state.document.as_mut()
             && document.path == path
@@ -1110,7 +1350,10 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         {
             document.pending = false;
             document.stale = false;
-            document.selected_link = None;
+            document.selected_link = pending_link.and_then(|direction| {
+                let count = crate::links::link_groups(&view).len();
+                (count > 0).then(|| if direction >= 0 { 0 } else { count - 1 })
+            });
             let version_changed = document
                 .view
                 .as_ref()
@@ -1131,6 +1374,12 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         }
         if !accepted {
             return;
+        }
+        if pending_link.is_some() {
+            self.pending_link_select = None;
+        }
+        if let Some(view) = jump_view {
+            self.refresh_jump(&view);
         }
         if anchor.is_some() {
             self.anchor_retry_used = false;
@@ -1164,6 +1413,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             kind,
             sequence,
             offset,
+            attempt,
         }) = pending
         else {
             return;
@@ -1172,16 +1422,21 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             return;
         }
         self.apply_reply_metadata(&reply);
-        let Some(session) = self.state.search.as_mut() else {
-            return;
-        };
-        if session.kind != SearchKind::FullText {
+        if self
+            .state
+            .search
+            .as_ref()
+            .is_none_or(|session| session.kind != SearchKind::FullText)
+        {
             return;
         }
         if let Some(error) = reply.error {
-            session.fail(error);
+            self.apply_search_failure(kind, offset, attempt, error);
         } else if let Some(data) = reply.data {
-            session.apply_query(data, offset);
+            if let Some(session) = self.state.search.as_mut() {
+                session.apply_query(data, offset);
+            }
+            self.search_retry = None;
         }
         self.state
             .dirty
@@ -1197,6 +1452,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             kind,
             sequence,
             offset,
+            attempt,
         }) = pending
         else {
             return;
@@ -1205,23 +1461,66 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             return;
         }
         self.apply_reply_metadata(&reply);
-        let Some(session) = self.state.search.as_mut() else {
-            return;
-        };
-        if session.kind != SearchKind::FileName {
+        if self
+            .state
+            .search
+            .as_ref()
+            .is_none_or(|session| session.kind != SearchKind::FileName)
+        {
             return;
         }
         if let Some(error) = reply.error {
-            session.fail(error);
+            self.apply_search_failure(kind, offset, attempt, error);
         } else if let Some(data) = reply.data {
-            session.apply_find(data, offset);
+            if let Some(session) = self.state.search.as_mut() {
+                session.apply_find(data, offset);
+            }
+            self.search_retry = None;
         }
         self.state
             .dirty
             .set(DirtyFlags::OVERLAY | DirtyFlags::STATUS);
     }
 
+    fn apply_search_failure(
+        &mut self,
+        kind: SearchKind,
+        offset: u32,
+        attempt: u8,
+        error: ErrorInfo,
+    ) {
+        let transient = matches!(
+            error.code.as_ref(),
+            "runtime.timeout" | "runtime.overloaded"
+        );
+        let mut retry = None;
+        if let Some(session) = self.state.search.as_mut() {
+            let limit_reduced = error.code == mdctrl_protocol::base::error::LIMIT_EXCEEDED
+                && session.reduce_page_limit();
+            session.fail(error.clone());
+            if limit_reduced {
+                session.offset = 0;
+                retry = Some((0u32, 0u8));
+            } else if transient && attempt == 0 {
+                retry = Some((offset, 1u8));
+            }
+        }
+        if let Some((offset, attempt)) = retry {
+            self.search_retry = Some(SearchRetry {
+                at: Instant::now() + READ_RETRY_DELAY,
+                kind,
+                offset,
+                attempt,
+            });
+            self.state
+                .set_status(format!("{}: retrying search", error.code));
+        } else {
+            self.search_retry = None;
+        }
+    }
+
     fn cancel_pending_search(&mut self) {
+        self.search_retry = None;
         self.search_sequence = self.search_sequence.saturating_add(1);
         let ids: Vec<RequestId> = self
             .pending
@@ -1475,7 +1774,11 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                     self.request_metadata(&path);
                     let _ = self.send_document_view(true);
                     if changed.history_state == HistoryState::Lagged {
-                        self.push_toast("history is lagging behind");
+                        self.store_warnings(&[Warning {
+                            code: HISTORY_LAGGED,
+                            message: "some changes are not recorded in the history yet".to_owned(),
+                            details: None,
+                        }]);
                     }
                     self.state
                         .dirty
@@ -1518,6 +1821,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
             BackendEvent::IndexUpdated(_) => {
                 self.send_index_status();
+                self.clear_jump();
                 self.state.context.backlinks.mark_stale();
                 if let Some(path) = self.state.path.clone() {
                     self.request_backlinks(&path);
@@ -1766,10 +2070,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 Ok(None)
             }
             Action::SelectLink { delta } => {
-                if let Some(document) = self.state.document.as_mut() {
-                    document.select_link(delta);
-                }
-                self.state.dirty.set(DirtyFlags::DOCUMENT);
+                self.select_link(delta);
                 Ok(None)
             }
             Action::ActivateLink => {
@@ -1779,6 +2080,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             Action::StartSearch(kind) => {
                 self.cancel_pending_search();
                 self.search_deadline = None;
+                self.clear_jump();
                 self.state.search_input.clear();
                 self.state.search = Some(crate::state::SearchSession::new(kind));
                 self.state.push_mode(InputMode::Search(kind), None);
@@ -1790,6 +2092,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             Action::SearchInput(event) => {
                 self.state.search_input.apply(&event);
                 self.cancel_pending_search();
+                self.clear_jump();
                 if let Some(session) = self.state.search.as_mut() {
                     session.loading = false;
                     session.error = None;
@@ -1987,9 +2290,19 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             self.state.reset_mode();
         }
         let span = hit.jump_span();
+        let jump = hit.snippet.as_ref().and_then(|snippet| {
+            JumpCheck::snippet(
+                SearchSnippet {
+                    text: snippet.text.clone(),
+                    source_span: snippet.source_span,
+                    highlights: snippet.highlights.clone(),
+                },
+                true,
+            )
+        });
         let path = hit.path;
         let _ = match span {
-            Some(span) => self.open_path_with_span_history(path, span, confirm),
+            Some(span) => self.open_path_with_jump_history(path, span, jump, confirm),
             None => self.open_path(path, confirm),
         };
         self.state
@@ -2018,6 +2331,10 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             return Ok(());
         }
         self.view_height_limit = None;
+        self.pending_link_select = None;
+        if let Some(document) = self.state.document.as_mut() {
+            document.selected_link = None;
+        }
         if let InputMode::Panel(pane) = self.state.mode {
             let layout = self.layout_for_focus(pane);
             if layout.shows_inline(pane) {
@@ -2027,10 +2344,13 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             }
         }
         self.normalize_focus();
-        if let Some(document) = self.state.document.as_ref()
-            && document.view.is_some()
+        if self
+            .state
+            .document
+            .as_ref()
+            .is_some_and(|document| document.view.is_some())
         {
-            let _ = self.send_document_view(false);
+            self.resize_debounce = Some(Instant::now() + RESIZE_DEBOUNCE);
         }
         self.state.dirty.set(DirtyFlags::ALL);
         Ok(())
@@ -2061,17 +2381,14 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         self.pending_open_start = None;
         self.anchor_to_resolve = None;
         self.anchor_retry_used = false;
-        self.open_path_without_history(path)
+        self.open_path_without_history(path, None)
     }
 
-    fn open_path_with_span(&mut self, path: DocumentPath, span: SourceSpan) -> Option<TuiOutcome> {
-        self.open_path_with_span_history(path, span, true)
-    }
-
-    fn open_path_with_span_history(
+    fn open_path_with_jump_history(
         &mut self,
         path: DocumentPath,
         span: SourceSpan,
+        jump: Option<JumpCheck>,
         push_history: bool,
     ) -> Option<TuiOutcome> {
         if push_history
@@ -2088,10 +2405,15 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         self.pending_open_start = Some((path.clone(), 0));
         self.anchor_to_resolve = None;
         self.anchor_retry_used = false;
-        self.open_path_without_history(path)
+        self.open_path_without_history(path, jump)
     }
 
-    fn open_path_without_history(&mut self, path: DocumentPath) -> Option<TuiOutcome> {
+    fn open_path_without_history(
+        &mut self,
+        path: DocumentPath,
+        jump: Option<JumpCheck>,
+    ) -> Option<TuiOutcome> {
+        self.view_retry = None;
         let changed = self.state.path.as_ref() != Some(&path);
         if changed {
             self.view_height_limit = None;
@@ -2116,6 +2438,9 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             self.state.tree.select_document(&path);
         } else {
             self.state.open_document(path.clone(), ViewGeneration(0));
+        }
+        if let Some(document) = self.state.document.as_mut() {
+            document.jump = jump;
         }
         if let Some((_, line)) = self
             .pending_open_start
@@ -2223,6 +2548,26 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         start_line: u32,
         anchor: Option<AnchorId>,
     ) -> Option<TuiOutcome> {
+        self.view_retry = None;
+        self.send_document_view_with_attempt(
+            latest,
+            version_override,
+            source_span,
+            start_line,
+            anchor,
+            0,
+        )
+    }
+
+    fn send_document_view_with_attempt(
+        &mut self,
+        latest: bool,
+        version_override: Option<DocumentVersion>,
+        source_span: Option<SourceSpan>,
+        start_line: u32,
+        anchor: Option<AnchorId>,
+        attempt: u8,
+    ) -> Option<TuiOutcome> {
         let path = self.state.document.as_ref()?.path.clone();
         let (width, height) = self.document_viewport_size()?;
         let version = version_override.or_else(|| {
@@ -2254,30 +2599,63 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             source_position: None,
             source_span,
         };
-        self.send_request(
+        let result = self.send_request_result(
             UiRequest::DocumentView {
                 request,
                 generation,
             },
             Pending::DocumentView {
-                path,
+                path: path.clone(),
                 generation,
                 width,
                 height,
                 start_line,
                 latest,
-                anchor,
+                anchor: anchor.clone(),
+                version: version.clone(),
+                source_span,
+                attempt,
+            },
+        );
+        let Err(error) = result else {
+            return None;
+        };
+        if let Some(document) = self.state.document.as_mut() {
+            document.pending = false;
+            document.stale = false;
+        }
+        let info = match error {
+            BackendError::Disconnected | BackendError::InvalidState => {
+                return Some(TuiOutcome::ServerClosed);
+            }
+            BackendError::Busy => Self::overloaded_error(),
+            BackendError::Protocol(info) => info,
+        };
+        if attempt == 0 && matches!(info.code.as_ref(), "runtime.timeout" | "runtime.overloaded") {
+            self.view_retry = Some(ViewRetry {
+                at: Instant::now() + READ_RETRY_DELAY,
+                latest,
                 version,
                 source_span,
-            },
-        )
+                start_line,
+                anchor,
+                attempt: 1,
+            });
+            self.state
+                .set_status(format!("{}: retrying document view", info.code));
+        } else {
+            self.state.set_error(&info);
+        }
+        None
     }
 
     fn scroll_document(&mut self, delta: i32) {
+        self.pending_link_select = None;
         let Some(document) = self.state.document.as_mut() else {
             return;
         };
         document.scroll_by(delta);
+        document.selected_link = None;
         let should_request = document.view.is_some() && !document.pending;
         self.state
             .dirty
@@ -2288,10 +2666,12 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
     }
 
     fn scroll_document_edge(&mut self, end: bool) {
+        self.pending_link_select = None;
         let Some(document) = self.state.document.as_mut() else {
             return;
         };
         document.scroll_to_edge(end);
+        document.selected_link = None;
         let should_request = document.view.is_some() && !document.pending;
         self.state
             .dirty
@@ -2316,12 +2696,76 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             })
         };
         if let Some(cached) = cached {
+            let selected = self.pending_link_select.take().and_then(|direction| {
+                let count = crate::links::link_groups(&cached).len();
+                (count > 0).then(|| if direction >= 0 { 0 } else { count - 1 })
+            });
             if let Some(document) = self.state.document.as_mut() {
                 document.view = Some(cached);
+                document.selected_link = selected;
             }
+            self.state.dirty.set(DirtyFlags::DOCUMENT);
             return;
         }
         let _ = self.send_document_view(false);
+    }
+
+    fn select_link(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let Some((count, current, scroll, total_lines, page)) =
+            self.state.document.as_ref().and_then(|document| {
+                let view = document.view.as_ref()?;
+                Some((
+                    crate::links::link_groups(view).len(),
+                    document.selected_link,
+                    document.scroll,
+                    view.total_lines,
+                    view.viewport.height.max(1),
+                ))
+            })
+        else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let next = match current {
+            None => Some(if delta > 0 { 0 } else { count - 1 }),
+            Some(index) => {
+                let candidate = i64::try_from(index).unwrap_or(i64::MAX) + i64::from(delta);
+                (candidate >= 0 && candidate < i64::try_from(count).unwrap_or(i64::MAX))
+                    .then_some(candidate as usize)
+            }
+        };
+        if let Some(next) = next {
+            if let Some(document) = self.state.document.as_mut() {
+                document.selected_link = Some(next);
+            }
+            self.state.dirty.set(DirtyFlags::DOCUMENT);
+            return;
+        }
+        let direction = delta.signum();
+        let can_scroll = if direction > 0 {
+            scroll.saturating_add(page) < total_lines
+        } else {
+            scroll > 0
+        };
+        if !can_scroll {
+            return;
+        }
+        self.pending_link_select = Some(direction);
+        if let Some(document) = self.state.document.as_mut() {
+            document.selected_link = None;
+            document.scroll = if direction > 0 {
+                document.scroll.saturating_add(page)
+            } else {
+                document.scroll.saturating_sub(page)
+            };
+        }
+        self.state.dirty.set(DirtyFlags::DOCUMENT);
+        self.request_scrolled_view();
     }
 
     fn selected_link(
@@ -2329,14 +2773,11 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         document: &DocumentViewState,
     ) -> Option<mdctrl_protocol::domain::view::ViewLink> {
         let selected = document.selected_link?;
-        document
-            .view
-            .as_ref()?
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .filter_map(|span| span.link.clone())
+        let view = document.view.as_ref()?;
+        crate::links::link_groups(view)
+            .into_iter()
             .nth(selected)
+            .map(|group| group.link)
     }
 
     fn activate_selected_link(&mut self) {
@@ -2371,7 +2812,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                     if self.state.path.as_ref() == Some(&path) {
                         self.request_outline(&path);
                     } else {
-                        let _ = self.open_path_without_history(path);
+                        let _ = self.open_path_without_history(path, None);
                     }
                 } else {
                     let _ = self.open_path(path, true);
@@ -2420,7 +2861,16 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 else {
                     return;
                 };
-                let _ = self.open_path_with_span(backlink.source, backlink.source_span);
+                let Some(target) = self.state.path.clone() else {
+                    return;
+                };
+                let jump = JumpCheck::link_to(target, backlink.source_span);
+                let _ = self.open_path_with_jump_history(
+                    backlink.source,
+                    backlink.source_span,
+                    Some(jump),
+                    true,
+                );
             }
             ContextTab::Metadata => {}
         }
@@ -2472,7 +2922,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         self.pending_open_span = location
             .source_span
             .map(|span| (location.path.clone(), span));
-        self.open_path_without_history(location.path)
+        self.open_path_without_history(location.path, None)
     }
 
     fn next_timeout(&self, now: Instant) -> Duration {
@@ -2489,8 +2939,24 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             let until = deadline.saturating_duration_since(now);
             timeout = timeout.min(until);
         }
+        if let Some(deadline) = self.history_poll_at {
+            let until = deadline.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
         if let Some(retry) = &self.index_retry {
             let until = retry.at.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
+        if let Some(retry) = &self.view_retry {
+            let until = retry.at.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
+        if let Some(retry) = &self.search_retry {
+            let until = retry.at.saturating_duration_since(now);
+            timeout = timeout.min(until);
+        }
+        if let Some(deadline) = self.resize_debounce {
+            let until = deadline.saturating_duration_since(now);
             timeout = timeout.min(until);
         }
         if let Some(expiry) = self.state.toasts.iter().map(|toast| toast.expires_at).min() {
@@ -2502,6 +2968,36 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
 
     fn prune_timers(&mut self, now: Instant) {
         self.state.prune_toasts(now);
+        if let Some(retry) = self.view_retry.clone()
+            && now >= retry.at
+        {
+            self.view_retry = None;
+            let _ = self.send_document_view_with_attempt(
+                retry.latest,
+                retry.version,
+                retry.source_span,
+                retry.start_line,
+                retry.anchor,
+                retry.attempt,
+            );
+        }
+        if let Some(retry) = self.search_retry.clone()
+            && now >= retry.at
+        {
+            self.search_retry = None;
+            self.send_search_request_with_attempt(retry.kind, retry.offset, retry.attempt);
+        }
+        if self.resize_debounce.is_some_and(|deadline| now >= deadline) {
+            self.resize_debounce = None;
+            if self
+                .state
+                .document
+                .as_ref()
+                .is_some_and(|document| document.view.is_some())
+            {
+                let _ = self.send_document_view(false);
+            }
+        }
         if self.search_deadline.is_some_and(|deadline| now >= deadline) {
             self.search_deadline = None;
             if let InputMode::Search(kind) = self.state.mode {
@@ -2529,12 +3025,29 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 self.schedule_index_poll(true);
             }
         }
+        if self.history_poll_at.is_some_and(|deadline| now >= deadline) {
+            self.history_poll_at = None;
+            if self.history_lag_active()
+                && !self
+                    .pending
+                    .values()
+                    .any(|pending| matches!(pending, Pending::WorkspaceStatus))
+            {
+                let _ = self.send_request(UiRequest::WorkspaceStatus, Pending::WorkspaceStatus);
+                self.schedule_history_lag_poll();
+            }
+        }
         self.maybe_refresh_tree();
     }
 
     fn send_search_request(&mut self, kind: SearchKind, offset: u32) {
+        self.send_search_request_with_attempt(kind, offset, 0);
+    }
+
+    fn send_search_request_with_attempt(&mut self, kind: SearchKind, offset: u32, attempt: u8) {
         let query = self.state.search_input.text().to_owned();
         self.cancel_pending_search();
+        self.clear_jump();
         if query.is_empty() {
             if let Some(session) = self.state.search.as_mut() {
                 session.clear_results();
@@ -2556,10 +3069,12 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             session.begin_request(offset);
         }
         let sequence = self.search_sequence;
-        let page = PageRequest {
-            offset,
-            limit: SEARCH_PAGE_SIZE,
-        };
+        let limit = self
+            .state
+            .search
+            .as_ref()
+            .map_or(SEARCH_PAGE_SIZE, |session| session.page_limit);
+        let page = PageRequest { offset, limit };
         let request = match kind {
             SearchKind::FileName => UiRequest::SearchFind {
                 request: SearchFindRequest {
@@ -2576,14 +3091,29 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 },
             },
         };
-        let _ = self.send_request(
+        let result = self.send_request_result(
             request,
             Pending::Search {
                 kind,
                 sequence,
                 offset,
+                attempt,
             },
         );
+        if let Err(error) = result {
+            let info = match error {
+                BackendError::Disconnected | BackendError::InvalidState => {
+                    if let Some(session) = self.state.search.as_mut() {
+                        session.loading = false;
+                    }
+                    self.state.set_status("session closed");
+                    return;
+                }
+                BackendError::Busy => Self::overloaded_error(),
+                BackendError::Protocol(info) => info,
+            };
+            self.apply_search_failure(kind, offset, attempt, info);
+        }
         if !self
             .pending
             .values()
@@ -2792,7 +3322,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         grid: &mut CellGrid,
         rect: Rect,
         muted: CellStyle,
-        _accent: CellStyle,
+        accent: CellStyle,
     ) {
         let inner = rect.inner();
         if inner.is_empty() {
@@ -2815,11 +3345,28 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             let _ = grid.put_text(inner.x, inner.y, &message, muted, usize::from(inner.width));
             return;
         };
+        let jump_spans = document
+            .jump
+            .as_ref()
+            .map(JumpCheck::highlight_spans)
+            .unwrap_or_default();
+        let highlight_style = accent.with_modifiers(Modifiers {
+            underline: true,
+            ..Modifiers::NONE
+        });
+        let render_highlights: Vec<RenderHighlight> = jump_spans
+            .into_iter()
+            .map(|source_span| RenderHighlight {
+                source_span,
+                style: highlight_style,
+            })
+            .collect();
         let mut input =
             RenderInput::new(view, Rect::new(0, 0, inner.width, inner.height), self.theme);
         input.color_depth = self.caps.color_depth;
         input.color_choice = self.color;
         input.no_color = self.no_color;
+        input.highlights = &render_highlights;
         input.selected_link = document.selected_link;
         let (source_grid, _diagnostics) = render_view_with_diagnostics(&input);
         for y in 0..inner.height.min(source_grid.height) {
@@ -3223,7 +3770,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 let _ = grid.put_text(
                     inner.x,
                     inner.y,
-                    "Health checks are not part of MVP1.",
+                    "Health checks will be available in MVP2.",
                     body,
                     width,
                 );
@@ -3675,12 +4222,16 @@ mod tests {
         IndexTaskProgress, IndexUpdatedEvent,
     };
     use mdctrl_protocol::domain::search::{FindHit, SearchHit, SearchSnippet};
-    use mdctrl_protocol::domain::view::{LineKind, Span, View, ViewLine, tokens};
+    use mdctrl_protocol::domain::view::{LineKind, Span, View, ViewLine, ViewLink, tokens};
     use mdctrl_protocol::domain::workspace::WorkspaceScanUpdatedEvent;
+    use mdctrl_protocol::domain::workspace::{
+        ConfigSummary, ScanState, ScanSummary, WorkspaceState, WorkspaceStatus,
+    };
     use mdctrl_protocol::runtime::{Accepted, JobProgress, Subscribed};
     use mdctrl_protocol::{
         AnchorId, BlockId, DocumentFingerprint, DocumentRevision, ErrorCode, ErrorInfo,
-        IndexVersion, PageInfo, Reply, SourcePosition, Value, Warning,
+        IndexVersion, PageInfo, Reply, SourcePosition, Value, Warning, WorkspaceId,
+        WorkspaceSchemaVersion,
     };
 
     use super::*;
@@ -3932,6 +4483,42 @@ mod tests {
 
     fn index_status_response(status: IndexStatus) -> UiResponse {
         UiResponse::IndexStatus(BackendReply::from(Reply::success(status)))
+    }
+
+    fn history_lagged_warning() -> Warning {
+        Warning {
+            code: mdctrl_protocol::domain::history::warnings::LAGGED.clone(),
+            message: "some changes are not recorded in the history yet".to_owned(),
+            details: None,
+        }
+    }
+
+    fn workspace_status_response(with_history_lag: bool) -> UiResponse {
+        let status = WorkspaceStatus {
+            workspace_id: WorkspaceId::new("w-test").unwrap(),
+            schema_version: WorkspaceSchemaVersion(1),
+            state: WorkspaceState::Ready,
+            display_name: "test".to_owned(),
+            config_summary: ConfigSummary {
+                sections: Vec::new(),
+                warnings: Vec::new(),
+            },
+            scan_summary: ScanSummary {
+                state: ScanState::Ready,
+                complete: true,
+                documents: 0,
+                failed_regions: Vec::new(),
+                updated_at: timestamp("2026-12-26T00:00:00.000Z"),
+            },
+            lock: None,
+        };
+        let reply = Reply::success(status);
+        let reply = if with_history_lag {
+            reply.with_warnings(vec![history_lagged_warning()])
+        } else {
+            reply
+        };
+        UiResponse::WorkspaceStatus(BackendReply::from(reply))
     }
 
     fn accepted_response(job_id: &str) -> UiResponse {
@@ -4245,6 +4832,89 @@ mod tests {
                 .any(|request| matches!(request, UiRequest::DocumentView { .. }))
         );
         assert!(!event_loop.state.toasts.is_empty());
+    }
+
+    #[test]
+    fn history_lag_warning_polls_workspace_status_until_recovery() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let warning = history_lagged_warning();
+        event_loop.store_warnings(std::slice::from_ref(&warning));
+        assert_eq!(
+            event_loop
+                .state
+                .warnings
+                .iter()
+                .filter(|stored| stored.code == HISTORY_LAGGED)
+                .count(),
+            1
+        );
+        assert!(event_loop.history_poll_at.is_some());
+
+        event_loop.prune_timers(Instant::now() + Duration::from_secs(1));
+        assert!(
+            !event_loop
+                .backend
+                .sent
+                .iter()
+                .any(|request| matches!(request, UiRequest::WorkspaceStatus))
+        );
+
+        event_loop.prune_timers(Instant::now() + Duration::from_secs(6));
+        assert_eq!(
+            event_loop
+                .backend
+                .sent
+                .iter()
+                .filter(|request| matches!(request, UiRequest::WorkspaceStatus))
+                .count(),
+            1
+        );
+        event_loop.handle_response(
+            request_id(event_loop.backend.sent.len()),
+            None,
+            workspace_status_response(true),
+        );
+        assert_eq!(
+            event_loop
+                .state
+                .warnings
+                .iter()
+                .filter(|stored| stored.code == HISTORY_LAGGED)
+                .count(),
+            1
+        );
+        assert!(event_loop.history_poll_at.is_some());
+
+        event_loop.prune_timers(Instant::now() + Duration::from_secs(6));
+        assert_eq!(
+            event_loop
+                .backend
+                .sent
+                .iter()
+                .filter(|request| matches!(request, UiRequest::WorkspaceStatus))
+                .count(),
+            2
+        );
+        event_loop.handle_response(
+            request_id(event_loop.backend.sent.len()),
+            None,
+            workspace_status_response(false),
+        );
+        assert!(
+            !event_loop
+                .state
+                .warnings
+                .iter()
+                .any(|stored| stored.code == HISTORY_LAGGED)
+        );
+        assert!(event_loop.history_poll_at.is_none());
+
+        let sent = event_loop.backend.sent.len();
+        event_loop.prune_timers(Instant::now() + Duration::from_secs(20));
+        assert_eq!(event_loop.backend.sent.len(), sent);
     }
 
     #[test]
@@ -5385,5 +6055,696 @@ mod tests {
         }
         event_loop.handle_response(request_id(2), None, accepted_response("man-2"));
         assert_eq!(event_loop.state.index.manual_jobs.len(), 1);
+    }
+
+    fn custom_view(
+        path: &str,
+        start_line: u32,
+        width: u32,
+        height: u32,
+        total_lines: u32,
+        revision: u64,
+        lines: Vec<ViewLine>,
+    ) -> View {
+        View {
+            document: path.parse().unwrap(),
+            version: version(revision),
+            viewport: Viewport {
+                start_line,
+                height,
+                width,
+            },
+            total_lines,
+            lines,
+            media: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn custom_line(spans: Vec<Span>, source_span: Option<SourceSpan>) -> ViewLine {
+        ViewLine {
+            block_id: BlockId::new("b1").unwrap(),
+            kind: LineKind::Text,
+            display_width: spans.iter().map(|span| span.display_width).sum(),
+            source_span,
+            media_id: None,
+            spans,
+        }
+    }
+
+    fn custom_text_span(
+        text: &str,
+        source_span: Option<SourceSpan>,
+        link: Option<ViewLink>,
+    ) -> Span {
+        Span {
+            text: text.to_owned(),
+            style_token: tokens::TEXT.clone(),
+            emphasis: None,
+            strong: None,
+            strikethrough: None,
+            code: None,
+            display_width: text.chars().count() as u32,
+            source_span,
+            anchor: None,
+            link,
+        }
+    }
+
+    fn document_link(target: &str) -> ViewLink {
+        ViewLink {
+            target: target.to_owned(),
+            kind: LinkKind::Document,
+            anchor: None,
+            resolved_path: Some(target.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn search_hit_verification_switches_to_metadata_when_frontmatter_matches() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/original.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('o')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/a.md",
+                    Some("A"),
+                    "owner: team",
+                    1,
+                    vec![source_span(1, 1, 6)],
+                )],
+                false,
+                1,
+            ),
+        );
+        event_loop.dispatch_action(Action::SearchConfirm).unwrap();
+        let target: DocumentPath = "docs/a.md".parse().unwrap();
+        let subscribe_id = event_loop.backend.sent.len();
+        assert_eq!(subscribe_id, 2);
+        event_loop.handle_response(
+            request_id(subscribe_id),
+            None,
+            subscribed(EventScope::Document(target), "s-doc"),
+        );
+        let metadata_id = event_loop
+            .backend
+            .sent
+            .iter()
+            .position(|request| matches!(request, UiRequest::DocumentMetadata { .. }))
+            .map(|index| request_id(index + 1))
+            .unwrap();
+        let (view_width, view_height) = match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                (request.viewport.width, request.viewport.height)
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        };
+        let view_id = request_id(event_loop.backend.sent.len());
+        event_loop.handle_response(
+            metadata_id,
+            None,
+            UiResponse::DocumentMetadata(BackendReply::from(Reply::success(DocumentMetadata {
+                summary: summary("docs/a.md", Some("A"), 1),
+                frontmatter: BTreeMap::from([(
+                    "owner".to_owned(),
+                    Value::String("team".to_owned()),
+                )]),
+            }))),
+        );
+        event_loop.handle_response(
+            view_id,
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::success(custom_view(
+                "docs/a.md",
+                0,
+                view_width,
+                view_height,
+                0,
+                1,
+                Vec::new(),
+            )))),
+        );
+        assert_eq!(event_loop.state.context_tab, ContextTab::Metadata);
+        assert!(
+            event_loop
+                .state
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("metadata"))
+        );
+        let jump = event_loop
+            .state
+            .document
+            .as_ref()
+            .unwrap()
+            .jump
+            .as_ref()
+            .unwrap();
+        assert!(jump.highlight_spans().is_empty());
+    }
+
+    #[test]
+    fn a_stale_search_hit_reports_mismatch_without_highlighting() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        event_loop
+            .state
+            .open_document(path.clone(), ViewGeneration(0));
+        let _ = event_loop.start_document_queries(&path);
+        let jump = JumpCheck::snippet(
+            SearchSnippet {
+                text: "a &gt; b".to_owned(),
+                source_span: source_span(1, 1, 8),
+                highlights: vec![source_span(1, 3, 7)],
+            },
+            false,
+        )
+        .unwrap();
+        event_loop.state.document.as_mut().unwrap().jump = Some(jump);
+        let (view_width, view_height) = match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                (request.viewport.width, request.viewport.height)
+            }
+            other => panic!("expected a document view request, got {other:?}"),
+        };
+        let view_id = request_id(event_loop.backend.sent.len());
+        let line = custom_line(
+            vec![
+                custom_text_span("a ", Some(source_span(1, 1, 3)), None),
+                custom_text_span("<", Some(source_span(1, 3, 7)), None),
+            ],
+            Some(source_span(1, 1, 7)),
+        );
+        event_loop.handle_response(
+            view_id,
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::success(custom_view(
+                "docs/a.md",
+                0,
+                view_width,
+                view_height,
+                1,
+                1,
+                vec![line],
+            )))),
+        );
+        let jump = event_loop
+            .state
+            .document
+            .as_ref()
+            .unwrap()
+            .jump
+            .as_ref()
+            .unwrap();
+        assert!(jump.highlight_spans().is_empty());
+        assert!(
+            event_loop
+                .state
+                .toasts
+                .iter()
+                .any(|toast| toast.message.contains("position may have changed"))
+        );
+    }
+
+    #[test]
+    fn link_selection_groups_spans_and_pages_at_the_viewport_edge() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        let line = custom_line(
+            vec![
+                custom_text_span(
+                    "lo",
+                    Some(source_span(1, 1, 3)),
+                    Some(document_link("a.md")),
+                ),
+                custom_text_span(
+                    "ng",
+                    Some(source_span(1, 3, 5)),
+                    Some(document_link("a.md")),
+                ),
+                custom_text_span(" ", Some(source_span(1, 5, 6)), None),
+                custom_text_span("b", Some(source_span(1, 6, 7)), Some(document_link("b.md"))),
+            ],
+            Some(source_span(1, 1, 7)),
+        );
+        let first = custom_view("docs/a.md", 0, 80, 2, 4, 1, vec![line]);
+        let mut document = DocumentViewState::new(path.clone(), ViewGeneration(1));
+        document.view = Some(first);
+        document.pending = false;
+        event_loop.state.path = Some(path);
+        event_loop.state.document = Some(document);
+
+        event_loop
+            .dispatch_action(Action::SelectLink { delta: 1 })
+            .unwrap();
+        assert_eq!(
+            event_loop.state.document.as_ref().unwrap().selected_link,
+            Some(0)
+        );
+        assert_eq!(
+            event_loop
+                .selected_link(event_loop.state.document.as_ref().unwrap())
+                .unwrap()
+                .target,
+            "a.md"
+        );
+        event_loop
+            .dispatch_action(Action::SelectLink { delta: 1 })
+            .unwrap();
+        assert_eq!(
+            event_loop.state.document.as_ref().unwrap().selected_link,
+            Some(1)
+        );
+        assert_eq!(
+            event_loop
+                .selected_link(event_loop.state.document.as_ref().unwrap())
+                .unwrap()
+                .target,
+            "b.md"
+        );
+        event_loop
+            .dispatch_action(Action::SelectLink { delta: 1 })
+            .unwrap();
+        let (width, height) = match event_loop.backend.sent.last() {
+            Some(UiRequest::DocumentView { request, .. }) => {
+                assert_eq!(request.viewport.start_line, 2);
+                (request.viewport.width, request.viewport.height)
+            }
+            other => panic!("expected a paged document view request, got {other:?}"),
+        };
+        let view_id = request_id(event_loop.backend.sent.len());
+        let page_line = custom_line(
+            vec![custom_text_span(
+                "c",
+                Some(source_span(2, 1, 2)),
+                Some(document_link("c.md")),
+            )],
+            Some(source_span(2, 1, 2)),
+        );
+        event_loop.handle_response(
+            view_id,
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::success(custom_view(
+                "docs/a.md",
+                2,
+                width,
+                height,
+                4,
+                1,
+                vec![page_line],
+            )))),
+        );
+        assert_eq!(
+            event_loop.state.document.as_ref().unwrap().selected_link,
+            Some(0)
+        );
+        assert_eq!(
+            event_loop
+                .selected_link(event_loop.state.document.as_ref().unwrap())
+                .unwrap()
+                .target,
+            "c.md"
+        );
+        event_loop
+            .dispatch_action(Action::SelectLink { delta: 1 })
+            .unwrap();
+        assert_eq!(
+            event_loop.state.document.as_ref().unwrap().selected_link,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn link_activation_handles_resource_external_unresolved_and_document_links() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        let line = custom_line(
+            vec![
+                custom_text_span(
+                    "res",
+                    Some(source_span(1, 1, 4)),
+                    Some(ViewLink {
+                        target: "img.png".to_owned(),
+                        kind: LinkKind::Resource,
+                        anchor: None,
+                        resolved_path: None,
+                    }),
+                ),
+                custom_text_span(
+                    "ext",
+                    Some(source_span(1, 5, 8)),
+                    Some(ViewLink {
+                        target: "https://example.com".to_owned(),
+                        kind: LinkKind::External,
+                        anchor: None,
+                        resolved_path: None,
+                    }),
+                ),
+                custom_text_span(
+                    "bad",
+                    Some(source_span(1, 9, 12)),
+                    Some(ViewLink {
+                        target: "missing.md".to_owned(),
+                        kind: LinkKind::Unresolved,
+                        anchor: None,
+                        resolved_path: None,
+                    }),
+                ),
+                custom_text_span(
+                    "doc",
+                    Some(source_span(1, 13, 16)),
+                    Some(document_link("docs/b.md")),
+                ),
+            ],
+            Some(source_span(1, 1, 16)),
+        );
+        let view = custom_view("docs/a.md", 0, 80, 1, 1, 1, vec![line]);
+        let mut document = DocumentViewState::new(path.clone(), ViewGeneration(1));
+        document.view = Some(view);
+        document.pending = false;
+        event_loop.state.path = Some(path);
+        event_loop.state.document = Some(document);
+
+        for (expected_target, expected_status) in [
+            ("img.png", "resource link (open externally): img.png"),
+            (
+                "https://example.com",
+                "external link (not opened): https://example.com",
+            ),
+            ("missing.md", "link target does not exist"),
+        ] {
+            event_loop
+                .dispatch_action(Action::SelectLink { delta: 1 })
+                .unwrap();
+            assert_eq!(
+                event_loop
+                    .selected_link(event_loop.state.document.as_ref().unwrap())
+                    .unwrap()
+                    .target,
+                expected_target
+            );
+            event_loop.dispatch_action(Action::ActivateLink).unwrap();
+            assert_eq!(
+                event_loop.state.status_message.as_deref(),
+                Some(expected_status)
+            );
+            assert!(event_loop.backend.sent.is_empty());
+        }
+
+        event_loop
+            .dispatch_action(Action::SelectLink { delta: 1 })
+            .unwrap();
+        event_loop.dispatch_action(Action::ActivateLink).unwrap();
+        assert_eq!(
+            event_loop.state.path.as_ref().map(DocumentPath::as_str),
+            Some("docs/b.md")
+        );
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::Subscribe { scopes, .. })
+                if scopes.contains(&EventScope::Document("docs/b.md".parse().unwrap()))
+        ));
+    }
+
+    #[test]
+    fn tree_load_gives_up_after_three_restarts_and_retries_after_the_delay() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.start_tree_load();
+        for index in 1..=5u32 {
+            let page = list_reply(
+                vec![summary(&format!("docs/{index}.md"), None, 1)],
+                true,
+                false,
+                timestamp(&format!("2026-01-02T03:04:{index:02}.006Z")),
+            );
+            event_loop.handle_response(
+                request_id(index as usize),
+                None,
+                document_list_response(page),
+            );
+        }
+        assert_eq!(event_loop.backend.sent.len(), 5);
+        assert!(event_loop.tree_retry_at.is_some());
+        assert!(event_loop.state.tree.refresh_pending);
+        assert!(
+            event_loop
+                .state
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("document list"))
+        );
+        event_loop.tree_last_load_started = Some(Instant::now() - Duration::from_secs(2));
+        event_loop.prune_timers(Instant::now() + Duration::from_secs(1));
+        assert!(event_loop.tree_load.is_some());
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::DocumentList { .. })
+        ));
+        assert_eq!(event_loop.backend.sent.len(), 6);
+    }
+
+    #[test]
+    fn tree_load_marks_more_than_50000_documents_as_truncated() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.start_tree_load();
+        let documents: Vec<DocumentSummary> = (0..=MAX_TREE_DOCUMENTS)
+            .map(|index| summary(&format!("doc{index:05}.md"), None, 1))
+            .collect();
+        let reply = list_reply(
+            documents,
+            false,
+            true,
+            timestamp("2026-01-02T03:04:05.006Z"),
+        );
+        event_loop.handle_response(request_id(1), None, document_list_response(reply));
+        assert!(event_loop.state.tree.truncated);
+        assert_eq!(event_loop.state.tree.roots.len(), MAX_TREE_DOCUMENTS);
+        assert_eq!(event_loop.backend.sent.len(), 1);
+    }
+
+    #[test]
+    fn a_transient_view_failure_keeps_the_old_view_and_retries_once() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        let old = custom_view(
+            "docs/a.md",
+            0,
+            80,
+            10,
+            1,
+            1,
+            vec![custom_line(vec![custom_text_span("old", None, None)], None)],
+        );
+        let mut document = DocumentViewState::new(path.clone(), ViewGeneration(1));
+        document.view = Some(old);
+        document.pending = false;
+        event_loop.state.path = Some(path);
+        event_loop.state.document = Some(document);
+        let _ = event_loop.send_document_view(false);
+        let overloaded = || {
+            UiResponse::DocumentView(BackendReply::from(Reply::failure(error(
+                ErrorCode::new("runtime.overloaded").unwrap(),
+                "busy",
+            ))))
+        };
+        event_loop.handle_response(request_id(1), None, overloaded());
+        assert!(event_loop.view_retry.is_some());
+        let document = event_loop.state.document.as_ref().unwrap();
+        assert!(document.view.is_some());
+        assert!(!document.pending);
+
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        assert_eq!(event_loop.backend.sent.len(), 2);
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::DocumentView { .. })
+        ));
+        event_loop.handle_response(request_id(2), None, overloaded());
+        assert!(event_loop.view_retry.is_none());
+        assert!(event_loop.state.document.as_ref().unwrap().view.is_some());
+        assert!(
+            event_loop
+                .state
+                .status_message
+                .as_deref()
+                .is_some_and(|message| message.contains("runtime.overloaded"))
+        );
+    }
+
+    #[test]
+    fn a_transient_search_failure_keeps_old_hits_and_retries_once() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/original.md".parse().unwrap());
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            search_query_response(
+                vec![search_hit(
+                    "docs/a.md",
+                    None,
+                    "old",
+                    1,
+                    vec![source_span(1, 1, 4)],
+                )],
+                false,
+                1,
+            ),
+        );
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('x')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        let timeout = || {
+            UiResponse::SearchQuery(BackendReply::from(Reply::failure(error(
+                ErrorCode::new("runtime.timeout").unwrap(),
+                "timeout",
+            ))))
+        };
+        event_loop.handle_response(request_id(2), None, timeout());
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert_eq!(session.hits.len(), 1);
+        assert!(event_loop.search_retry.is_some());
+
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        assert_eq!(event_loop.backend.sent.len(), 3);
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::SearchQuery { request }) => {
+                assert_eq!(request.query, "qx");
+                assert_eq!(request.page.offset, 0);
+            }
+            other => panic!("expected a retried search query, got {other:?}"),
+        }
+        event_loop.handle_response(request_id(3), None, timeout());
+        assert!(event_loop.search_retry.is_none());
+        assert_eq!(event_loop.state.search.as_ref().unwrap().hits.len(), 1);
+    }
+
+    #[test]
+    fn a_search_limit_error_reduces_the_page_size_and_retries() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::StartSearch(SearchKind::FullText))
+            .unwrap();
+        event_loop
+            .dispatch_action(Action::SearchInput(TextInputEvent::Insert('q')))
+            .unwrap();
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        event_loop.handle_response(
+            request_id(1),
+            None,
+            UiResponse::SearchQuery(BackendReply::from(Reply::failure(error(
+                ErrorCode::new("protocol.limit_exceeded").unwrap(),
+                "too many results",
+            )))),
+        );
+        let session = event_loop.state.search.as_ref().unwrap();
+        assert_eq!(session.page_limit, SEARCH_PAGE_SIZE / 2);
+        assert!(event_loop.search_retry.is_some());
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(250));
+        match event_loop.backend.sent.last() {
+            Some(UiRequest::SearchQuery { request }) => {
+                assert_eq!(request.page.limit, SEARCH_PAGE_SIZE / 2);
+                assert_eq!(request.page.offset, 0);
+            }
+            other => panic!("expected a reduced-page search query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_health_placeholder_does_not_send_a_request() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(80, 24);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop
+            .dispatch_action(Action::OpenHealthPlaceholder)
+            .unwrap();
+        assert_eq!(event_loop.state.mode, InputMode::Health);
+        assert!(event_loop.backend.sent.is_empty());
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        assert!(text.contains("MVP2"));
+    }
+
+    #[test]
+    fn consecutive_resize_events_coalesce_into_one_view_request() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        let view = custom_view(
+            "docs/a.md",
+            0,
+            80,
+            10,
+            10,
+            1,
+            vec![custom_line(
+                vec![custom_text_span("text", None, None)],
+                None,
+            )],
+        );
+        let mut document = DocumentViewState::new(path.clone(), ViewGeneration(1));
+        document.view = Some(view);
+        document.pending = false;
+        event_loop.state.path = Some(path);
+        event_loop.state.document = Some(document);
+
+        event_loop.terminal.size = (100, 30);
+        event_loop.dispatch_action(Action::Resize).unwrap();
+        event_loop.terminal.size = (90, 30);
+        event_loop.dispatch_action(Action::Resize).unwrap();
+        assert!(event_loop.backend.sent.is_empty());
+        event_loop.prune_timers(Instant::now() + Duration::from_millis(100));
+        assert_eq!(event_loop.backend.sent.len(), 1);
+        assert!(matches!(
+            event_loop.backend.sent.last(),
+            Some(UiRequest::DocumentView { request, .. })
+                if request.viewport.start_line == 0
+        ));
     }
 }
