@@ -62,6 +62,8 @@ pub(crate) struct SearchSession {
     pub stale: bool,
     /// Whether a retry should be attempted when the index becomes available.
     pub retry_on_index: bool,
+    /// Page size used for the next query request.
+    pub page_limit: u32,
 }
 
 impl SearchSession {
@@ -78,7 +80,17 @@ impl SearchSession {
             index_version: None,
             stale: false,
             retry_on_index: false,
+            page_limit: SEARCH_PAGE_SIZE,
         }
+    }
+
+    /// Halves the page size after a result limit error, returning whether it changed.
+    pub(crate) fn reduce_page_limit(&mut self) -> bool {
+        if self.page_limit <= 1 {
+            return false;
+        }
+        self.page_limit = (self.page_limit / 2).max(1);
+        true
     }
 
     /// Marks the start of a page request.
@@ -152,8 +164,9 @@ impl SearchSession {
         let unavailable = code == "index.unavailable";
         let busy = code == "index.busy";
         let transient = matches!(code, "runtime.timeout" | "runtime.overloaded");
+        let limit = code == "protocol.limit_exceeded";
         self.loading = false;
-        if transient && !self.hits.is_empty() {
+        if (transient || limit) && !self.hits.is_empty() {
             self.error = Some(error);
             return;
         }
@@ -209,7 +222,7 @@ impl SearchSession {
 
     /// Offset for the previous page, if one exists.
     pub(crate) fn previous_offset(&self) -> Option<u32> {
-        (self.offset > 0).then(|| self.offset.saturating_sub(SEARCH_PAGE_SIZE))
+        (self.offset > 0).then(|| self.offset.saturating_sub(self.page_limit))
     }
 
     /// Marks the result as stale after an index change.

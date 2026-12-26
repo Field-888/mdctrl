@@ -13,6 +13,7 @@ mod event;
     reason = "internal modules are exercised by unit tests and upcoming TUI tasks"
 )]
 mod input;
+mod links;
 #[allow(
     dead_code,
     reason = "internal modules are exercised by unit tests and upcoming TUI tasks"

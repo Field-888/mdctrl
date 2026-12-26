@@ -6,7 +6,9 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    env:
+      INSTA_UPDATE: "no"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,8 +19,23 @@ jobs:
           toolchain: "stable"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Check documentation
+        run: |
+          python3 scripts/check_docs.py --self-test
+          python3 scripts/check_docs.py
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test -p mdctrl-server --lib the_fixed_corpus -- --ignored
       - run: cargo doc --workspace --no-deps
+      - run: cargo run -q -p mdctrl-cli -- --version
+
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace
