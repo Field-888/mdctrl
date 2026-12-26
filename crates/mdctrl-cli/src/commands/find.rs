@@ -121,6 +121,11 @@ fn write_outcome(
         output::error::write_warnings(&mut *io.err, &outcome.warnings, global.quiet)
             .map_err(CliFailure::Io)?;
     }
+    if global.verbose
+        && let Some(error) = &outcome.later_error
+    {
+        output::error::write_later_error(&mut *io.err, error).map_err(CliFailure::Io)?;
+    }
     if !outcome.latest && !global.quiet {
         let _ = writeln!(
             io.err,
@@ -205,6 +210,46 @@ mod tests {
         assert_eq!(error.exit_code(), 2);
         assert!(error.as_usage().is_some());
         assert!(!session.queried);
+    }
+
+    #[test]
+    fn a_later_error_is_only_told_with_verbose() {
+        let path = std::env::temp_dir().join(format!("mdctrl-later-find-{}", std::process::id()));
+        for (verbose, json) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut error = crate::error::local_timeout();
+            error.message = "too\u{1b}[31m late".to_owned();
+            let outcome = WaitOutcome {
+                data: SearchFindReply {
+                    hits: Vec::new(),
+                    page: mdctrl_protocol::PageInfo {
+                        truncated: false,
+                        total: Some(0),
+                    },
+                    index_version: IndexVersion(3),
+                },
+                warnings: Vec::new(),
+                latest: false,
+                later_error: Some(error),
+            };
+            let global = GlobalOptions {
+                verbose,
+                json,
+                ..GlobalOptions::default()
+            };
+            let mut io = CliIo {
+                out: Box::new(std::io::sink()),
+                err: Box::new(std::fs::File::create(&path).unwrap()),
+                cwd: std::path::PathBuf::new(),
+                env: crate::CliEnv::default(),
+                interrupt: std::sync::Arc::default(),
+            };
+            write_outcome(&global, &mut io, outcome).unwrap();
+            drop(io);
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains("results may be stale"), "{text}");
+            assert_eq!(text.contains("too\u{FFFD}[31m late"), verbose, "{text}");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
