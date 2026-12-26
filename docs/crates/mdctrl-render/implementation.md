@@ -434,6 +434,7 @@ pub struct NodeAttributes {
   - 容器内段落的续行以 Tab 缩进，而容器只用掉 Tab 的一部分列时，`comrak` 会把其余列计入列号。
   - 后两种情况与引用定义一样，先在等长的副本中替换相关字节，再重新解析；字节偏移不变，文本仍取自原始源码。续行减少缩进后可能成为其他块时（例如以 `# ` 或 `1.` 开头）不替换。
 - fenced 代码块是否闭合以 `comrak` 的结果为准，闭合围栏所在行就是节点的最后一行，不限制它前面的缩进，因为缩进可能属于外层容器。
+- 没有闭合围栏的代码块到所在容器结束为止，位于顶层时到文档末尾。`comrak` 在列表项中遇到空行时会把这类代码块的结束位置报得过早，因此按它收集的正文行数确定最后一行，并相应延长外层容器的区间。内容包括最后一行的行结束符。
 - `comrak` 节点映射到 `NodeKind`；未覆盖节点降级为 `Text` 节点并追加 `parse.unsupported_syntax` 诊断。adapter 从源码区间计算代码块、公式、frontmatter 等内容区间，不复制 `comrak` 的 literal 正文。
 - 适配过程中迭代遍历 `comrak` AST，统计节点数与嵌套深度：`max_nodes` 限制 arena 节点总数（含根节点），`max_depth` 限制根到叶子的最大边数（根深度为 0）；超过限制返回 fatal `ParseError::NodeLimitExceeded`/`DepthLimitExceeded`，携带触发限制节点的 `span`，不生成半成品 `ParseOutput`。
 - 转换完成后立即释放 `comrak` AST；只复制位置、属性区间与必要的枚举值。
