@@ -155,8 +155,26 @@ impl SnippetJump {
         }
         self.version = Some(view.version.clone());
 
+        let media_fallback: Vec<SourceSpan> = view
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic.code.as_ref(),
+                    "layout.media_fallback" | "layout.media_unsupported"
+                )
+            })
+            .filter_map(|diagnostic| diagnostic.source_span)
+            .collect();
         for line in &view.lines {
             for span in &line.spans {
+                if span.source_span.is_some_and(|source| {
+                    media_fallback
+                        .iter()
+                        .any(|range| intersects(source, *range))
+                }) {
+                    continue;
+                }
                 self.observe_span(span);
             }
         }
@@ -279,7 +297,7 @@ impl SnippetJump {
                 continue;
             }
             covered = true;
-            if !covered_by(&self.verified, *highlight) {
+            if !covered_by(&self.verified, *highlight, &self.snippet) {
                 return JumpVerdict::Unknown;
             }
         }
@@ -300,6 +318,9 @@ impl LinkJump {
                 continue;
             };
             if !intersects(source, self.span) {
+                continue;
+            }
+            if span.link.is_none() && span.text.chars().all(char::is_whitespace) {
                 continue;
             }
             saw = true;
@@ -546,31 +567,46 @@ fn merge_ranges(mut ranges: Vec<SourceSpan>) -> Vec<SourceSpan> {
     merged
 }
 
-fn covered_by(verified: &[SourceSpan], target: SourceSpan) -> bool {
+fn covered_by(verified: &[SourceSpan], target: SourceSpan, snippet: &SearchSnippet) -> bool {
     let mut cursor = target.start();
+    let mut covered = false;
     for range in verified {
-        if range.end() <= cursor {
+        let start = range.start().max(target.start());
+        let end = range.end().min(target.end());
+        if start >= end {
             continue;
         }
-        if range.start() > cursor {
-            return false;
+        if start > cursor {
+            if !covered {
+                return false;
+            }
+            let Ok(gap) = SourceSpan::new(cursor, start) else {
+                return false;
+            };
+            let Some(original) = snippet_slice(snippet, gap) else {
+                return false;
+            };
+            if !original.chars().all(char::is_whitespace) {
+                return false;
+            }
         }
-        if range.end() > cursor {
-            cursor = range.end();
+        if end > cursor {
+            cursor = end;
         }
+        covered = true;
         if cursor >= target.end() {
             return true;
         }
     }
-    cursor >= target.end()
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mdctrl_protocol::domain::common::LinkKind;
-    use mdctrl_protocol::domain::view::{LineKind, ViewLine, ViewLink, tokens};
-    use mdctrl_protocol::{BlockId, DocumentFingerprint, DocumentRevision};
+    use mdctrl_protocol::domain::common::{LinkKind, Severity};
+    use mdctrl_protocol::domain::view::{LineKind, ViewDiagnostic, ViewLine, ViewLink, tokens};
+    use mdctrl_protocol::{BlockId, DocumentFingerprint, DocumentRevision, ErrorCode};
 
     fn pos(line: u32, column: u32) -> SourcePosition {
         SourcePosition::new(line, column).unwrap()
@@ -958,5 +994,95 @@ mod tests {
             jump.observe(&missing, &MetadataJumpInfo::default()).verdict,
             JumpVerdict::Unknown
         );
+    }
+
+    #[test]
+    fn a_backlink_with_a_soft_break_does_not_mismatch() {
+        let target: DocumentPath = "target.md".parse().unwrap();
+        let link_source = SourceSpan::new(pos(1, 1), pos(2, 20)).unwrap();
+        let mut jump = JumpCheck::link_to(target.clone(), link_source);
+        let mut first = text_span("foo", Some(span(1, 2, 5)));
+        first.link = Some(ViewLink {
+            target: "target.md".to_owned(),
+            kind: LinkKind::Document,
+            anchor: None,
+            resolved_path: Some(target.clone()),
+        });
+        let break_span = SourceSpan::new(pos(1, 5), pos(2, 1)).unwrap();
+        let soft_break = text_span(" ", Some(break_span));
+        let mut second = text_span("bar", Some(span(2, 1, 4)));
+        second.link = Some(ViewLink {
+            target: "target.md".to_owned(),
+            kind: LinkKind::Document,
+            anchor: None,
+            resolved_path: Some(target),
+        });
+        let view = view(
+            "source.md",
+            1,
+            vec![view_line(
+                vec![first, soft_break, second],
+                Some(link_source),
+            )],
+        );
+        assert_eq!(
+            jump.observe(&view, &MetadataJumpInfo::default()).verdict,
+            JumpVerdict::Match
+        );
+        assert_eq!(jump.highlight_spans(), vec![link_source]);
+    }
+
+    #[test]
+    fn hits_inside_media_fallback_are_unknown_not_mismatch() {
+        let formula = span(1, 1, 6);
+        let mut rendered = view(
+            "a.md",
+            1,
+            vec![view_line(
+                vec![text_span("a^2", Some(formula))],
+                Some(formula),
+            )],
+        );
+        rendered.diagnostics.push(ViewDiagnostic {
+            severity: Severity::Warning,
+            code: ErrorCode::new("layout.media_fallback").unwrap(),
+            message: "media is shown as fallback text".to_owned(),
+            source_span: Some(formula),
+            related: Vec::new(),
+        });
+        let mut jump =
+            JumpCheck::snippet(snippet("$a^2$", formula, vec![span(1, 2, 5)]), true).unwrap();
+        let observation = jump.observe(&rendered, &MetadataJumpInfo::default());
+        assert_eq!(observation.verdict, JumpVerdict::Unknown);
+        assert!(jump.highlight_spans().is_empty());
+    }
+
+    #[test]
+    fn a_wrapped_space_gap_is_still_a_match() {
+        let mut jump = JumpCheck::snippet(
+            snippet("alpha beta", span(1, 1, 11), vec![span(1, 1, 11)]),
+            true,
+        )
+        .unwrap();
+        let rendered = view(
+            "a.md",
+            1,
+            vec![
+                view_line(
+                    vec![text_span("alpha", Some(span(1, 1, 6)))],
+                    Some(span(1, 1, 6)),
+                ),
+                view_line(
+                    vec![text_span("beta", Some(span(1, 7, 11)))],
+                    Some(span(1, 7, 11)),
+                ),
+            ],
+        );
+        assert_eq!(
+            jump.observe(&rendered, &MetadataJumpInfo::default())
+                .verdict,
+            JumpVerdict::Match
+        );
+        assert_eq!(jump.highlight_spans(), vec![span(1, 1, 11)]);
     }
 }

@@ -903,7 +903,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
 
     fn apply_jump_observation(&mut self, observation: JumpObservation) {
         if observation.metadata_hit {
-            if observation.metadata_changed || self.state.context_tab != ContextTab::Metadata {
+            if observation.metadata_changed {
                 self.state.context_tab = ContextTab::Metadata;
                 let narrow = !self.current_layout().shows_inline(PaneId::Context);
                 let message = if narrow {
@@ -3350,10 +3350,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             .as_ref()
             .map(JumpCheck::highlight_spans)
             .unwrap_or_default();
-        let highlight_style = accent.with_modifiers(Modifiers {
-            underline: true,
-            ..Modifiers::NONE
-        });
+        let highlight_style = jump_highlight_style(accent);
         let render_highlights: Vec<RenderHighlight> = jump_spans
             .into_iter()
             .map(|source_span| RenderHighlight {
@@ -3543,6 +3540,12 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
     }
 
     fn draw_status(&self, grid: &mut CellGrid, rect: Rect, style: CellStyle) {
+        let width = usize::from(rect.width);
+        let fitted = fit_width(&self.status_line(width), width);
+        let _ = grid.put_text(rect.x, rect.y, &fitted, style, width);
+    }
+
+    fn status_line(&self, width: usize) -> String {
         let path = self.state.path.as_ref().map_or_else(
             || "(no document)".to_owned(),
             |path| path.as_ref().to_owned(),
@@ -3565,21 +3568,36 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             .and_then(|document| document.view.as_ref())
             .map_or_else(String::new, |view| format!(" v{}", view.version.revision.0));
         let index = index_label(self.state.index.status.as_ref());
-        let mut text = format!("{path} {line}/{total} {mode}{version} idx:{index}");
+        let mut base = format!("{path} {line}/{total} {mode}{version} idx:{index}");
         if !self.state.warnings.is_empty() {
-            text.push_str(" [warn]");
+            base.push_str(" [warn]");
         }
-        if let Some(message) = self
+        let Some(message) = self
             .state
-            .status_message
-            .as_ref()
-            .or_else(|| self.state.toasts.last().map(|toast| &toast.message))
-        {
-            text.push_str(" | ");
-            text.push_str(message);
+            .toasts
+            .last()
+            .map(|toast| toast.message.as_str())
+            .or(self.state.status_message.as_deref())
+        else {
+            return truncate_to_width(&base, width, "…");
+        };
+        let message = truncate_to_width(message, width, "…");
+        let message_width = display_width(&message);
+        if message_width >= width {
+            return message;
         }
-        let fitted = fit_width(&text, usize::from(rect.width));
-        let _ = grid.put_text(rect.x, rect.y, &fitted, style, usize::from(rect.width));
+        let separator = " | ";
+        let separator_width = display_width(separator);
+        let prefix_width = width.saturating_sub(message_width + separator_width);
+        if prefix_width == 0 {
+            return message;
+        }
+        let prefix = truncate_to_width(&base, prefix_width, "…");
+        if prefix.is_empty() {
+            message
+        } else {
+            format!("{prefix}{separator}{message}")
+        }
     }
 
     fn draw_overlay(
@@ -3961,6 +3979,14 @@ fn ratatui_color(color: ThemeColor) -> RatatuiColor {
 
 fn focused(style: CellStyle) -> CellStyle {
     style.with_modifiers(Modifiers {
+        reverse: true,
+        ..Modifiers::NONE
+    })
+}
+
+fn jump_highlight_style(accent: CellStyle) -> CellStyle {
+    accent.with_modifiers(Modifiers {
+        bold: true,
         reverse: true,
         ..Modifiers::NONE
     })
@@ -6301,6 +6327,12 @@ mod tests {
             .as_ref()
             .unwrap();
         assert!(jump.highlight_spans().is_empty());
+
+        // Switching away after the metadata-hit notification must not be undone
+        // by later observations of the same hit.
+        event_loop.state.context_tab = ContextTab::Outline;
+        event_loop.refresh_jump_from_document();
+        assert_eq!(event_loop.state.context_tab, ContextTab::Outline);
     }
 
     #[test]
@@ -6367,6 +6399,112 @@ mod tests {
                 .iter()
                 .any(|toast| toast.message.contains("position may have changed"))
         );
+    }
+
+    #[test]
+    fn newest_status_hint_is_visible_with_an_old_message_at_40_columns() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(40, 10);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        event_loop.state.path = Some("docs/long/path.md".parse().unwrap());
+        event_loop.state.status_message =
+            Some("old message that must not hide the new hint".to_owned());
+        event_loop.push_toast("hit may be in metadata; press m to view");
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        let status = text.lines().last().unwrap();
+        assert!(
+            status.contains("hit may be in metadata; press m to view"),
+            "status={status:?}"
+        );
+        assert!(!status.contains("old message"), "status={status:?}");
+
+        event_loop.state.set_status("index rebuild requested");
+        assert!(event_loop.state.toasts.is_empty());
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        let status = text.lines().last().unwrap();
+        assert!(
+            status.contains("index rebuild requested"),
+            "status={status:?}"
+        );
+    }
+
+    #[test]
+    fn backlink_jump_highlight_is_distinct_from_normal_links() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        let mut backlink = custom_text_span(
+            "ZZZZ",
+            Some(source_span(1, 1, 5)),
+            Some(document_link("docs/a.md")),
+        );
+        backlink.style_token = tokens::LINK.clone();
+        let mut normal_link = custom_text_span(
+            "NNNN",
+            Some(source_span(1, 6, 10)),
+            Some(document_link("docs/b.md")),
+        );
+        normal_link.style_token = tokens::LINK.clone();
+        let line = custom_line(
+            vec![
+                backlink,
+                custom_text_span(" ", Some(source_span(1, 5, 6)), None),
+                normal_link,
+            ],
+            Some(source_span(1, 1, 10)),
+        );
+        let view = custom_view("docs/a.md", 0, 80, 1, 1, 1, vec![line]);
+        let mut document = DocumentViewState::new(path.clone(), ViewGeneration(1));
+        document.view = Some(view);
+        document.pending = false;
+        document.jump = Some(JumpCheck::link_to(path.clone(), source_span(1, 1, 5)));
+        event_loop.state.path = Some(path);
+        event_loop.state.document = Some(document);
+        event_loop.refresh_jump_from_document();
+        assert_eq!(
+            event_loop
+                .state
+                .document
+                .as_ref()
+                .unwrap()
+                .jump
+                .as_ref()
+                .unwrap()
+                .highlight_spans()
+                .len(),
+            1
+        );
+        event_loop.render().unwrap();
+        let buffer = event_loop.terminal.drawn.last().unwrap();
+        let find = |symbol: &str| {
+            for y in 0..buffer.area.height {
+                for x in 0..buffer.area.width.saturating_sub(3) {
+                    let matches = (0..4).all(|offset| {
+                        buffer
+                            .cell((x + offset, y))
+                            .is_some_and(|cell| cell.symbol() == symbol)
+                    });
+                    if matches {
+                        return buffer.cell((x, y)).unwrap().clone();
+                    }
+                }
+            }
+            panic!("cell run {symbol} was not drawn");
+        };
+        let highlighted = find("Z");
+        let normal = find("N");
+        use ratatui::style::Modifier;
+        assert!(highlighted.modifier.contains(Modifier::REVERSED));
+        assert!(highlighted.modifier.contains(Modifier::BOLD));
+        assert_ne!(highlighted.modifier, normal.modifier);
+        assert!(!normal.modifier.contains(Modifier::REVERSED));
+        assert!(!normal.modifier.contains(Modifier::BOLD));
+        assert!(normal.modifier.contains(Modifier::UNDERLINED));
     }
 
     #[test]
