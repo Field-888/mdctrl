@@ -7,7 +7,7 @@
 | 负责人 | 目录 | 第一项工作 |
 | --- | --- | --- |
 | Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-08、SV-10～SV-17 已实现。SV-18 已完成历史故障恢复、检索复测与四种宽度的真实界面联调，下一步复测 E 组其余用例 |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-18 已完成，结果见 [testing.md 第 12 节](testing.md#12-测试结果与证据记录)。下一步配合阶段验收 |
 | silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 第二轮任务 4、6、7、8 已接入真实 server 联调；任务 6/7 收尾与任务 9/10 已在 `feat/1-clients` 完成，待联调反馈 |
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
