@@ -660,6 +660,9 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                     self.state.set_error(&error);
                     self.index_poll_at = None;
                 } else if let Some(status) = reply.data {
+                    if matches!(status.state, IndexState::Ready | IndexState::Stale) {
+                        self.state.clear_error(&index::errors::UNAVAILABLE);
+                    }
                     let has_task = status.task.is_some();
                     let ready =
                         matches!(status.state, IndexState::Ready | IndexState::Stale) && !has_task;
@@ -849,11 +852,14 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         }
     }
 
+    /// Checks the jump again after new metadata. While a view is on its way,
+    /// the shown one may lie elsewhere in the document and proves nothing.
     fn refresh_jump_from_document(&mut self) {
         let view = self
             .state
             .document
             .as_ref()
+            .filter(|document| !document.pending)
             .and_then(|document| document.view.clone());
         if let Some(view) = view {
             self.refresh_jump(&view);
@@ -1377,6 +1383,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         }
         if pending_link.is_some() {
             self.pending_link_select = None;
+            self.state.clear_messages();
         }
         if let Some(view) = jump_view {
             self.refresh_jump(&view);
@@ -2059,6 +2066,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 match self.state.focus {
                     PaneId::FileTree => {
                         if let Some(path) = self.state.tree.selected_document() {
+                            self.close_panel();
                             let _ = self.open_path(path, true);
                         } else if self.state.tree.toggle_selected() {
                             self.state.dirty.set(DirtyFlags::TREE);
@@ -2700,6 +2708,9 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 let count = crate::links::link_groups(&cached).len();
                 (count > 0).then(|| if direction >= 0 { 0 } else { count - 1 })
             });
+            if selected.is_some() {
+                self.state.clear_messages();
+            }
             if let Some(document) = self.state.document.as_mut() {
                 document.view = Some(cached);
                 document.selected_link = selected;
@@ -2743,6 +2754,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             if let Some(document) = self.state.document.as_mut() {
                 document.selected_link = Some(next);
             }
+            self.state.clear_messages();
             self.state.dirty.set(DirtyFlags::DOCUMENT);
             return;
         }
@@ -2832,6 +2844,14 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         }
     }
 
+    /// Closes a pane that is shown as an overlay, because its target opens.
+    fn close_panel(&mut self) {
+        if matches!(self.state.mode, InputMode::Panel(_)) {
+            self.state.close_overlay();
+            self.normalize_focus();
+        }
+    }
+
     fn open_context_selection(&mut self) {
         match self.state.context_tab {
             ContextTab::Outline => {
@@ -2841,6 +2861,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 let Some(version) = self.state.context.outline.version.clone() else {
                     return;
                 };
+                self.close_panel();
                 if let Some(current) = self.current_location() {
                     self.state.navigation.record_jump(current);
                 }
@@ -2864,6 +2885,7 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
                 let Some(target) = self.state.path.clone() else {
                     return;
                 };
+                self.close_panel();
                 let jump = JumpCheck::link_to(target, backlink.source_span);
                 let _ = self.open_path_with_jump_history(
                     backlink.source,
@@ -3545,6 +3567,19 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         let _ = grid.put_text(rect.x, rect.y, &fitted, style, width);
     }
 
+    /// Where the selected link leads, for the status line.
+    fn selected_link_label(&self) -> Option<String> {
+        if self.state.mode != InputMode::Normal {
+            return None;
+        }
+        let link = self.selected_link(self.state.document.as_ref()?)?;
+        Some(match (link.resolved_path, link.anchor) {
+            (Some(path), Some(anchor)) => format!("{path}#{anchor}"),
+            (Some(path), None) => path.to_string(),
+            (None, _) => sanitize(&link.target).to_string(),
+        })
+    }
+
     fn status_line(&self, width: usize) -> String {
         let path = self.state.path.as_ref().map_or_else(
             || "(no document)".to_owned(),
@@ -3572,12 +3607,14 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
         if !self.state.warnings.is_empty() {
             base.push_str(" [warn]");
         }
+        let link = self.selected_link_label();
         let Some(message) = self
             .state
             .toasts
             .last()
             .map(|toast| toast.message.as_str())
             .or(self.state.status_message.as_deref())
+            .or(link.as_deref())
         else {
             return truncate_to_width(&base, width, "…");
         };
@@ -3625,8 +3662,10 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             },
             InputMode::Normal => " Overlay ",
         };
+        // The border first: it cuts wide characters that reach across the edge.
         draw_box(grid, rect, title, true, accent);
         let inner = rect.inner();
+        grid.clear_rect(inner, body);
         if inner.is_empty() {
             return None;
         }
@@ -6429,6 +6468,274 @@ mod tests {
             status.contains("index rebuild requested"),
             "status={status:?}"
         );
+    }
+
+    fn status_text(event_loop: &mut EventLoop<'_, ScriptedBackend, MemoryTerminal>) -> String {
+        event_loop.render().unwrap();
+        let text = buffer_text(event_loop.terminal.drawn.last().unwrap());
+        text.lines().last().unwrap().trim_end().to_owned()
+    }
+
+    /// Shows one line of text or links in `docs/a.md`.
+    fn show_line(
+        event_loop: &mut EventLoop<'_, ScriptedBackend, MemoryTerminal>,
+        lines: Vec<ViewLine>,
+    ) {
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        let count = u32::try_from(lines.len()).unwrap();
+        let mut document = DocumentViewState::new(path.clone(), ViewGeneration(1));
+        document.view = Some(custom_view("docs/a.md", 0, 38, count, count, 1, lines));
+        document.pending = false;
+        event_loop.state.path = Some(path);
+        event_loop.state.document = Some(document);
+    }
+
+    #[test]
+    fn overlays_hide_the_text_below_and_cut_wide_characters_at_their_edges() {
+        for (width, shift) in [(120, 0), (120, 1), (80, 0), (80, 1), (60, 0), (40, 0)] {
+            let mut backend = ScriptedBackend::default();
+            let mut terminal = MemoryTerminal::with_size(width, 24);
+            let opts = options(None);
+            let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+            let text = format!("{}{}", " ".repeat(shift), "汉".repeat(60));
+            let lines =
+                (0..21).map(|_| custom_line(vec![custom_text_span(&text, None, None)], None));
+            show_line(&mut event_loop, lines.collect());
+            let title = "汉".repeat(20);
+            let documents: Vec<_> = (10..30)
+                .map(|index| {
+                    let name = format!("{}汉汉汉汉汉{index}.md", "x".repeat(shift));
+                    summary(&name, Some(&title), 1)
+                })
+                .collect();
+            event_loop.state.tree.replace_documents(&documents);
+            event_loop
+                .dispatch_action(Action::StartSearch(SearchKind::FullText))
+                .unwrap();
+            for character in "中文检索".chars() {
+                event_loop.state.search_input.insert_char(character);
+            }
+            event_loop.render().unwrap();
+            let buffer = event_loop.terminal.drawn.last().unwrap();
+            let rect = centered_overlay((width, 24));
+            let row = |y: u16, from: u16, to: u16| -> String {
+                (from..to).map(|x| buffer[(x, y)].symbol()).collect()
+            };
+            if width == 80 {
+                // Wide characters go on to the left and to the right of the box.
+                assert!(row(rect.y + 1, 0, rect.x).contains('汉'));
+                assert!(row(rect.y + 1, rect.right(), width).contains('汉'));
+            }
+            for y in rect.y + 1..rect.bottom() - 1 {
+                assert_eq!(buffer[(rect.x, y)].symbol(), "│", "{width} {y}");
+                assert_eq!(buffer[(rect.right() - 1, y)].symbol(), "│", "{width} {y}");
+                let inner = row(y, rect.x + 1, rect.right() - 1);
+                assert!(!inner.contains('汉'), "{width} {y} {inner:?}");
+                // No half of a wide character is left on either side.
+                if rect.x > 0 {
+                    assert_ne!(buffer[(rect.x - 1, y)].symbol(), "汉", "{width} {y}");
+                    let next = buffer[(rect.right(), y)].diff_option;
+                    let skipped = ratatui::buffer::CellDiffOption::Skip;
+                    assert_ne!(next, skipped, "{width} {y}");
+                }
+            }
+            let query: String = row(rect.y + 1, rect.x + 1, rect.right() - 1);
+            assert_eq!(query.replace(' ', ""), ">中文检索", "{width}");
+        }
+    }
+
+    #[test]
+    fn an_available_index_ends_the_message_that_it_is_not() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(40, 10);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        show_line(&mut event_loop, Vec::new());
+        let reply = |state| index_status_response(index_status(state, None, 1, 1));
+        for (state, stays) in [
+            (IndexState::Missing, true),
+            (IndexState::Error, true),
+            (IndexState::Stale, false),
+            (IndexState::Ready, false),
+        ] {
+            let unavailable = error(index::errors::UNAVAILABLE.clone(), "index is unavailable");
+            event_loop.state.set_error(&unavailable);
+            event_loop.handle_response(request_id(1), None, reply(state));
+            let status = status_text(&mut event_loop);
+            assert_eq!(status.contains("index.unavailable"), stays, "{status}");
+            assert_eq!(status.contains("docs/a.md"), !stays, "{status}");
+        }
+        // Other errors, and messages that only follow this one, are kept.
+        let other = error(index::errors::BUSY.clone(), "index is busy");
+        event_loop.state.set_error(&other);
+        event_loop.handle_response(request_id(1), None, reply(IndexState::Ready));
+        assert!(status_text(&mut event_loop).contains("index.busy"));
+        event_loop
+            .state
+            .set_error(&error(index::errors::UNAVAILABLE.clone(), "gone"));
+        event_loop.state.set_status("index rebuild requested");
+        event_loop.handle_response(request_id(1), None, reply(IndexState::Ready));
+        assert!(status_text(&mut event_loop).contains("index rebuild requested"));
+    }
+
+    #[test]
+    fn the_status_line_names_the_target_of_the_selected_link() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(40, 10);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let mut section = document_link("docs/c.md");
+        section.anchor = Some("part".parse().unwrap());
+        let external = ViewLink {
+            target: "https://e.org/\u{1b}x".to_owned(),
+            kind: LinkKind::External,
+            anchor: None,
+            resolved_path: None,
+        };
+        let links = [document_link("docs/b.md"), section, external];
+        let spans = links.into_iter().zip(0..).map(|(link, index)| {
+            let start = index * 2 + 1;
+            custom_text_span("x", Some(source_span(1, start, start + 1)), Some(link))
+        });
+        let line = custom_line(spans.collect(), Some(source_span(1, 1, 7)));
+        show_line(&mut event_loop, vec![line]);
+        event_loop.state.set_status("an old message");
+        for target in ["| docs/b.md", "| docs/c.md#part", "| https://e.org/"] {
+            event_loop.push_toast("an old hint");
+            event_loop
+                .dispatch_action(Action::SelectLink { delta: 1 })
+                .unwrap();
+            let status = status_text(&mut event_loop);
+            assert!(status.contains(target), "{status}");
+            assert!(
+                !status.contains("old") && !status.contains('\u{1b}'),
+                "{status}"
+            );
+        }
+        // What the user does next speaks first, and the target ends with the selection.
+        event_loop.dispatch_action(Action::ActivateLink).unwrap();
+        assert!(status_text(&mut event_loop).contains("external link"));
+        event_loop.dispatch_action(Action::CloseOverlay).unwrap();
+        event_loop.state.clear_messages();
+        assert!(!status_text(&mut event_loop).contains("e.org"));
+    }
+
+    #[test]
+    fn a_hit_is_not_judged_by_the_view_that_is_about_to_be_replaced() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(120, 30);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        let text = |text: &str, line| {
+            let span = source_span(line, 1, u32::try_from(text.chars().count()).unwrap() + 1);
+            custom_line(vec![custom_text_span(text, Some(span), None)], Some(span))
+        };
+        show_line(&mut event_loop, vec![text("top", 1)]);
+        // The hit is further down in the document that is already open.
+        let hit = source_span(9, 1, 3);
+        let snippet = SearchSnippet {
+            text: "命中".to_owned(),
+            source_span: hit,
+            highlights: vec![hit],
+        };
+        let jump = JumpCheck::snippet(snippet, false);
+        let _ = event_loop.open_path_with_jump_history(path.clone(), hit, jump, true);
+        let _ = event_loop.start_document_queries(&path);
+        let (at, width, height) = event_loop
+            .backend
+            .sent
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, request)| match request {
+                UiRequest::DocumentView { request, .. } => {
+                    Some((at + 1, request.viewport.width, request.viewport.height))
+                }
+                _ => None,
+            })
+            .unwrap();
+        event_loop.refresh_jump_from_document();
+        assert!(event_loop.state.toasts.is_empty());
+        let view = custom_view("docs/a.md", 8, width, height, 9, 1, vec![text("命中", 9)]);
+        event_loop.handle_response(
+            request_id(at),
+            None,
+            UiResponse::DocumentView(BackendReply::from(Reply::success(view))),
+        );
+        let document = event_loop.state.document.as_ref().unwrap();
+        assert!(!document.pending);
+        assert_eq!(document.jump.as_ref().unwrap().highlight_spans(), [hit]);
+        assert!(event_loop.state.toasts.is_empty());
+        // Once it is shown, new metadata does check it again.
+        let document = event_loop.state.document.as_mut().unwrap();
+        document.view = Some(custom_view(
+            "docs/a.md",
+            8,
+            width,
+            height,
+            9,
+            2,
+            vec![text("别的", 9)],
+        ));
+        event_loop.refresh_jump_from_document();
+        assert_eq!(event_loop.state.toasts.len(), 1);
+    }
+
+    #[test]
+    fn a_pane_shown_as_an_overlay_closes_once_its_target_opens() {
+        for width in [80, 60, 40] {
+            for tab in [ContextTab::Backlinks, ContextTab::Outline] {
+                let mut backend = ScriptedBackend::default();
+                let mut terminal = MemoryTerminal::with_size(width, 24);
+                let opts = options(None);
+                let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+                show_line(&mut event_loop, Vec::new());
+                event_loop.state.context_tab = tab;
+                event_loop.show_pane(PaneId::Context);
+                assert_eq!(event_loop.state.mode, InputMode::Panel(PaneId::Context));
+                // Nothing is selected yet, so nothing opens and the pane stays.
+                event_loop.dispatch_action(Action::OpenSelected).unwrap();
+                assert_eq!(event_loop.state.mode, InputMode::Panel(PaneId::Context));
+                let path: DocumentPath = "docs/a.md".parse().unwrap();
+                match (outline_response(), backlinks_response()) {
+                    (
+                        UiResponse::DocumentOutline(outline),
+                        UiResponse::DocumentBacklinks(links),
+                    ) => {
+                        let context = &mut event_loop.state.context;
+                        context.outline.begin(&path);
+                        context.backlinks.begin(&path);
+                        context.outline.apply(&path, outline.data.unwrap());
+                        context.backlinks.apply(&path, links.data.unwrap());
+                    }
+                    other => panic!("{other:?}"),
+                }
+                event_loop.dispatch_action(Action::OpenSelected).unwrap();
+                assert_eq!(event_loop.state.mode, InputMode::Normal, "{width} {tab:?}");
+                assert_eq!(event_loop.state.focus, PaneId::Document);
+            }
+        }
+        for width in [60, 40] {
+            let mut backend = ScriptedBackend::default();
+            let mut terminal = MemoryTerminal::with_size(width, 24);
+            let opts = options(None);
+            let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+            show_line(&mut event_loop, Vec::new());
+            event_loop.show_pane(PaneId::FileTree);
+            // Opening or closing a directory keeps the pane.
+            let documents = [summary("docs/b.md", None, 1)];
+            event_loop.state.tree.replace_documents(&documents);
+            event_loop.state.tree.select_edge(false);
+            event_loop.dispatch_action(Action::OpenSelected).unwrap();
+            assert_eq!(event_loop.state.mode, InputMode::Panel(PaneId::FileTree));
+            let target: DocumentPath = "docs/b.md".parse().unwrap();
+            event_loop.state.tree.select_document(&target);
+            event_loop.dispatch_action(Action::OpenSelected).unwrap();
+            assert_eq!(event_loop.state.mode, InputMode::Normal, "{width}");
+            assert_eq!(event_loop.state.focus, PaneId::Document);
+            assert_eq!(event_loop.state.path, Some(target));
+        }
     }
 
     #[test]
