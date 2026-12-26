@@ -237,10 +237,6 @@ impl JobTable {
 }
 
 /// Receives callbacks from the index service and forwards them to the endpoint.
-#[allow(
-    dead_code,
-    reason = "called through JobSink by the index service, SV-15"
-)]
 pub(super) struct EndpointJobSink {
     endpoint: Weak<Endpoint>,
     job_id: JobId,

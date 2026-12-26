@@ -109,7 +109,7 @@ crates/mdctrl-server/src/
   history/        history.db、写入线程、补记
   index/          index.db、写入线程、重建与切换、检索、查找、链接图
   logging/        日志层、写出线程、轮转、脱敏
-  util/           时钟、标识、原子替换、SHA-256
+  util/           时钟、标识、原子替换、SHA-256、行列换算
   transport/      由 clients 方向实现
   policy/         由 clients 方向实现
   media/          由 foundation 方向实现
@@ -177,7 +177,7 @@ crates/mdctrl-server/src/
 | `ignore` | 扫描与忽略规则，workspace | `0.4` | Unlicense OR MIT | 纯 Rust | 自行实现 gitignore，成本高 | 基础依赖 |
 | `toml` | 读取配置，workspace | `1.2` | MIT OR Apache-2.0 | 纯 Rust | 无 | 基础依赖 |
 | `sha2` | 文档与配置指纹，util | `0.11` | MIT OR Apache-2.0 | 纯 Rust，依赖少 | `blake3`，需要 C 编译器 | 基础依赖 |
-| `nucleo-matcher` | 文件名模糊匹配，index | `0.3` | MPL-2.0 | 纯 Rust，只用匹配器，不引入 `nucleo` 的线程池 | 自写子序列匹配 | 基础依赖 |
+| `nucleo-matcher` | 文件名模糊匹配，index | `0.3`，只开 `unicode-casefold`、`unicode-normalization` | MPL-2.0 | 纯 Rust，只用匹配器，不引入 `nucleo` 的线程池。`0.3.1` 不开 `unicode-normalization` 时无法编译，匹配时不使用归一 | 自写子序列匹配 | 基础依赖 |
 | `tracing` | 日志入口，全部模块 | `0.1` | MIT | 纯 Rust | 无 | 基础依赖 |
 | `tracing-subscriber` | 日志层注册，logging | `0.3`，只开 `std`、`registry` | MIT | 不使用 `tracing-appender`，轮转自行实现 | 自写 `Subscriber` | 基础依赖 |
 | `serde`、`serde_json`、`thiserror` | 载荷、`server.json`、错误类型 | 沿用 workspace 版本 | MIT OR Apache-2.0 | 纯 Rust | 无 | 基础依赖，复用 workspace 版本 |

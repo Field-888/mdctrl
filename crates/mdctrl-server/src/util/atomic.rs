@@ -17,6 +17,29 @@ pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Gives a file another name on the same volume and makes that durable.
+///
+/// Fails with [`io::ErrorKind::AlreadyExists`] if the new name is taken. A file that another
+/// program creates there between the check and the rename is lost, so this is for names that nobody
+/// else uses.
+pub(crate) fn rename_file(from: &Path, to: &Path) -> io::Result<()> {
+    require_free(to)?;
+    fs::rename(from, to)?;
+    sync_directory(to);
+    if from.parent() != to.parent() {
+        sync_directory(from);
+    }
+    Ok(())
+}
+
+fn require_free(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Creates `path`. Fails with [`io::ErrorKind::AlreadyExists`] and changes nothing if any entry
 /// with that name exists, also when it appears during the call.
 ///
@@ -102,11 +125,7 @@ fn place_reserved(temporary: TemporaryFile, path: &Path, step: &dyn Fn()) -> io:
 
 /// Renames the complete file if nothing has its name yet.
 fn place_by_rename(temporary: TemporaryFile, path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    require_free(path)?;
     fs::rename(&temporary.0, path)?;
     temporary.forget();
     Ok(())
@@ -194,6 +213,21 @@ mod tests {
         replace_file(&path, b"three").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"three");
         assert_eq!(directory.names(), ["a.toml"]);
+    }
+
+    #[test]
+    fn renaming_never_overwrites() {
+        let directory = TempDir::new();
+        let (from, to) = (directory.path().join("a"), directory.path().join("b"));
+        fs::write(&from, b"one").unwrap();
+        fs::write(&to, b"two").unwrap();
+        let error = rename_file(&from, &to).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).unwrap(), b"two");
+        fs::remove_file(&to).unwrap();
+        rename_file(&from, &to).unwrap();
+        assert_eq!(directory.names(), ["b"]);
+        assert_eq!(fs::read(&to).unwrap(), b"one");
     }
 
     #[test]

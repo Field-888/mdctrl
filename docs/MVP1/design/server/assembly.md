@@ -152,15 +152,15 @@ sequenceDiagram
   C->>D: 6 启动分派线程并移交 ServiceContext
   D->>D: 7 构造 Bus，注册服务，核对原语目录
   D->>B: 8 启动 history、index、io、parse、query 线程
-  D->>B: 9 建立监听，失败则登记轮询
-  D->>B: 10 启动初扫
+  D->>B: 9 启动监听线程
+  D->>B: 10 启动初扫，由它建立监听，失败则轮询
   D-->>C: 11 Ready
   C-->>C: 返回 EmbeddedClient（Handshaking）
 ```
 
 transport 在分派线程启动之前创建。此时分派队列为空，`attach_events` 不会因为工作线程先占满队列而失败，服务启动过程中产生的事件也不会漏掉。client 仍然在收到 `Ready` 之后才交给调用方。
 
-`start_embedded` 在第 11 步后返回，不等待初扫和索引。此时已经满足握手条件：根可服务、持久状态已恢复、处理器已注册、监听或轮询已经安排。
+`start_embedded` 在第 11 步后返回，不等待初扫和索引。此时已经满足握手条件：根可服务、持久状态已恢复、处理器已注册、监听或轮询已经安排。监听由扫描线程在初扫中[逐个目录建立](workspace.md#61-监听范围)，能否建立不影响启动。
 
 | 阶段 | 失败时的结果 |
 | --- | --- |
@@ -171,7 +171,7 @@ transport 在分派线程启动之前创建。此时分派队列为空，`attach
 | 4 索引库 | 任何失败都不影响启动，状态为 `Missing` 或 `Error`，随后自动重建 |
 | 5 transport | 返回其错误并回收全部资源 |
 | 6～8 分派、注册与工作线程 | 线程创建失败或目录不一致时返回 `internal` 并回收已启动的线程 |
-| 9 监听 | 改用轮询，不影响启动 |
+| 9 监听 | 线程创建失败时返回 `internal` 并回收资源。监听建立失败时改用轮询，不影响启动 |
 | 10～11 初扫与就绪通知 | 无法调度初扫或就绪通道断开时返回 `internal` 并回收资源。扫描中的枚举失败由 `ScanSummary` 报告 |
 
 ### 3.2 逆序回收
@@ -221,7 +221,7 @@ pub(crate) struct ServiceContext {
 | 有历史库却没有 `meta.toml`，或元数据损坏 | `workspace.state_invalid`，与 `Full` 相同 |
 | 工作区被其他进程占用 | `workspace.locked`，与 `Full` 相同 |
 | 没有 `index.db`，或只有未完成切换的候选库 | `index.status` 的 `state` 为 `missing`，`index_version` 为 0，没有 `task` |
-| `index.db` 损坏或结构版本不支持 | `state` 为 `error`，`last_error` 说明原因，文件保持不变 |
+| `index.db` 无法读取或结构版本不支持 | `state` 为 `error`，`last_error` 说明原因，文件保持不变。不执行耗时的完整性检查，所以局部损坏可能仍报告为 `stale` |
 | `index.db` 可读 | `state` 为 `stale`，返回库中记录的版本、文档数和覆盖。`stale` 表示尚未与当前文件核对，不表示已经发现差异 |
 | 历史库缺失、损坏或曾经滞后 | 不检查，`workspace.status` 不带 `history.lagged` 警告 |
 
@@ -239,7 +239,7 @@ pub(crate) struct ServiceContext {
 | `mdctrl-parse-N` | 1–4 | 解析、构建 DocModel、抽取元数据 | 交互与后台两级，后台在途上限 64 个 |
 | `mdctrl-query` | 2 | 布局、切片、SQLite 只读查询 | 容量 64 |
 | `mdctrl-watch` | 1 | 接收系统事件，按路径合并 | 路径集合上限 8192，超出记为溢出 |
-| `mdctrl-history` | 1 | 独占 `history.db` 写连接 | 容量 1024 |
+| `mdctrl-history` | 1 | 独占 `history.db` 写连接 | 共享队列，见[观察事务](history.md#41-输入与结果) |
 | `mdctrl-index` | 1 | 独占 `index.db` 写连接 | 容量 256，脏路径按集合合并 |
 | `mdctrl-log` | 1 | 写日志文件 | 容量 4096 |
 
@@ -323,7 +323,7 @@ pub(crate) type Resume<T> =
 
 - `Ready` 用于 `document.list`、`document.metadata`、`workspace.status` 和 `index.status`。
 - `Run` 用于检索、查找与链接图。
-- `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。流水线用 `PathReady { path, is_model_settled }` 通知分派线程。文档已删除或解析失败、不会再有模型时，`is_model_settled` 同样为 `true`，否则等待模型的请求只能等到超时。
+- `WaitForPath` 用于 `document.view` 和 `document.outline`，也用于初扫尚未到达的路径上的 `document.metadata`。请求保存在分派线程的等待表中，不占用任何线程。路径稳定后由分派线程调用 `resume`，得到的任务再交给查询线程。流水线用 [`PathReady`](document-model.md#72-请求处理) 通知分派线程，其中含路径、查找结果与 `is_model_settled`。文档已删除或解析失败、不会再有模型时，`is_model_settled` 同样为 `true`，否则等待模型的请求只能等到超时。
 
 `QueryContext` 提供截止时间、取消标记和 SQLite 中断句柄的登记位置，索引连接由 `IndexHandle` 借出。任务在开始前、布局前后和每条 SQL 之间检查两者。正在执行的 SQL 由分派线程的定时器通过 SQLite 中断句柄打断。到期返回 `runtime.timeout`，取消返回 `runtime.cancelled`。
 
@@ -333,11 +333,26 @@ pub(crate) type Resume<T> =
 
 | 内部命令 | 发起时机 | 处理 |
 | --- | --- | --- |
-| `workspace.reconcile` | 监听溢出、轮询到期、忽略规则或配置变化 | 合并为一次待执行的对账 |
-| `history.observe` | 解析完成并复核通过 | 把观察交给历史线程 |
+| `workspace.reconcile` | 内部队列溢出、索引需要文档清单 | 合并为一次待执行的对账 |
+| `workspace.poll` | 距上次扫描[一个轮询或对账间隔](workspace.md#64-轮询) | 同上 |
+| `workspace.watch_hints` | 监听线程每 50 ms 一批 | 文档进入防抖，其余安排对账或重新加载配置 |
+| `workspace.read_hinted` | 防抖结束 | 读取提示涉及的文档 |
+| `workspace.rescan` | 目录或规则变化后的等待结束 | 合并为一次待执行的对账 |
+| `workspace.read_all` | 短时间内再次溢出，等待结束 | 执行一次读取全部文档的对账 |
+| `workspace.configure` | 配置文件变化 150 ms 后 | 由扫描线程读取配置，结果以 `workspace.config_read` 送回 |
+| `workspace.publish_late` | 历史 1 s 内没有答复 | 以 `lagged` 发布等待中的文档 |
+| `workspace.compare_history` | 历史线程要求[全量对账](history.md#51-恢复后的对账) | 比较一批路径，重新提交有差异的观察 |
+| `workspace.demand` | 请求等待尚未发布的文档或已淘汰的模型 | 提升该路径的读取与解析，必要时安排读取 |
 | `history.observe_view` | `document.view` 成功 | 更新最近观察，按路径合并 |
+| `history.report` | 历史线程处理完一批观察 | 发布等待中的文档，发布 `history.changed` |
 | `history.replay_lagged` | 历史库不可用、补记队列非空或需要对账时，按[重试规则](history.md#5-滞后与补记)定时触发 | 请求历史线程补记 |
-| `index.enqueue` | 文档发布、扫描结束、配置变化 | 把路径并入脏集合 |
+| `index.start_update` | 第一条变化后 [200 ms 到 1 s](index.md#42-批次) | 通知索引线程开始写入 |
+| `index.retry_update`、`index.retry_build` | 更新或建库失败后的等待结束 | 通知索引线程继续，或登记新的建库任务 |
+| `index.report` | 索引线程提交、失败或发现损坏 | 发布 `index.updated` 或 `index.failed`，安排重试 |
+
+文档发布、扫描结束与配置变化通过内部事件 `workspace.news` 送到 index，由它直接写入索引线程的队列。
+
+观察不经过 `FollowUpQueue`：队列溢出时会丢弃命令，而观察不能丢失。流水线在发布前直接调用历史端的 `observe`。
 
 ### 5.4 ServerCore
 
@@ -421,10 +436,10 @@ Job 命令在执行前检查截止时间：已经到期就返回 `runtime.timeou
 
 | `ServiceId` | 所在模块 | 查询 | 命令 | 对外事件 |
 | --- | --- | --- | --- | --- |
-| `workspace` | workspace | `workspace.status` | `workspace.reconcile` | `workspace.config_changed`、`workspace.scan_updated` |
+| `workspace` | workspace | `workspace.status` | `workspace.reconcile`、`workspace.demand` | `workspace.config_changed`、`workspace.scan_updated` |
 | `document` | document | `document.list`、`document.metadata`、`document.outline`、`document.view`、`document.links`、`document.backlinks` | — | `document.changed` |
-| `history` | history | — | `history.observe`、`history.observe_view`、`history.replay_lagged` | `history.changed` |
-| `index` | index | `index.status` | `index.update`、`index.rebuild`、`index.enqueue` | `index.updated`、`index.failed` |
+| `history` | history | — | `history.observe_view`、`history.report`、`history.replay_lagged` | `history.changed` |
+| `index` | index | `index.status` | `index.update`、`index.rebuild` | `index.updated`、`index.failed` |
 | `search` | index | `search.query`、`search.find` | — | — |
 
 `search` 服务与 `index` 服务持有同一个 `IndexHandle`，读取同一份已发布快照。
@@ -578,7 +593,7 @@ sequenceDiagram
   D->>B: 历史线程提交已接受的观察后停止
   D-->>H: 分派线程退出，Bus 释放
   H->>T: 关闭通道，client 此后得到 Disconnected
-  H->>H: 删除 server.json，排空日志
+  H->>H: 删除 server.json，排空日志并等待日志线程
   H->>H: 最后释放工作区锁
 ```
 
@@ -616,24 +631,35 @@ sequenceDiagram
 
 ## 9 日志
 
-文件名、轮转大小、保留天数、字段与脱敏规则直接采用[长期日志设计](../../../crates/mdctrl-server/logging.md)。本节只写 MVP1 的实现方式。
+文件名、轮转大小、保留天数、字段与脱敏规则直接采用[长期日志设计](../../../crates/mdctrl-server/logging.md)。本节只写 MVP1 的实现方式，以及与长期设计不同的一处：panic 只记录位置。
 
 ```rust
-pub(crate) struct LogHandle { /* sender, dropped counter, reload handle */ }
-
-pub(crate) fn install(buffer: usize) -> LogHandle;
-impl LogHandle {
-    pub(crate) fn open(&self, dir: &Path, config: &LoggingConfig, instance: &InstanceId);
+/// Handle that every part of a server reports to. Cheap to clone.
+pub(crate) struct Log { /* subscriber of this server, request or job span */ }
+impl Log {
+    pub(crate) fn start(&self, clock: Arc<dyn Clock>) -> LogHandle;
+    pub(crate) fn error(&self, message: &str);          // also warn, info, debug
+    pub(crate) fn failed(&self, what: &str, report: &ErrorReport);
+    pub(crate) fn for_request(&self, ..) -> Log;        // also for_job, for_path
     pub(crate) fn reload(&self, config: &LoggingConfig);
-    pub(crate) fn discard(&self);
-    pub(crate) fn flush_and_stop(&self, timeout: Duration) -> bool;
+}
+
+/// Owner of the thread and the file. Dropping it without `open` discards the buffer.
+pub(crate) struct LogHandle { /* log, queue, thread */ }
+impl LogHandle {
+    pub(crate) fn open(&self, place: LogPlace, config: &LoggingConfig);
+    pub(crate) fn stop(self, deadline: Instant) -> LogEnd;  // Written, Failed, Stuck
 }
 ```
 
-- `tracing` 的全局订阅者每个进程只能安装一次。`install` 使用 `OnceLock` 保证幂等，订阅者把事件写给当前实例的队列，没有实例时丢弃。同一进程先后启动两次 server 可以正常切换文件。宿主已经安装了其他订阅者时不再安装，server 不写日志文件，也不报错。
-- 取锁前的事件进入 256 条的内存缓冲。取锁成功后 `open` 写出缓冲，失败则 `discard`。因此不会有两个进程同时写同一个日志文件。
-- 事件在投递前完成字段过滤和格式化，队列里不保存正文。绝对路径、查询串和 frontmatter 值不允许作为字段，脱敏函数再处理 `message` 与 `source` 文本。
-- 队列满时丢弃新事件并计数，恢复后写一条 `logging.dropped`。磁盘不可写时停止写入，每 60 s 重试一次。日志故障不改变请求结果。
+- 每个 server 有自己的 `tracing` 订阅者，`Log` 只在写事件时把它设为当前线程的订阅者。不安装全局订阅者：同一进程可以同时运行多个 server 而不混写，宿主自己的订阅者也不受影响。代价是 server 的代码必须经 `Log` 写日志，直接使用 `tracing::info!` 的事件会交给宿主。
+- 取锁前的事件进入 256 条的内存缓冲。取锁成功后 `open` 按配置的级别写出缓冲，失败时句柄被丢弃，缓冲随之丢弃。因此不会有两个进程同时写同一个日志文件。
+- 事件在投递前完成脱敏和格式化，队列里只有可以写入文件的行。脱敏在生成行的唯一入口对全部文本字段执行：工作区内的绝对路径改为相对路径，其他绝对路径改为 `<outside-workspace>`，常见密钥格式、名称像密钥的键值、URL 中的凭据与邮箱改为占位符，控制字符与改变书写方向的字符转义，每个字段最多 4 KiB。`path` 来自 `DocumentPath`，只转义和截短。没有登记的字段不写入。
+- 队列满时丢弃新事件并计数，恢复后写一条 `logging.dropped`。磁盘不可写时停止写入，每 60 s 重试一次。日志故障不改变请求结果。`logs/` 不存在时不写日志，也不算失败，因为 `Inspect` 不创建目录。
+- 每批写入前核对工作区与锁没有被替换，当前文件仍在原位。`server.log` 是符号链接或有其他硬链接时不写，避免改动工作区外的文件。上次进程留下的半行先补上换行。
+- `target` 由调用位置得出，只有 crate 内的模块路径，不含构建机上的目录。
+- 日志线程 `mdctrl-log` 单独登记。其他线程全部结束、`server.json` 删除后才停止它，然后释放锁，所以关闭过程中的错误也能写入。截止时间已经用完时仍给它 1 s。它没有按时结束时按[第 8.2 节](#82-超时与异常)处理锁；结束时仍有内容写不出去，返回 `internal`，`details.stage` 为 `logging`。
+- panic hook 每个进程安装一次，只记录 server 线程的 panic 位置，然后交给原来的 hook。message 不写入日志：标准库在字符串切片等错误中会引用原文，可能带出文档正文。
 - server 在任何情况下都不写 stdout 和 stderr，终端属于 TUI 和 CLI。
 
 ## 10 实现顺序与验证

@@ -106,10 +106,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_session_reports_that_the_server_is_unavailable() {
+    fn a_session_reports_why_the_server_does_not_start() {
+        let name = format!("mdctrl-session-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir(&directory).unwrap();
+        // Ends the search for a workspace here, whatever the directories above contain.
+        std::fs::write(directory.join("mdctrl.toml"), "").unwrap();
         let options = ServerOptions {
             root_hint: None,
-            cwd: std::env::temp_dir(),
+            cwd: directory.clone(),
             mode: StartupMode::Inspect,
         };
         let hello = HelloProfile {
@@ -129,10 +134,12 @@ mod tests {
                 theme_mode: ThemeMode::Unknown,
             },
         };
-        let Err(CliFailure::Failed { error, .. }) = ServerSession::start(options, hello) else {
+        let started = ServerSession::start(options, hello);
+        std::fs::remove_dir_all(directory).unwrap();
+        let Err(CliFailure::Failed { error, .. }) = started else {
             panic!("expected a startup failure");
         };
-        assert_eq!(error.code.as_ref(), "internal");
+        assert_eq!(error.code.as_ref(), "workspace.not_initialized");
 
         // The rest of the life cycle needs a running server. Only the signatures are checked.
         let _: fn(ServerSession) -> Result<(), CliFailure> = ServerSession::finish;

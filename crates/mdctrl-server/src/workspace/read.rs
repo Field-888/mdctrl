@@ -9,10 +9,9 @@ use mdctrl_protocol::{ByteSize, CoverageReason, DocumentFingerprint, DocumentPat
 use super::fs::{FsFile, FsKind, FsMetadata};
 use super::path::{Listings, Presence, Refusal, WorkspaceHandle, refusal};
 use super::scan::FileStamp;
+use crate::model::MAX_DOCUMENT_BYTES;
 use crate::util::{Clock, fingerprint, to_timestamp};
 
-/// Largest document that is read.
-pub(crate) const MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// How often a file that changes while it is read is tried again.
 const ATTEMPTS: usize = 3;
 /// How often a file that another program holds is tried again.
@@ -35,7 +34,19 @@ pub(crate) struct SourceBytes {
 pub(crate) enum UnreadableReason {
     InvalidUtf8,
     SizeLimit,
+    /// Not allowed, or held by another program for a long time.
     PermissionDenied,
+}
+
+impl UnreadableReason {
+    /// Name in the details of an error.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidUtf8 => "invalid_utf8",
+            Self::SizeLimit => "size_limit",
+            Self::PermissionDenied => "permission_denied",
+        }
+    }
 }
 
 /// Result of reading one document.
@@ -51,6 +62,8 @@ pub(crate) enum ReadOutcome {
     Excluded,
     /// The file kept changing. Try again later.
     Unstable,
+    /// Another program holds the file. Try again later.
+    Busy,
     /// The file is larger than the caller had space for.
     Larger,
 }
@@ -123,7 +136,7 @@ impl WorkspaceHandle {
                     io::ErrorKind::PermissionDenied => {
                         Ok(ReadOutcome::Unreadable(UnreadableReason::PermissionDenied))
                     }
-                    _ if is_conflict(&error) => Ok(ReadOutcome::Unstable),
+                    _ if is_conflict(&error) => Ok(ReadOutcome::Busy),
                     _ => self.explain(path, refusal(error)),
                 };
             }

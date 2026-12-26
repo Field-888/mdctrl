@@ -12,9 +12,11 @@ use std::time::SystemTime;
 use ignore::DirEntry;
 use mdctrl_protocol::{CoverageReason, DocumentPath};
 
+use super::config::{AssembleConfig, ConfigRead};
 use super::fs::{FsMetadata, current_metadata};
 use super::path::{Listings, Presence, WorkspaceHandle};
 use super::rules::{Refused, RefusedEntries, gap_reason};
+use super::watch::{WatchAccess, WatchReport, WatchScan};
 use crate::assembly::report_end;
 use crate::dispatch::{CancelToken, CommandBody, WorkerInbox, WorkerMessage};
 use crate::logging::Log;
@@ -74,6 +76,8 @@ pub(crate) struct Coverage {
 pub(crate) struct ScanFinished {
     pub scan_id: u64,
     pub coverage: Coverage,
+    /// `None` when nothing new is known about the watcher.
+    pub watch: Option<WatchReport>,
 }
 
 impl CommandBody for ScanFinished {
@@ -112,6 +116,9 @@ pub(crate) enum ScanTask {
         scan_id: u64,
         workspace: Arc<WorkspaceHandle>,
         cancel: CancelToken,
+        /// Reads the configuration as well, because its hint may be missing.
+        config: Option<AssembleConfig>,
+        watch: Option<WatchAccess>,
     },
     /// Finds out whether documents that the walk did not meet still exist.
     Confirm {
@@ -119,6 +126,11 @@ pub(crate) enum ScanTask {
         workspace: Arc<WorkspaceHandle>,
         cancel: CancelToken,
         paths: Vec<DocumentPath>,
+    },
+    /// Reads the configuration again.
+    Configure {
+        workspace: Arc<WorkspaceHandle>,
+        config: AssembleConfig,
     },
 }
 
@@ -131,6 +143,8 @@ impl ScanTask {
                 scan_id,
                 workspace,
                 cancel,
+                config,
+                watch,
             } => {
                 let mut send = |entries: Vec<ScanEntry>| {
                     if entries.is_empty() {
@@ -139,14 +153,47 @@ impl ScanTask {
                     let batch = Box::new(ScanBatch { scan_id, entries });
                     !cancel.is_cancelled() && inbox.send(WorkerMessage::Command(batch))
                 };
-                let finished = |coverage| ScanFinished { scan_id, coverage };
-                let work = || enumerate(&workspace, log, &mut send).map(finished);
+                let finished = |coverage, watch| ScanFinished {
+                    scan_id,
+                    coverage,
+                    watch,
+                };
+                let work = || {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    let is_available = workspace.is_root_available();
+                    // The watches come first, so that every later change leads to a hint.
+                    let watch = watch.filter(|access| {
+                        if !is_available {
+                            access.stop();
+                        }
+                        is_available
+                    });
+                    let scan = watch.as_ref().map(|access| access.begin(&workspace));
+                    if let Some(assemble) = config {
+                        let read = ConfigRead::of(&workspace, assemble, true);
+                        inbox.send(WorkerMessage::Command(Box::new(read)));
+                    }
+                    let coverage = enumerate(&workspace, log, scan.as_ref(), &mut send)?;
+                    let has_seen_all = coverage == Coverage::default();
+                    let follows_links = workspace.rules.follow_symlinks;
+                    let mut report = scan.map(|scan| scan.finish(has_seen_all, follows_links));
+                    if coverage.is_root_lost {
+                        if let Some(access) = watch {
+                            access.stop();
+                        }
+                        report = Some(WatchReport::default());
+                    }
+                    Some(finished(coverage, report))
+                };
                 // Nothing is known about the root then, which `is_aborted` includes.
                 let failed = || {
-                    finished(Coverage {
+                    let coverage = Coverage {
                         is_aborted: true,
                         ..Coverage::default()
-                    })
+                    };
+                    finished(coverage, None)
                 };
                 report_end(inbox, log, work, failed);
             }
@@ -175,6 +222,10 @@ impl ScanTask {
                     }
                 };
                 report_end(inbox, log, work, failed);
+            }
+            Self::Configure { workspace, config } => {
+                let work = || Some(ConfigRead::of(&workspace, config, false));
+                report_end(inbox, log, work, ConfigRead::default);
             }
         }
     }
@@ -221,9 +272,10 @@ pub(super) fn confirm(
 ///
 /// `send` is also called with an empty batch now and then, so that a long walk through
 /// directories without documents can be stopped.
-pub(crate) fn enumerate(
+pub(super) fn enumerate(
     workspace: &WorkspaceHandle,
     log: &Log,
+    watch: Option<&Arc<WatchScan>>,
     send: &mut dyn FnMut(Vec<ScanEntry>) -> bool,
 ) -> Option<Coverage> {
     let mut coverage = Coverage::default();
@@ -240,7 +292,7 @@ pub(crate) fn enumerate(
     let mut skipped = 0_usize;
     for (index, entry) in workspace
         .rules
-        .walk(&workspace.root, None, &refused)
+        .walk(&workspace.root, None, &refused, watch)
         .enumerate()
     {
         match entry {
@@ -300,10 +352,23 @@ pub(super) fn find_listed(
     workspace: &WorkspaceHandle,
     paths: &BTreeSet<DocumentPath>,
 ) -> Option<BTreeSet<DocumentPath>> {
+    let (listed, is_covered) = walk_to(workspace, paths);
+    (is_covered || listed.is_superset(paths)).then_some(listed)
+}
+
+/// Returns those of the paths that belong to the document list, and whether that proves that the
+/// others do not.
+pub(super) fn walk_to(
+    workspace: &WorkspaceHandle,
+    paths: &BTreeSet<DocumentPath>,
+) -> (BTreeSet<DocumentPath>, bool) {
     let refused = RefusedEntries::default();
     let mut listed = BTreeSet::new();
     let mut coverage = Coverage::default();
-    for entry in workspace.rules.walk(&workspace.root, Some(paths), &refused) {
+    for entry in workspace
+        .rules
+        .walk(&workspace.root, Some(paths), &refused, None)
+    {
         match entry {
             Ok(entry) => match examine(workspace, &entry) {
                 Found::Document(found) => {
@@ -322,8 +387,7 @@ pub(super) fn find_listed(
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
         .any(|refused| matches!(refused, Refused::Gap(..)));
-    let is_covered = coverage == Coverage::default() && !has_gap;
-    (is_covered || listed.is_superset(paths)).then_some(listed)
+    (listed, coverage == Coverage::default() && !has_gap)
 }
 
 enum Found {
@@ -367,7 +431,7 @@ fn examine(workspace: &WorkspaceHandle, entry: &DirEntry) -> Found {
 }
 
 /// Converts a path below the root. `None` for names that no document can have.
-fn document_path(workspace: &WorkspaceHandle, path: &Path) -> Option<DocumentPath> {
+pub(super) fn document_path(workspace: &WorkspaceHandle, path: &Path) -> Option<DocumentPath> {
     let relative = path.strip_prefix(&workspace.root).ok()?;
     let segments: Option<Vec<_>> = relative.iter().map(|segment| segment.to_str()).collect();
     DocumentPath::new(segments?.join("/")).ok()

@@ -14,10 +14,6 @@ type BoxedSource = Box<dyn Error + Send + Sync>;
 
 /// Failure that belongs to the server rather than to a core domain.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "index errors are built by the index, SV-10 on")
-)]
 pub(crate) enum ServerError {
     #[error("request timed out")]
     Timeout,
@@ -120,7 +116,7 @@ pub fn report_to_error_info(report: ErrorReport) -> ErrorInfo {
     project(&report)
 }
 
-/// Describes a report with its causes for the log. Absolute paths are removed.
+/// Describes a report with its causes for the log, which removes absolute paths itself.
 pub(crate) fn describe_for_log(report: &ErrorReport) -> String {
     let mut text = String::new();
     for error in report.entries() {
@@ -134,7 +130,7 @@ pub(crate) fn describe_for_log(report: &ErrorReport) -> String {
             source = cause.source();
         }
     }
-    redact_paths(&text)
+    text
 }
 
 fn project(report: &ErrorReport) -> ErrorInfo {
@@ -180,12 +176,22 @@ pub(crate) fn is_retryable(code: &ErrorCode) -> bool {
 }
 
 fn hint(code: &ErrorCode) -> Option<&'static str> {
-    [
-        workspace::errors::NOT_FOUND,
-        workspace::errors::NOT_INITIALIZED,
-    ]
-    .contains(code)
-    .then_some("run `mdctrl init` to create a workspace")
+    const HINTS: &[(ErrorCode, &str)] = &[
+        (
+            workspace::errors::NOT_FOUND,
+            "run `mdctrl init` to create a workspace",
+        ),
+        (
+            workspace::errors::NOT_INITIALIZED,
+            "run `mdctrl init` to create a workspace",
+        ),
+        (
+            index::errors::UNAVAILABLE,
+            "run `mdctrl open` and keep it open until the index is built",
+        ),
+    ];
+    let found = HINTS.iter().find(|(known, _)| known == code);
+    found.map(|(_, hint)| *hint)
 }
 
 /// Replaces absolute paths in the details of an error, on every level.
@@ -233,11 +239,16 @@ pub(crate) fn redact_key_path(path: &str) -> String {
     path.to_owned()
 }
 
+/// Replaces absolute paths in a message for clients.
+fn redact_paths(message: &str) -> String {
+    replace_paths(message, |_| "<path>".to_owned())
+}
+
 /// Replaces absolute paths in a message.
 ///
 /// Inside quotes or backticks a path ends with them, otherwise at whitespace or closing
 /// punctuation.
-fn redact_paths(message: &str) -> String {
+pub(crate) fn replace_paths(message: &str, replacement: impl Fn(&str) -> String) -> String {
     let mut output = String::with_capacity(message.len());
     // The last two characters.
     let mut previous: [Option<char>; 2] = [None, None];
@@ -262,8 +273,9 @@ fn redact_paths(message: &str) -> String {
                     end.is_whitespace() || matches!(end, '"' | '\'' | '`' | ')' | ',' | ';')
                 })
             });
-            output.push_str("<path>");
-            rest = &rest[length.unwrap_or(rest.len())..];
+            let (path, after) = rest.split_at(length.unwrap_or(rest.len()));
+            output.push_str(&replacement(path));
+            rest = after;
             previous = [None, Some('>')];
             continue;
         }

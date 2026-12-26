@@ -69,7 +69,11 @@ pub(crate) fn extract(model: &DocModel) -> ExtractedDocument;
 | `body` | 段落、列表、引用、表格单元格、脚注的纯文本，代码、公式和 Mermaid 的源码，图片的替代文本。不含链接地址 |
 | `meta` | frontmatter 中除标题外各键的值，包括嵌套值和列表项 |
 
+标注块的标题按原文收录，与 View 显示的文字相同，其中的行内标记不解析。HTML 块与行内 HTML 不收录。图片、公式、脚注引用和行内 HTML 的两侧以空格分开，这些空格没有映射。
+
 文本通过 render 的 `plain_text`、`raw_text` 等函数取得，同时得到到源码的映射。`linear` 由抽取过程根据映射来源给出，不通过比较长度推断：段内每个标量都直接复制自源码、没有经过解码或替换时才为 `1`，可以逐个换算。经过转义、实体或空白折叠的部分单独成段，记为 `0`，只能整段映射。跨多行的原文按行拆成多个段。
+
+引用、标注、列表项和脚注中的代码、公式等多行内容，每行开头的 `>` 与缩进属于外层的块，不收录。代码自身的 `>` 与缩进保留。
 
 `source` 随抽取材料一起写入 `documents.source`，使片段始终与命中的坐标来自同一内容。磁盘文件和模型缓存在查询时可能已是更新的版本，不能用来截取片段。
 
@@ -83,22 +87,22 @@ pub(crate) fn extract(model: &DocModel) -> ExtractedDocument;
 
 ### 2.3 frontmatter 字段定位
 
-render 支持 YAML（`---`）与 TOML（`+++`）两种 frontmatter，只给出整块的区间和解析后的值。为了让命中落到具体的值上，`frontmatter.rs` 先按定界符判断格式，再在原文中按行确定每个顶层键的范围：
+render 支持 YAML（`---`）与 TOML（`+++`）两种 frontmatter，只给出整块的区间和解析后的值。为了让命中落到具体的值上，`frontmatter.rs` 先按定界符判断格式，再确定每个顶层键及其各个值在原文中的位置：
 
-| 格式 | 顶层键 | 键的范围 |
+| 格式 | 值的位置 | 键的范围 |
 | --- | --- | --- |
-| YAML | 从行首开始的 `key:` | 到下一个顶层键或定界符之前 |
-| TOML，表头之前 | 从行首开始的 `key =`，键可以带引号或点号 | 到下一个键、表头或定界符之前，多行数组和多行字符串内部的行不当作键 |
-| TOML，`[table]` 与 `[[table]]` | 表头中的第一段 | 同名表的全部内容；多个同名表各自成为一段范围，按出现顺序对应 |
+| YAML | 解析库不提供位置，逐行扫描键下的标量，包括列表、嵌套映射和 `[]`、`{}` 写法 | 从行首开始的 `key:` 到下一个顶层键或定界符之前 |
+| TOML | 用 `toml` 带位置重新解析，直接取得每个值的位置 | 从该键第一次出现的行，到它最后一个值所在行的末尾，包括点号键、`[table]` 与 `[[table]]` |
 
-随后两种格式使用同一套核对规则：
+随后按同一套规则决定映射：
 
 1. 单行标量去掉引号后与解析值逐字相同，记为 `linear = 1`，坐标精确到值。
-2. 列表、数组、嵌套映射和表内的值在该键的范围内按出现顺序逐项核对，全部一致时同样精确定位。
-3. 任一项核对不上，例如使用了折叠标量、转义、YAML 锚点或 TOML 多行字符串，就把整个键的范围作为坐标，`linear = 0`。
-4. 键重复或找不到时，使用整个 frontmatter 的区间。
+2. YAML 扫描到的全部标量必须与该键解析出的全部值一一对应，才采用这些位置。映射解析后按键名排序，所以只要求内容和数量一致，不要求顺序相同。
+3. 任一项核对不上，例如使用了折叠标量、转义、YAML 锚点或 TOML 多行字符串，就把整个键的范围作为该键所有值的坐标，`linear = 0`。
+4. 在 YAML 原文中找不到键，或者找到多处时，使用整个 frontmatter 的区间。
+5. render 判定 frontmatter 无效时，例如 YAML 键重复，没有可检索的值。空值不收录。
 
-数字、布尔值和日期按原文文本核对和检索，不使用解析后重新格式化的写法。不确定时范围变大，但不会指向错误的位置。`owner: 张三` 位于第 3 行时，值的坐标为 `[3:8, 3:10)`；写成 `owner = "张三"` 时为 `[3:10, 3:12)`，不含引号。
+数字、布尔值和日期按原文文本核对和检索，不使用解析后重新格式化的写法，例如 YAML 的 `0x1F`、`1_000` 与 `yes` 都保持原样。不确定时范围变大，但不会指向错误的位置。`owner: 张三` 位于第 3 行时，值的坐标为 `[3:8, 3:10)`；写成 `owner = "张三"` 时为 `[3:10, 3:12)`，不含引号。
 
 frontmatter 不产生布局行。用旧索引中的位置打开文档时，正文可能缺少对应文字。client 只有在全部命中都位于首个源码片段之前或已确认全文无布局行，且当前版本的 frontmatter 非空时，才提示用户查看元数据。具体判定见[跳转后的核对](../clients/tui-interaction.md#62-跳转后的核对)。这条提示不能证明命中的键仍然存在。
 
@@ -114,10 +118,10 @@ frontmatter 不产生布局行。用旧索引中的位置打开文档时，正�
 pub(crate) struct MatchExpression(String);
 
 /// `None` when the query has no searchable text.
-pub(crate) fn build_match(query: &str) -> Option<MatchExpression>;
+pub(crate) fn build_match(query: &str, tokenizer: Tokenizer) -> Option<MatchExpression>;
 ```
 
-1. 按空白和控制字符切分，得到若干检索词。没有检索词时返回空页。
+1. 按空白、控制字符和[分隔符](#22-分隔与清理) `U+241E` 切分，得到若干检索词。没有检索词时返回空页。使用 `trigram` 分词器时，任一检索词少于 3 个标量也返回空页。
 2. 每个词中的 `"` 写成 `""`，再用双引号包裹，成为一个短语。
 3. 词的最后一个字符是 ASCII 字母或数字时，在引号后加 `*`，允许前缀匹配。
 4. 用 ` AND ` 连接。
@@ -149,30 +153,28 @@ LIMIT :limit + 1 OFFSET :offset;
 - 标题权重同时用于 `title` 和 `headings`，正文权重同时用于 `body` 和 `meta`，取值来自快照中的 `weights`。
 - `path` 先经过路径校验，越界或指向 `.mdctrl` 时返回 `path.rejected`。它是字符串前缀，`docs/` 与 `docs` 的含义不同，`%` 和 `_` 没有特殊作用。
 - 多取一条用来设置 `truncated`，不计算 `total`。
+- 权重过大导致得分溢出时，得分按 0 返回，保证回复能够编码。
 - `index_version` 变化后，client 应从第一页重新查询。
 
 ### 3.3 片段与高亮
 
 ```rust
-pub(crate) struct FieldHit {
-    pub field: IndexField,
-    pub ranges: Vec<Range<u32>>,    // byte ranges in the field text
-}
-
+/// `None` when the positions do not belong to this source.
 pub(crate) fn build_snippet(
     source: &str,                   // documents.source of the same row
-    text: &FieldText,
-    hit: &FieldHit,
-) -> Result<SearchSnippet, ErrorReport>;
+    field: &FieldText,
+    hits: &[Range<u32>],            // byte ranges in the field text
+    has_keys: bool,                 // the field is `meta`
+) -> Option<SearchSnippet>;
 ```
 
 `SearchSnippet.text` 是 `source_span` 对应源码的原样切片，这是 protocol 对该字段的约定。client 收不到源码文件，只有在文本与区间严格对应时，才能把 `highlights` 准确换算到片段中的位置。抽取后的纯文本去掉了标记并解码了实体，不满足这一点，所以只用来匹配，不用来显示。
 
-1. 只对当前页的命中调用 FTS5 的 `highlight()`，按 `body`、`headings`、`title`、`meta` 的顺序取第一个有命中的字段。
+1. 只对当前页的命中调用 FTS5 的 `highlight()`，用一条语句取回整页，避免每篇文档都重新展开前缀。按 `body`、`headings`、`title`、`meta` 的顺序取第一个有命中的字段。
 2. 去掉标记得到命中在字段文本中的字节区间，再用 `text_segments` 映射到源码。
-3. 从 `documents.source` 截取片段。范围从第一个命中的起始行到结束行，最多 120 个标量，命中之前最多保留 30 个。起点不早于该行第一个文本段，因此不含列表符号、标题井号等行首标记；`meta` 命中则从键名开始。末尾去掉空白。
+3. 从 `documents.source` 截取片段。范围从第一个命中的起始行到结束行，最多 120 个标量，命中之前最多保留 30 个。起点不早于该行第一个文本段，因此不含列表符号、标题井号等行首标记；`meta` 命中则从该行第一个非空白字符开始，通常就是键名；列表项等独占一行的值不含上一行的键名。末尾去掉空白。
 4. `source_span` 为这段切片的区间，`text` 为切片本身，不解码、不去除行内标记，也不添加省略号。截断位置落在标量边界上，省略号和字素簇的处理由 client 完成。源码中的控制字符同样原样保留，在协议层替换会破坏 `text` 与区间的对应，由 client 在[显示时处理](../clients/tui-rendering.md#44-不可信文本的显示)。
-5. `highlights` 列出片段内的全部命中，超出片段的部分按片段边界截去，保留起点。命中跨过强调标记等语法时，按源码连续部分拆成多个区间。落在 `linear = 0` 的段时，区间为整段。
+5. `highlights` 列出片段内的全部命中，超出片段的部分按片段边界截去，保留起点。命中跨过强调标记等语法时，按源码连续部分拆成多个区间。落在 `linear = 0` 的段时，区间为整段。紧邻的两处命中合并为一个区间，前缀匹配时高亮整个单词。
 
 例如源码 `见 **中文**检索 &amp; 排序` 中查询“中文检索”，片段 `text` 就是这一行原文，`highlights` 为“中文”与“检索”两个区间，中间的 `**` 不高亮。
 
@@ -180,8 +182,8 @@ pub(crate) fn build_snippet(
 | --- | --- | --- |
 | 正文或标题 | 命中附近的文本 | 命中文字 |
 | 只在 `meta` | 该键所在的原始行，例如 `owner: 张三` | 仅“张三” |
-| 只在 `path` | 第一个产生布局行的块，从其首个文本段到该行末尾 | 空数组 |
-| 只在 `path`，且文档没有布局行 | 空串，区间为 `1:1` 到 `1:1` | 空数组 |
+| 只在 `path` | 从标题与正文中最靠前的文本段到该行末尾 | 空数组 |
+| 只在 `path`，且标题与正文都没有文字，例如空文档或只有 HTML 注释 | 空串，区间为 `1:1` 到 `1:1` | 空数组 |
 
 client 打开命中时传入第一个 `highlights` 区间，没有高亮时不传位置，从头打开。
 
@@ -189,6 +191,7 @@ client 打开命中时传入第一个 `highlights` 区间，没有高亮时不�
 
 | 情形 | 行为 |
 | --- | --- |
+| 使用 `trigram` 分词器时少于三字的检索词 | 返回空页。默认分词器没有此限制 |
 | ASCII 词内子串，如用 `matter` 找 `frontmatter` | 不命中。只支持从词首开始的前缀 |
 | 空白差异 | 同块内汉字间的普通空格不阻断短语。其他 Unicode 空白在抽取时已替换为普通空格，见[第 2.2 节](#22-分隔与清理) |
 | 全角字母与数字、带重音字母的大小写 | 不归一，按原字符匹配 |
@@ -205,7 +208,7 @@ pub(crate) struct PathTable {
     pub entries: Vec<PathEntry>,    // sorted by path bytes
 }
 
-pub(crate) fn find(
+pub(super) fn find(
     table: &PathTable,
     request: &SearchFindRequest,
     context: &QueryContext,
@@ -214,8 +217,8 @@ pub(crate) fn find(
 
 | 步骤 | 规则 |
 | --- | --- |
-| 解析 | 用 `nucleo-matcher` 的 `Pattern::new`，按空白分词，每个词都要匹配。`!`、`^`、`$` 按普通字符处理 |
-| 匹配 | 忽略大小写，字符按 Unicode 标量比较，使用面向路径的配置 |
+| 解析 | 按 Unicode 空白切分，每个词都要匹配，次序不限。每个词用 `nucleo-matcher` 的 `Atom::new` 建立，`!`、`^`、`$`、`\` 按普通字符处理。超过 256 个标量时返回 `protocol.limit_exceeded` |
+| 匹配 | 忽略大小写，字符按 Unicode 标量比较，不归一带重音的字母，使用面向路径的配置 |
 | 得分 | 整条路径的得分。全部词都能在文件名内匹配时，改用文件名得分并加固定加分 64 |
 | 过滤 | 先按 `path` 前缀筛选，再匹配 |
 | 排序 | 得分降序，路径字节序升序。`total` 为匹配总数 |
@@ -223,7 +226,7 @@ pub(crate) fn find(
 
 例如输入 `devplan` 时，`docs/devPlan.md` 的文件名完整匹配，排在仅由目录和文件名零散字符组成的匹配之前。加分值由[测试](testing.md#3-用例)中的固定排序用例校准。
 
-匹配在查询线程上线性执行，每 1024 条路径检查一次取消和截止时间。结果没有正文坐标，client 从头打开文档。标题只随结果返回，不参与匹配，因为协议把 `pattern` 定义为文件名或路径片段。
+匹配在查询线程上线性执行，每 1024 条路径检查一次取消和截止时间。取得路径表后即结束读事务，匹配期间不占用数据库连接。1 万条合成路径的热查询 p95 约 1.8 ms，2026-12-25 在 WSL2 的 Ubuntu 24.04 上以 release 配置测得，关闭了 LTO。结果没有正文坐标，client 从头打开文档。标题只随结果返回，不参与匹配，因为协议把 `pattern` 定义为文件名或路径片段。
 
 ## 5 链接图
 
@@ -235,8 +238,8 @@ pub(crate) fn find(
 pub(crate) enum TargetPath {
     External,
     SameDocument,
-    Workspace(WorkspacePath),       // lexically valid, existence unknown
-    Rejected(ResolvedTarget),       // core type: Invalid, OutsideWorkspace, Internal
+    Workspace(DocumentPath),        // lexically valid, existence unknown
+    Rejected(ResolvedTarget),       // core type: Invalid, OutsideWorkspace, Internal, Directory
 }
 
 /// A link whose texts no longer depend on the `DocModel`.
@@ -253,7 +256,7 @@ pub(crate) struct LinkSource {
 pub(crate) fn materialize_link(
     source_map: &SourceMap,
     link: &DocLink,
-) -> Result<LinkSource, SourceError>;
+) -> Result<LinkSource, ErrorReport>;
 
 pub(crate) fn resolve_target(
     source: &DocumentPath,
@@ -261,10 +264,11 @@ pub(crate) fn resolve_target(
 ) -> TargetPath;
 
 pub(crate) trait TargetEvidence {
-    fn document(&self, path: &WorkspacePath) -> bool;
-    fn resource(&self, path: &WorkspacePath) -> ResourceKind;   // File, Directory, Missing
+    fn has_document(&self, path: &DocumentPath) -> bool;
+    /// Directories do not count.
+    fn has_resource(&self, path: &DocumentPath) -> bool;
     /// `None` when the anchors of that document are not known.
-    fn anchor(&self, path: &DocumentPath, anchor: &str) -> Option<bool>;
+    fn has_anchor(&self, path: &DocumentPath, anchor: &AnchorId) -> Option<bool>;
 }
 
 pub(crate) fn classify_link(
@@ -274,7 +278,7 @@ pub(crate) fn classify_link(
 ) -> DocumentLink;
 ```
 
-render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文本。`materialize_link` 用 render 的 `link_target_text` 解码转义与实体，并把区间换算为行列。它在两处调用：index 在 `extract` 中，此时仍持有模型；view 在投影可见链接时，使用本次请求的模型。索引线程此后只处理 `LinkSource`，不依赖模型的生命周期。
+render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文本。`materialize_link` 用 render 的 `link_target_text` 解码转义与实体，并把区间换算为行列。自动链接只解码实体，其中的反斜杠是地址的一部分。它在两处调用：index 在 `extract` 中，此时仍持有模型；view 在投影可见链接时，使用本次请求的模型。索引线程此后只处理 `LinkSource`，不依赖模型的生命周期。
 
 `SourceError` 只会来自内部缺陷。发生时写错误日志，该处按没有链接处理，其余链接和文档照常显示与索引。
 
@@ -284,7 +288,10 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 | --- | --- |
 | `http:`、`https:`、`mailto:`，或以 `//` 开头 | `External`，不访问网络 |
 | 其他 scheme，如 `javascript:`、`file:`、`data:` | `Invalid` |
-| 只有 `#anchor` | `SameDocument` |
+| 以 `www.` 开头的自动链接（可带端口），以及没有 scheme 的自动链接，如 `me@example.org` | `External` |
+| 只有 `#anchor`，或目标为空 | `SameDocument` |
+| 路径以 `/`、`.` 或 `..` 结尾 | `Directory`，按断链处理 |
+| 经过归一化后位于 `.mdctrl/` 或 `.git/` 内 | `Internal` |
 | 相对路径 | 百分号解码一次，相对文档所在目录归一化，再做[路径校验](workspace.md#71-边界校验) |
 | 解码后不是合法 UTF-8，或含 NUL、反斜杠、盘符 | `Invalid` |
 | 归一化后越过根目录 | `OutsideWorkspace` |
@@ -292,7 +299,7 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 | 含 `?` | 按文件名字面处理 |
 | wiki 链接 | 同一规则，不补扩展名，也不全库搜索同名文件 |
 
-校验在解码之后进行，所以 `%2e%2e/` 不能绕过检查。锚点也解码一次，再与目标大纲中的锚点逐字比较，空锚点视为没有锚点。
+校验在解码之后进行，所以 `%2e%2e/` 不能绕过检查。`%` 之后不是两位十六进制数字时按原文保留。锚点也解码一次，再与目标大纲中的锚点逐字比较，空锚点视为没有锚点。解码后不是合法锚点时按断链处理。
 
 `classify_link` 取得存在性证据后调用 core 的 `DocumentLink::classify`，最终分类由 core 决定。锚点证据为 `None` 时按存在处理，保留为 `Document`。
 
@@ -300,11 +307,13 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 
 `links.target_path` 保存解析出的工作区路径，即使链接当前是断链。目标出现、消失或锚点变化时，可以据此找到全部受影响的边。一个批次的事务按以下顺序执行：
 
-1. 对本批新路径先写入 `documents(path, indexed_at)`，时间取本批索引时间，`fingerprint` 暂为空。取得 `doc_id` 后立即插入对应的 `fts` 行，`rowid` 取该 `doc_id`，`path` 取实际路径，其余字段为空串。这样同批文档可以互相引用。
-2. 写入本批文档的内容和锚点，按 `rowid` 更新对应的 FTS 行。无可用内容的新文档保留占位行。移除文档时显式删除对应的 FTS 行，再删除 `documents` 行。
+1. 逐篇写入本批文档的 `documents` 行、对应的 `fts` 行、源码映射、锚点和链接，`fts.rowid` 取 `doc_id`。已有路径沿用原 `doc_id`。无可用内容的新文档只写路径，其余字段为空。移除文档时显式删除对应的 FTS 行，再删除 `documents` 行。
+2. 链接写入时只确定 `target_path`，指向工作区路径的边先记为 `Unresolved`。全部文档写完之后再判断目标，所以同批文档可以互相引用。
 3. 解析本批文档的全部出链。
-4. 重新解析指向下列路径的边：新增或移除的文档、锚点集合发生变化的文档、资源提示中的路径。
+4. 重新解析指向下列路径的边：新增或移除的文档、锚点集合发生变化的文档、从没有内容变为有内容的文档、资源提示中的路径。
 5. 提交。
+
+重解析只读取库中保存的原始目标，锚点取第一个 `#` 之后的文本，不需要来源文档的模型。目标为断链时，`target_anchor` 仍保存解码后的锚点，只有目标文档不存在或锚点不合法时为空。同一事务中每个资源文件最多探测一次。停止时在两条边之间中断，事务回滚。
 
 | 变化 | 受影响的边 |
 | --- | --- |
@@ -313,9 +322,9 @@ render 的 `DocLink` 只保存字节区间，单独传递时取不到目标文�
 | 重命名 | 等同于删除旧路径加新增新路径，源文档中的文本不变 |
 | 标题改名 | 带旧锚点的边变为 `Unresolved`，带新锚点的边恢复 |
 | 源文档变化 | 只替换该文档的出链 |
-| 资源文件增删 | 由监听提示触发，对账时全部复查一次 |
+| 资源文件增删 | 由监听提示触发，对账时全部复查一次，[复查有最小间隔](index.md#42-批次) |
 
-目标文档没有可用内容时，`anchor_ok` 为空，链接保持 `Document`。重建时等全部文档写入后再统一解析，因此增量结果与重建结果相同。
+目标文档的 `fingerprint` 为空时，没有可用内容，或内容由旧的抽取规则处理，锚点都视为未知，`anchor_ok` 为空，链接保持 `Document`。重建时等全部文档写入后再统一解析，因此增量结果与重建结果相同。
 
 ### 5.3 查询
 
@@ -325,14 +334,15 @@ SELECT d.path, l.target_anchor,
 FROM links AS l JOIN documents AS d ON d.doc_id = l.src_doc_id
 WHERE l.target_path = :path AND l.kind = 'Document'
 ORDER BY d.path ASC, l.seq ASC
-LIMIT :limit + 1 OFFSET :offset;
+LIMIT :limit OFFSET :offset;
 ```
 
 - `document.links` 返回该文档的全部出链，包括断链。断链保留原始目标，不返回 `resolved_path`。
 - `document.backlinks` 只包含 `kind = Document` 的边。锚点失效的链接属于断链，不出现在反链中。
 - 同一文档多次引用目标时逐条返回，文档对自身的引用也保留。
-- 文档不在清单中时返回 `document.not_found`。已在清单中但尚未索引时返回空列表，client 通过 `index.status` 的 `state` 与 `coverage` 判断结果是否完整。
-- 两者都返回 `total`。
+- 文档已删除，或扫描完整而清单中没有该路径时，返回 `document.not_found`，不访问文件。扫描尚未完整时改查索引，索引中也没有才返回 `document.not_found`。已在清单中但尚未索引时返回空列表，client 通过 `index.status` 的 `state` 与 `coverage` 判断结果是否完整。
+- 两者都返回 `total`，在同一快照中用 `count(*)` 取得。
+- 回复中的 `target` 超过 1024 字节时，在字符边界截短并以 `…` 结尾，`ViewLink` 相同。内嵌图片的 `data:` 目标可达数 MB，原样返回会超出消息上限。`External` 的地址要供用户复制，上限为 8 KiB。库中仍保存原文，分类、`anchor` 与 `resolved_path` 不受影响，跳转以后两者为准。
 
 跳转到反链时，client 用 `Backlink.source` 和 `source_span` 请求 View，定位到引用所在行。来源文档可能已经改动，核对方法见[定位的可靠程度](view.md#43-各类跳转)。
 

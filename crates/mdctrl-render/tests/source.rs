@@ -305,3 +305,36 @@ fn helper_code_span_mapping_and_errors() {
     assert_eq!(no_map.text, "a");
     assert!(no_map.source_map.is_none());
 }
+
+/// Compares both directions with counting from the start of the line.
+#[test]
+fn positions_of_long_lines_match_a_plain_count() {
+    for unit in ["a", "é", "中", "👩", "a中é👩\t，"] {
+        for prefix in ["", "\u{feff}", "x\r\n", "中\n"] {
+            for suffix in ["", "\n", "\r\n尾"] {
+                let line = unit.repeat(700 / unit.len());
+                let source = format!("{prefix}{line}{suffix}");
+                let map = map(&source);
+                let start = prefix.len();
+                let number = 1 + u32::try_from(prefix.matches('\n').count()).unwrap();
+                let ends = line.char_indices().map(|(index, _)| index);
+                let mut columns = 0;
+                for (column, index) in (1..).zip(ends.chain([line.len()])) {
+                    let offset = u32::try_from(start + index).unwrap();
+                    assert_eq!(map.position(offset), Ok(position(number, column)));
+                    assert_eq!(map.offset(position(number, column)), Ok(offset));
+                    columns = column;
+                }
+                for column in [columns + 1, u32::MAX] {
+                    assert_eq!(
+                        map.offset(position(number, column)),
+                        Err(SourceError::InvalidPosition {
+                            line: number,
+                            column
+                        })
+                    );
+                }
+            }
+        }
+    }
+}

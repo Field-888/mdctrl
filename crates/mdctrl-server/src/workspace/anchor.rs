@@ -42,7 +42,7 @@ impl Anchor {
         Ok(anchor)
     }
 
-    pub(super) fn without_lock(fs: &dyn Fs, root: &Path) -> io::Result<Self> {
+    pub(crate) fn without_lock(fs: &dyn Fs, root: &Path) -> io::Result<Self> {
         Ok(Self {
             root: root.to_path_buf(),
             root_directory: fs.metadata(root, false)?,

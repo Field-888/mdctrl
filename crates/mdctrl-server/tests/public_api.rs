@@ -75,18 +75,24 @@ fn a_missing_directory_is_reported_and_not_created() {
 }
 
 #[test]
-fn the_unfinished_server_reports_internal_and_changes_nothing() {
+fn a_server_that_cannot_start_changes_nothing() {
     let directory = TempDir::new("public-start");
-    for mode in [StartupMode::Full, StartupMode::Inspect] {
+    // Ends the search for a workspace here, whatever the directories above contain.
+    fs::write(directory.0.join("mdctrl.toml"), "").unwrap();
+    let missing = directory.0.join("missing");
+    for (mode, root_hint, code) in [
+        (StartupMode::Full, Some(missing), "workspace.not_found"),
+        (StartupMode::Inspect, None, "workspace.not_initialized"),
+    ] {
         let result = start_embedded(ServerOptions {
-            root_hint: None,
+            root_hint,
             cwd: directory.0.clone(),
             mode,
         });
         let info = report_to_error_info(result.err().unwrap());
-        assert_eq!(info.code.as_ref(), "internal");
+        assert_eq!(info.code.as_ref(), code);
         assert!(!info.retryable);
         assert!(!info.message.contains(&*directory.0.to_string_lossy()));
     }
-    assert!(directory.is_empty());
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
 }
