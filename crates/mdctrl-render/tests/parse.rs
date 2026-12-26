@@ -778,6 +778,66 @@ fn closing_fences_may_be_indented_by_their_containers() {
     }
 }
 
+/// The end of a container also ends a code block that lacks its closing fence.
+#[test]
+fn unclosed_fences_end_with_their_container() {
+    for (source, code, content) in [
+        ("> ```rs\n> 中\n\n后\n", "```rs\n> 中\n", "> 中\n"),
+        ("> ```rs\n> 中\n后\n", "```rs\n> 中\n", "> 中\n"),
+        ("> ```rs\n后\n", "```rs", ""),
+        ("- ```rs\n  中\n- 后\n", "```rs\n  中\n", "  中\n"),
+        // The empty line still belongs to the item.
+        (
+            "- ```rs\r\n  中\r\n\r\n后\r\n",
+            "```rs\r\n  中\r\n\r\n",
+            "  中\r\n\r\n",
+        ),
+        (
+            "> - ```rs\n>   中\n>\n> 后\n",
+            "```rs\n>   中\n>\n",
+            ">   中\n>\n",
+        ),
+        (
+            "- - ~~~rs\n    中\n\n  后\n",
+            "~~~rs\n    中\n\n",
+            "    中\n\n",
+        ),
+        (
+            "[^1]: ```rs\n    中\n\n后[^1]\n",
+            "```rs\n    中\n\n",
+            "    中\n\n",
+        ),
+        ("> [!tip]\n> ```rs\n> 中\n\n后\n", "```rs\n> 中\n", "> 中\n"),
+        // Nothing but the end of the document ends these.
+        ("后\n\n```rs\n中\n\n", "```rs\n中\n\n", "中\n\n"),
+        ("后\n\n> ```rs\n> 中", "```rs\n> 中", "> 中"),
+    ] {
+        let output = parse_ok(source, &options());
+        let blocks = find(&output, NodeKind::CodeBlock);
+        assert_eq!(blocks.len(), 1, "{source:?}");
+        assert_eq!(raw(&output, blocks[0].span), code, "{source:?}");
+        let attributes = blocks[0].attributes.code.as_ref().unwrap();
+        assert_eq!(raw(&output, attributes.content), content, "{source:?}");
+        assert_eq!(raw(&output, attributes.info.unwrap()), "rs", "{source:?}");
+        let texts = find(&output, NodeKind::Text);
+        assert!(texts.iter().any(|text| raw(&output, text.span) == "后"));
+        for node in &output.ast.nodes {
+            for child in &node.children {
+                let child = &output.ast.nodes[*child as usize];
+                assert!(
+                    node.span.start() <= child.span.start() && child.span.end() <= node.span.end(),
+                    "{source:?}: {child:?} is not inside {node:?}"
+                );
+            }
+        }
+    }
+
+    let math = parse_ok("> ```math\n> x\n\n后\n", &options());
+    let block = find(&math, NodeKind::MathBlock)[0];
+    let content = block.attributes.math.as_ref().unwrap().content;
+    assert_eq!(raw(&math, content), "> x\n");
+}
+
 #[test]
 fn wiki_links_across_lines_are_text() {
     let source = "前 [[甲\n乙]] *丙* [[丁|戊]]\n己 ![[a|b\r\nc]] `d`\n\n[[庚]]\n";

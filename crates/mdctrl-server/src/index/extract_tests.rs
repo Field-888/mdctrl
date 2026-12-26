@@ -173,6 +173,12 @@ fn lines_do_not_contain_the_marks_of_their_containers() {
     assert_eq!(text(&field).trim_end(), "> 甲   乙 |> 丙 |> 丁");
 }
 
+#[test]
+fn text_after_an_unclosed_fence_is_extracted_once() {
+    assert_eq!(text(&body("> ```\n> 甲\n\n乙\n")), "甲 |乙");
+    assert_eq!(text(&body("- ```\n  甲\n- 乙\n")), "甲 |乙");
+}
+
 /// Words are found across a soft line break, but never across two blocks.
 #[test]
 fn blocks_are_separated_and_lines_are_not() {
