@@ -242,7 +242,8 @@ server 端的列表通常在 250 ms 窗口结束时替换，扫描完成时可�
   page, index_version }`；每个 `Backlink { source, source_span, anchor? }`；
 - 反链面板展示 `source` 与源码位置；`Enter` 打开来源文档并传入 `source_span`，server
   返回包含引用位置的实际视口，随后按[跳转后的核对](#62-跳转后的核对)确认；
-- 索引缺失/损坏（`index.unavailable`）时面板显示不可用提示，正文阅读仍可用；
+- 索引缺失/损坏（`index.unavailable`）时面板显示不可用提示，正文阅读仍可用；该
+  后台错误不写入状态栏，窄终端仍保留路径与 `idx` 状态；
 - `index.updated` 到达后按 `IndexVersion` 重新查询反链；旧查询结果丢弃；索引重建期间
   可显示旧结果并标“索引滞后”。
 

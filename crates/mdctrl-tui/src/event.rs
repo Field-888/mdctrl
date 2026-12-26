@@ -1033,7 +1033,11 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             return;
         }
         if let Some(error) = reply.error {
-            self.state.set_error(&error);
+            // The backlinks request runs in the background, so its index error
+            // stays in the context panel and does not replace the status line.
+            if error.code != index::errors::UNAVAILABLE {
+                self.state.set_error(&error);
+            }
             self.state.context.backlinks.fail(&path, error);
             self.state
                 .dirty
@@ -6670,6 +6674,50 @@ mod tests {
             let query: String = row(rect.y + 1, rect.x + 1, rect.right() - 1);
             assert_eq!(query.replace(' ', ""), ">中文检索", "{width}");
         }
+    }
+
+    #[test]
+    fn unavailable_backlinks_while_index_builds_keep_the_status_line() {
+        let mut backend = ScriptedBackend::default();
+        let mut terminal = MemoryTerminal::with_size(40, 10);
+        let opts = options(None);
+        let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+        show_line(&mut event_loop, Vec::new());
+        event_loop.state.index.apply_status(index_status(
+            IndexState::Missing,
+            Some(index_task(IndexTaskKind::Building, "auto-1", 2, 10)),
+            0,
+            0,
+        ));
+        let path: DocumentPath = "docs/a.md".parse().unwrap();
+        event_loop.state.context.backlinks.begin(&path);
+        let id = request_id(1);
+        event_loop
+            .pending
+            .insert(id.clone(), Pending::DocumentBacklinks { path });
+        event_loop.handle_response(
+            id,
+            None,
+            UiResponse::DocumentBacklinks(BackendReply::from(Reply::failure(error(
+                index::errors::UNAVAILABLE.clone(),
+                "no usable index",
+            )))),
+        );
+        assert_eq!(
+            event_loop
+                .state
+                .context
+                .backlinks
+                .error
+                .as_ref()
+                .map(|error| error.code.as_ref()),
+            Some("index.unavailable")
+        );
+        assert!(event_loop.state.status_message.is_none());
+        let status = status_text(&mut event_loop);
+        assert!(status.contains("docs/a.md"), "{status}");
+        assert!(status.contains("idx:missing"), "{status}");
+        assert!(!status.contains("index.unavailable"), "{status}");
     }
 
     #[test]
