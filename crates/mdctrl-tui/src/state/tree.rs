@@ -1,6 +1,6 @@
 //! File tree state derived from the flat document list.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mdctrl_protocol::domain::document::{DocumentState, DocumentSummary};
 use mdctrl_protocol::{DocumentPath, ErrorInfo, Timestamp};
@@ -81,9 +81,47 @@ pub(crate) struct FileTreeState {
 
 impl FileTreeState {
     /// Replaces the tree with summaries and keeps selection/expansion when possible.
+    ///
+    /// The list decides which documents there are. What is known about one of them already stays if
+    /// its revision is newer, because a page may be older than the metadata of the open document.
     pub(crate) fn replace_documents(&mut self, documents: &[DocumentSummary]) {
-        self.roots = build_tree(documents);
+        let shown = std::mem::take(&mut self.roots);
+        let mut known = BTreeMap::new();
+        collect_summaries(&shown, &mut known);
+        if let Some(current) = &self.current_summary {
+            let found = known.entry(&current.path).or_insert(current);
+            *found = newer_summary(current, found);
+        }
+        self.roots = build_tree(documents.iter().map(|listed| {
+            known
+                .get(&listed.path)
+                .map_or(listed, |found| newer_summary(found, listed))
+        }));
         self.restore_selection();
+    }
+
+    /// Whether the list tells another state for the same revision of `path` than is known. Revisions
+    /// do not tell which of them is newer.
+    pub(crate) fn has_state_conflict(
+        &self,
+        path: &DocumentPath,
+        documents: &[DocumentSummary],
+    ) -> bool {
+        let Some(listed) = documents.iter().find(|document| &document.path == path) else {
+            return false;
+        };
+        let mut known = BTreeMap::new();
+        collect_summaries(&self.roots, &mut known);
+        let current = self.current_summary.as_ref();
+        [
+            known.get(path).copied(),
+            current.filter(|current| &current.path == path),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|known| {
+            summary_revision(known) == summary_revision(listed) && known.state != listed.state
+        })
     }
 
     fn restore_selection(&mut self) {
@@ -266,7 +304,31 @@ impl FileTreeState {
     }
 }
 
-fn build_tree(documents: &[DocumentSummary]) -> Vec<TreeNode> {
+/// Returns `known` if its revision is newer, otherwise `listed`.
+fn newer_summary<'a>(
+    known: &'a DocumentSummary,
+    listed: &'a DocumentSummary,
+) -> &'a DocumentSummary {
+    if summary_revision(known) > summary_revision(listed) {
+        known
+    } else {
+        listed
+    }
+}
+
+fn collect_summaries<'a>(
+    nodes: &'a [TreeNode],
+    found: &mut BTreeMap<&'a DocumentPath, &'a DocumentSummary>,
+) {
+    for node in nodes {
+        if let Some(summary) = &node.document {
+            found.insert(&summary.path, summary);
+        }
+        collect_summaries(&node.children, found);
+    }
+}
+
+fn build_tree<'a>(documents: impl Iterator<Item = &'a DocumentSummary>) -> Vec<TreeNode> {
     let mut roots = Vec::new();
     for summary in documents {
         let segments: Vec<&str> = summary.path.as_str().split('/').collect();
@@ -351,11 +413,8 @@ fn summary_revision(summary: &DocumentSummary) -> Option<u64> {
 }
 
 fn should_replace_summary(existing: &DocumentSummary, incoming: &DocumentSummary) -> bool {
-    match (summary_revision(existing), summary_revision(incoming)) {
-        (_, None) => false,
-        (None, Some(_)) => true,
-        (Some(old), Some(new)) => new >= old,
-    }
+    // A missing revision is older than any other.
+    summary_revision(incoming) >= summary_revision(existing)
 }
 
 fn update_node_state(
@@ -525,6 +584,43 @@ mod tests {
             tree.current_summary.as_ref().unwrap().title.as_deref(),
             Some("new")
         );
+    }
+
+    #[test]
+    fn a_list_keeps_newer_summaries_and_decides_about_the_documents() {
+        let titles = |tree: &FileTreeState| -> Vec<String> {
+            let rows = tree.visible_rows();
+            let documents = rows.iter().filter_map(|row| row.node.document.as_ref());
+            documents
+                .map(|document| document.title.clone().unwrap())
+                .collect()
+        };
+        let mut tree = FileTreeState::default();
+        // Known before the first page.
+        tree.reconcile_summary(summary("a.md", Some("a2"), 2));
+        let listed = |revision| {
+            let title = |name: &str| format!("{name}{revision}");
+            [
+                summary("a.md", Some(&title("a")), revision),
+                summary("b.md", Some(&title("b")), revision),
+            ]
+        };
+        tree.replace_documents(&listed(1));
+        assert_eq!(titles(&tree), ["a2", "b1"]);
+        tree.replace_documents(&listed(3));
+        assert_eq!(titles(&tree), ["a3", "b3"]);
+        // Shown already, although the open document is another one by now.
+        tree.clear_current_summary();
+        tree.replace_documents(&listed(2));
+        assert_eq!(titles(&tree), ["a3", "b3"]);
+        let mut unversioned = listed(1);
+        unversioned[0].version = None;
+        tree.replace_documents(&unversioned);
+        assert_eq!(titles(&tree), ["a3", "b3"]);
+        // A document that is gone does not come back.
+        tree.reconcile_summary(summary("a.md", Some("a4"), 4));
+        tree.replace_documents(&listed(4)[1..]);
+        assert_eq!(titles(&tree), ["b4"]);
     }
 
     #[test]

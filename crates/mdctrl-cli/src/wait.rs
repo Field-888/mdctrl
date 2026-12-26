@@ -130,6 +130,8 @@ pub(crate) struct WaitOutcome<T> {
     pub warnings: Vec<Warning>,
     /// Whether the result matches a ready index version.
     pub latest: bool,
+    /// Why the check for a newer result ended early. The result still counts.
+    pub later_error: Option<ErrorInfo>,
 }
 
 /// Rejects a page limit above the negotiated server limit.
@@ -294,6 +296,7 @@ where
         )
     })?;
     let mut latest = false;
+    let mut later_error = None;
     let until = (Instant::now() + policy.settle_window).min(deadline);
     let mut requeries = 0u32;
     let mut backoff_index = 0usize;
@@ -305,11 +308,15 @@ where
         let status_reply = match session.wait::<IndexStatusPrimitive>(IndexStatusRequest {}, until)
         {
             Ok(reply) => reply,
-            Err(_) => break,
+            Err(error) => {
+                later_error = CliFailure::from_client(error, Vec::new()).error_info();
+                break;
+            }
         };
         check_interrupt(interrupt)?;
         let (status, status_error, status_warnings) = split_reply(status_reply);
         if status_error.is_some() {
+            later_error = status_error;
             break;
         }
         let Some(status) = status else {
@@ -335,7 +342,10 @@ where
             requeries = requeries.saturating_add(1);
             let next_reply = match session.wait::<P>(request.clone(), until) {
                 Ok(reply) => reply,
-                Err(_) => break,
+                Err(error) => {
+                    later_error = CliFailure::from_client(error, Vec::new()).error_info();
+                    break;
+                }
             };
             check_interrupt(interrupt)?;
             let (next_best, next_error, next_warnings) = split_reply(next_reply);
@@ -344,9 +354,7 @@ where
                 merge_warnings(&mut warnings, &next_warnings);
                 continue;
             }
-            if next_error.is_some() {
-                break;
-            }
+            later_error = next_error;
             break;
         }
         let budget = until.saturating_duration_since(Instant::now());
@@ -362,6 +370,7 @@ where
         data: best,
         warnings,
         latest,
+        later_error,
     })
 }
 
@@ -478,6 +487,8 @@ mod tests {
         find_requests: Vec<SearchFindRequest>,
         calls: Vec<&'static str>,
         flip_interrupt: Option<Arc<AtomicBool>>,
+        /// How long the calls take, in their order. The others are answered at once.
+        delays: VecDeque<Duration>,
     }
 
     impl ScriptedSession {
@@ -513,10 +524,16 @@ mod tests {
         fn wait<P: Primitive>(
             &mut self,
             request: P::Request,
-            _deadline: Instant,
+            deadline: Instant,
         ) -> Result<Reply<P::Reply>, ClientError> {
             let id = P::descriptor().id.as_ref();
             self.calls.push(id);
+            let delay = self.delays.pop_front().unwrap_or_default();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(delay.min(remaining));
+            if delay > remaining {
+                return Err(ClientError::Timeout);
+            }
             let request: Box<dyn Any> = Box::new(request);
             if let Some(request) = request.downcast_ref::<IndexStatusRequest>() {
                 self.status_requests.push(*request);
@@ -727,6 +744,125 @@ mod tests {
         assert_eq!(session.query_requests.len(), 2);
     }
 
+    /// Runs a query with the times of the real command and returns how long it took.
+    fn settle(
+        session: &mut ScriptedSession,
+        remaining: Duration,
+    ) -> (WaitOutcome<SearchQueryReply>, Duration) {
+        let started = Instant::now();
+        let outcome = execute_index_query::<_, SearchQueryPrimitive>(
+            session,
+            request(),
+            started + remaining,
+            &WaitPolicy::default(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        (outcome.unwrap(), started.elapsed())
+    }
+
+    /// E-17: a version is committed between the reply and the question about the state.
+    #[test]
+    fn a_result_older_than_a_ready_index_is_queried_once_more() {
+        let mut session = ScriptedSession::new(100);
+        session.push_query(query_reply(10));
+        session.push_status(status(IndexState::Ready, 11, None));
+        session.push_query(query_reply(11));
+        session.push_status(status(IndexState::Ready, 11, None));
+        let (outcome, _) = settle(&mut session, COMMAND_TIMEOUT);
+        assert_eq!(outcome.data.index_version, IndexVersion(11));
+        assert!(outcome.latest);
+        assert_eq!(outcome.later_error, None);
+        let round = ["search.query", "index.status"];
+        assert_eq!(session.calls, [round, round].concat());
+    }
+
+    /// E-17: the state is always one version ahead.
+    #[test]
+    fn a_version_that_keeps_moving_ends_with_the_last_result() {
+        let mut session = ScriptedSession::new(100);
+        for version in 10..20 {
+            session.push_query(query_reply(version));
+            session.push_status(status(IndexState::Ready, version + 1, None));
+        }
+        let (outcome, _) = settle(&mut session, COMMAND_TIMEOUT);
+        assert_eq!(outcome.data.index_version, IndexVersion(15));
+        assert!(!outcome.latest);
+        assert_eq!(session.query_requests.len(), 6);
+    }
+
+    /// E-17: the second query fails, with a reply or without one.
+    #[test]
+    fn a_failed_requery_keeps_the_last_successful_result() {
+        for has_reply in [false, true] {
+            let mut session = ScriptedSession::new(100);
+            session.push_query(query_reply(10));
+            session.push_status(status(IndexState::Ready, 11, None));
+            if has_reply {
+                session.push_query(Reply::failure(unavailable()));
+            } else {
+                session.push_query_error(ClientError::Timeout);
+            }
+            let (outcome, _) = settle(&mut session, COMMAND_TIMEOUT);
+            assert_eq!(outcome.data.index_version, IndexVersion(10));
+            assert!(!outcome.latest);
+            let expected = if has_reply {
+                unavailable()
+            } else {
+                local_timeout()
+            };
+            assert_eq!(outcome.later_error, Some(expected));
+            assert_eq!(session.query_requests.len(), 2);
+        }
+    }
+
+    /// E-17: 1.9 s after the first result, a request gets no answer any more. The same with less
+    /// time left for the command than for this check.
+    #[test]
+    fn a_blocked_check_ends_with_its_time() {
+        const NEVER: Duration = Duration::from_secs(60);
+        let millis = Duration::from_millis;
+        let stale = status(IndexState::Stale, 10, None);
+        let ahead = status(IndexState::Ready, 11, None);
+        // The pause before the second status takes the other 100 ms.
+        let slow_status = (stale.clone(), vec![millis(0), millis(1800), NEVER]);
+        let slow_query = (ahead.clone(), vec![millis(0), millis(1900), NEVER]);
+        let cases = [
+            (slow_status, COMMAND_TIMEOUT, "index.status", 2000),
+            (slow_query, COMMAND_TIMEOUT, "search.query", 2000),
+            (
+                (stale, vec![millis(0), NEVER]),
+                millis(800),
+                "index.status",
+                800,
+            ),
+            (
+                (ahead, vec![millis(0), millis(0), NEVER]),
+                millis(800),
+                "search.query",
+                800,
+            ),
+        ];
+        let checks = cases.map(|((first, delays), remaining, blocked, limit)| {
+            thread::spawn(move || {
+                let mut session = ScriptedSession::new(100);
+                session.push_query(query_reply(10));
+                session.push_status(first);
+                session.delays = delays.into();
+                let (outcome, took) = settle(&mut session, remaining);
+                assert_eq!(outcome.data.index_version, IndexVersion(10));
+                assert!(!outcome.latest);
+                assert_eq!(session.calls.last(), Some(&blocked));
+                // Later only by what the system needs to wake a thread.
+                assert!(took >= millis(limit - 5), "{blocked}: {took:?}");
+                assert!(took < millis(limit + 250), "{blocked}: {took:?}");
+            })
+        });
+        for check in checks {
+            check.join().unwrap();
+        }
+    }
+
     #[test]
     fn a_failed_settle_check_keeps_the_last_successful_result() {
         let mut session = ScriptedSession::new(100);
@@ -745,6 +881,7 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.data.index_version, IndexVersion(1));
         assert!(!outcome.latest);
+        assert_eq!(outcome.later_error, Some(error("workspace.locked")));
     }
 
     #[test]

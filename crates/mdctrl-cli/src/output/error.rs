@@ -2,7 +2,7 @@
 
 use std::io::{self, Write};
 
-use mdctrl_protocol::{ErrorInfo, Warning};
+use mdctrl_protocol::{ErrorInfo, Value, Warning, codec};
 
 use crate::cli::UsageError;
 use crate::error::CliFailure;
@@ -14,7 +14,7 @@ pub(crate) fn write_usage(err: &mut dyn Write, error: &UsageError) -> io::Result
     writeln!(err, "Run 'mdctrl --help' for usage.")
 }
 
-/// Writes one protocol/server error line and its optional hint.
+/// Writes one protocol/server error line, why the index could not be built, and the optional hint.
 pub(crate) fn write_error(err: &mut dyn Write, error: &ErrorInfo) -> io::Result<()> {
     writeln!(
         err,
@@ -22,10 +22,37 @@ pub(crate) fn write_error(err: &mut dyn Write, error: &ErrorInfo) -> io::Result<
         sanitize(error.code.as_ref()),
         sanitize(&error.message)
     )?;
+    if let Some(cause) = last_error(error) {
+        writeln!(
+            err,
+            "cause[{}]: {}",
+            sanitize(cause.code.as_ref()),
+            sanitize(&cause.message)
+        )?;
+    }
     if let Some(hint) = &error.hint {
         writeln!(err, "hint: {}", sanitize(hint))?;
     }
     Ok(())
+}
+
+/// Returns the failure of the index that a command has added to its error.
+fn last_error(error: &ErrorInfo) -> Option<ErrorInfo> {
+    let Some(Value::Object(details)) = &error.details else {
+        return None;
+    };
+    codec::decode_value(details.get("last_error")?).ok()
+}
+
+/// Writes why a command could not check for a newer result. Only for `--verbose`, because the result
+/// is valid.
+pub(crate) fn write_later_error(err: &mut dyn Write, error: &ErrorInfo) -> io::Result<()> {
+    writeln!(
+        err,
+        "verbose: no newer result: [{}] {}",
+        sanitize(error.code.as_ref()),
+        sanitize(&error.message)
+    )
 }
 
 /// Writes warnings unless `--quiet` suppressed non-error output.
@@ -109,6 +136,45 @@ mod tests {
         assert!(text.contains('\n'));
         assert_eq!(text.lines().count(), 2);
         assert!(text.contains("hint: run\u{FFFD}init"));
+    }
+
+    #[test]
+    fn the_failure_of_the_index_is_shown_between_error_and_hint() {
+        let cause = ErrorInfo {
+            code: ErrorCode::new("index.failed").unwrap(),
+            message: "the disk is\u{1b}[31m full".to_owned(),
+            retryable: true,
+            details: None,
+            hint: None,
+        };
+        let mut error = ErrorInfo {
+            code: ErrorCode::new("index.unavailable").unwrap(),
+            message: "no index".to_owned(),
+            hint: Some("open it".to_owned()),
+            details: Some(Value::Object(
+                [(
+                    "last_error".to_owned(),
+                    codec::encode_value(&cause).unwrap(),
+                )]
+                .into(),
+            )),
+            ..cause
+        };
+        let mut sink = Sink::default();
+        write_error(&mut sink, &error).unwrap();
+        assert_eq!(
+            sink.text(),
+            "error[index.unavailable]: no index\n\
+             cause[index.failed]: the disk is\u{FFFD}[31m full\n\
+             hint: open it\n"
+        );
+        // Anything else in its place is left to `--json`.
+        error.details = Some(Value::Object(
+            [("last_error".to_owned(), Value::Bool(true))].into(),
+        ));
+        let mut sink = Sink::default();
+        write_error(&mut sink, &error).unwrap();
+        assert_eq!(sink.text().lines().count(), 2);
     }
 
     #[test]

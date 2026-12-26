@@ -1213,7 +1213,16 @@ impl<'a, B: Backend + ?Sized, Io: TerminalIo + ?Sized> EventLoop<'a, B, Io> {
             return;
         }
         let documents = load.documents;
+        let unclear = self
+            .state
+            .path
+            .clone()
+            .filter(|path| self.state.tree.has_state_conflict(path, &documents));
         self.state.tree.replace_documents(&documents);
+        if let Some(path) = unclear {
+            // The list is shown until the reply tells the state. That starts no further load.
+            self.request_metadata(&path);
+        }
         self.state.tree.scan_updated_at = load.scan_updated_at;
         self.state.tree.scan_complete = load.scan_complete;
         self.state.tree.truncated = load.truncated;
@@ -4704,6 +4713,125 @@ mod tests {
         let rows = event_loop.state.tree.visible_rows();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].node.name, "new.md");
+    }
+
+    fn tree_titles(event_loop: &EventLoop<'_, ScriptedBackend, MemoryTerminal>) -> Vec<String> {
+        let rows = event_loop.state.tree.visible_rows();
+        let documents = rows.iter().filter_map(|row| row.node.document.as_ref());
+        documents
+            .map(|document| document.title.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// E-09: a page with an old title arrives after the metadata of the open document.
+    #[test]
+    fn a_late_page_does_not_bring_back_an_old_title() {
+        for is_shown in [false, true] {
+            let mut backend = ScriptedBackend::default();
+            let mut terminal = MemoryTerminal::with_size(120, 30);
+            let opts = options(None);
+            let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+            let scanned = timestamp("2026-01-02T03:04:05.006Z");
+            let path: DocumentPath = "a.md".parse().unwrap();
+            event_loop
+                .state
+                .open_document(path.clone(), ViewGeneration(0));
+            if is_shown {
+                event_loop
+                    .state
+                    .tree
+                    .replace_documents(&[summary("a.md", Some("old"), 1)]);
+            }
+            event_loop.start_tree_load();
+            let first = list_reply(
+                vec![summary("a.md", Some("old"), 1)],
+                true,
+                true,
+                scanned.clone(),
+            );
+            event_loop.handle_response(request_id(1), None, document_list_response(first));
+
+            event_loop.request_metadata(&path);
+            let metadata = DocumentMetadata {
+                summary: summary("a.md", Some("new"), 2),
+                frontmatter: BTreeMap::new(),
+            };
+            let metadata = BackendReply::from(Reply::success(metadata));
+            let id = request_id(event_loop.backend.sent.len());
+            event_loop.handle_response(id, None, UiResponse::DocumentMetadata(metadata));
+            assert_eq!(tree_titles(&event_loop), ["new"]);
+
+            let last = list_reply(vec![summary("b.md", Some("B"), 1)], false, true, scanned);
+            event_loop.handle_response(request_id(2), None, document_list_response(last));
+            assert!(event_loop.tree_load.is_none());
+            assert_eq!(tree_titles(&event_loop), ["new", "B"], "{is_shown}");
+        }
+    }
+
+    /// A state can change without a new revision. The list is shown first, and one more request for
+    /// the open document decides.
+    #[test]
+    fn a_conflicting_state_of_the_open_document_is_asked_for_once() {
+        use DocumentState::{Present, Unreadable};
+        let tree_state = |event_loop: &EventLoop<'_, ScriptedBackend, MemoryTerminal>| {
+            let rows = event_loop.state.tree.visible_rows();
+            rows[0].node.document.as_ref().map(|found| found.state)
+        };
+        for is_versioned in [true, false] {
+            let with_state = |state| {
+                let mut found = summary("a.md", Some("A"), 1);
+                found.state = state;
+                found.version = found.version.filter(|_| is_versioned);
+                found
+            };
+            let mut backend = ScriptedBackend::default();
+            let mut terminal = MemoryTerminal::with_size(120, 30);
+            let opts = options(None);
+            let mut event_loop = EventLoop::new(&mut backend, &mut terminal, &opts).unwrap();
+            let path: DocumentPath = "a.md".parse().unwrap();
+            event_loop
+                .state
+                .open_document(path.clone(), ViewGeneration(0));
+            let shown = [with_state(Unreadable)];
+            event_loop.state.tree.replace_documents(&shown);
+            event_loop.state.tree.reconcile_summary(shown[0].clone());
+            let asked = |event_loop: &EventLoop<'_, ScriptedBackend, MemoryTerminal>| {
+                let sent = event_loop.backend.sent.iter();
+                sent.filter(|request| matches!(request, UiRequest::DocumentMetadata { .. }))
+                    .count()
+            };
+            let load = |event_loop: &mut EventLoop<'_, ScriptedBackend, MemoryTerminal>, state| {
+                event_loop.start_tree_load();
+                let id = request_id(event_loop.backend.sent.len());
+                let scanned = timestamp("2026-01-02T03:04:05.006Z");
+                let list = list_reply(vec![with_state(state)], false, true, scanned);
+                event_loop.handle_response(id, None, document_list_response(list));
+            };
+            load(&mut event_loop, Unreadable);
+            assert_eq!(asked(&event_loop), 0);
+            load(&mut event_loop, Present);
+            assert_eq!(tree_state(&event_loop), Some(Present));
+            assert_eq!(asked(&event_loop), 1);
+
+            // The list was the older one.
+            let sent = event_loop.backend.sent.len();
+            let metadata = DocumentMetadata {
+                summary: with_state(Unreadable),
+                frontmatter: BTreeMap::new(),
+            };
+            let metadata = BackendReply::from(Reply::success(metadata));
+            let response = UiResponse::DocumentMetadata(metadata);
+            event_loop.handle_response(request_id(sent), None, response);
+            assert_eq!(tree_state(&event_loop), Some(Unreadable));
+            assert_eq!(event_loop.backend.sent.len(), sent);
+
+            // Nobody asks for a document that is not open or not in the list.
+            event_loop
+                .state
+                .open_document("b.md".parse().unwrap(), ViewGeneration(1));
+            load(&mut event_loop, Present);
+            assert_eq!(asked(&event_loop), 1);
+        }
     }
 
     #[test]
