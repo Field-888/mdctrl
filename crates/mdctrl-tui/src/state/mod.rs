@@ -2,6 +2,7 @@
 
 pub(crate) mod context;
 pub(crate) mod index;
+pub(crate) mod jump;
 pub(crate) mod navigation;
 pub(crate) mod search;
 pub(crate) mod tree;
@@ -16,6 +17,7 @@ use mdctrl_protocol::{DocumentPath, ErrorInfo, SubscriptionId, ViewGeneration, V
 use crate::input::{InputMode, TextInput};
 use context::ContextState;
 pub(crate) use index::IndexPanelState;
+use jump::JumpCheck;
 pub(crate) use navigation::Location;
 use navigation::NavigationStack;
 pub(crate) use search::SearchSession;
@@ -120,6 +122,8 @@ pub(crate) struct DocumentViewState {
     pub scroll: u32,
     pub selected_link: Option<usize>,
     pub stale: bool,
+    /// Best-effort jump that is verified against accepted views.
+    pub jump: Option<JumpCheck>,
     /// Recently accepted views for local scroll cache hits.
     pub cache: Vec<View>,
 }
@@ -134,6 +138,7 @@ impl DocumentViewState {
             scroll: 0,
             selected_link: None,
             stale: false,
+            jump: None,
             cache: Vec::new(),
         }
     }
@@ -191,35 +196,6 @@ impl DocumentViewState {
         } else {
             self.scroll = 0;
         }
-    }
-
-    /// Clamps the selected link to the number of links in the current view.
-    pub(crate) fn link_count(&self) -> usize {
-        self.view.as_ref().map_or(0, |view| {
-            view.lines
-                .iter()
-                .flat_map(|line| line.spans.iter())
-                .filter(|span| span.link.is_some())
-                .count()
-        })
-    }
-
-    /// Selects the next or previous link, wrapping around.
-    pub(crate) fn select_link(&mut self, delta: i32) {
-        let count = self.link_count();
-        if count == 0 {
-            self.selected_link = None;
-            return;
-        }
-        let next = match self.selected_link {
-            None if delta >= 0 => 0,
-            None => count - 1,
-            Some(current) => {
-                let count = i64::try_from(count).unwrap_or(i64::MAX);
-                (i64::try_from(current).unwrap_or(0) + i64::from(delta)).rem_euclid(count) as usize
-            }
-        };
-        self.selected_link = Some(next);
     }
 }
 
