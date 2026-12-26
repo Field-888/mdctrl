@@ -42,8 +42,8 @@ branch: fix/1-tui-jump-status
 
 - `cargo fmt --all --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`（1072 passed，6 ignored，0 failed；`mdctrl-tui` 单元测试
-  132 项）
+- `cargo test --workspace`（1072 passed，7 ignored，0 failed；`mdctrl-tui` 单元测试
+  130 项）
 - `cargo doc --workspace --no-deps`
 - `cargo +1.92.0 check --workspace`
 - `python3 scripts/check_docs.py --self-test` 与 `python3 scripts/check_docs.py`
