@@ -14,13 +14,13 @@ mdctrl reads, searches, checks, and edits Markdown documents in a repository fro
 
 ## 当前状态 / Current Status
 
-项目处于脚手架阶段。Rust workspace、六个 crate、CI、文档基线与协作规范已经建立；功能实现从 MVP1 开始。
+项目处于 MVP 开发阶段，尚无正式发布版本。MVP1 基础阅读与检索已完成并通过阶段验收，结果与已知限制见[阶段总结](docs/MVP1/README.md#7-阶段总结)。
 
-The project is in the scaffold stage. The Rust workspace, six crates, CI, documentation baseline, and collaboration rules are in place. Feature work starts with MVP1.
+The project is in MVP development and has no official release yet. MVP1, basic reading and search, is complete and has passed acceptance. See the [stage summary](docs/MVP1/README.md#7-阶段总结) for results and known limitations.
 
-当前 CLI 提供 `--version` 与 `--help`。
+当前 CLI 提供 `init`、`open`、`search`、`find` 与 `status`。`open` 在终端界面中只读阅读文档，支持文件树、大纲、反链、检索与跳转。健康检查、编辑、插件与 Agent 协作尚未实现。
 
-The CLI currently provides `--version` and `--help`.
+The CLI currently provides `init`, `open`, `search`, `find`, and `status`. `open` starts a read-only terminal interface with a file tree, outline, backlinks, search, and navigation. Health checks, editing, plugins, and agent collaboration are not implemented yet.
 
 ## 目标能力 / Target Capabilities
 
@@ -43,19 +43,24 @@ The CLI currently provides `--version` and `--help`.
 
 ## 快速开始 / Quick Start
 
-需要 Rust stable，MSRV 1.92。
+当前从源码构建，已在 Ubuntu 24.04（WSL2）上验证。需要 Rust stable（MSRV 1.92）、C 与 C++14 编译器、`cmake`、`make` 和 `patch`。
 
-Rust stable is required; MSRV is 1.92.
+Build from source for now; verified on Ubuntu 24.04 (WSL2). Requires Rust stable (MSRV 1.92), C and C++14 compilers, `cmake`, `make`, and `patch`.
 
 ```bash
-cargo check --workspace
-cargo test --workspace
-cargo run -p mdctrl-cli -- --version
+cargo build --release --locked -p mdctrl-cli
+export PATH="$PWD/target/release:$PATH"
 ```
 
-阅读、检索与编辑能力从 MVP1 开始，当前从源码构建。
+在含 Markdown 的仓库中使用：
 
-Reading, search, and editing start with MVP1. Build from source for now.
+In a repository with Markdown documents:
+
+```bash
+mdctrl init
+mdctrl open README.md
+mdctrl search <query>
+```
 
 ## 仓库结构 / Repository Layout
 

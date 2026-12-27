@@ -1,6 +1,6 @@
 # mdctrl-cli 技术文档
 
-> 文档状态：已确认 · 最后复核：2026-12-17
+> 文档状态：已确认 · 最后复核：2026-12-27
 
 > CLI 是薄客户端：解析命令、连接 server、组织输出、映射退出码，不实现文档业务规则。
 
@@ -31,7 +31,7 @@
 
 它不承担 Markdown 解析、索引实现、健康规则与文档写入。业务语义由 server 侧 services 负责；CLI 保持薄层，避免脚本行为与 TUI 行为分叉。CLI 信封与 protocol `Reply<T>` 是两层契约，字段映射与退出码边界见[输出](output.md)。
 
-当前脚手架只提供 `--version` 与 `--help`；命令面按 MVP 逐步实现。
+命令面按 MVP 逐步实现。目前已实现 `init`、`open`、`search`、`find` 与 `status`，`serve` 已[延后](../../MVP1/README.md#22-本阶段不实现)。
 
 ## 2 命令面
 
@@ -63,7 +63,7 @@ mdctrl [全局选项] <命令> [参数]
 | `search <query>` | MVP1 | 全文检索 |
 | `find <pattern>` | MVP1 | 文件名与路径查找 |
 | `status` | MVP1 | 工作区、server 与索引状态 |
-| `serve` | MVP1 | 启动 daemon |
+| `serve` | 延后，MVP2 启动前重新评估 | 启动 daemon |
 | `check [paths...]` | MVP2 | 健康检查 |
 | `index <action>` | MVP2 | 索引状态、更新与重建 |
 | `plugin <action>` | MVP4 | 插件安装、列表、移除与诊断 |
@@ -218,7 +218,8 @@ sequenceDiagram
 
 ## 9 演进边界
 
-- MVP1 建立 `init`、`open`、`search`、`find`、`status` 与 `serve`；
+- MVP1 建立 `init`、`open`、`search`、`find` 与 `status`；
+- `serve` 延后，MVP2 启动前重新评估；
 - MVP2 引入 `check`、`index` 与 `mcp`；
 - MVP3 增加编辑相关命令与审批参数；
 - MVP4 增加插件管理命令，并保持与内置命令相同的输出契约；
