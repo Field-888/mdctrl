@@ -87,7 +87,7 @@ enum SearchKind {
 交互规则：
 
 - `health.check(paths?, rules?, severity?, page)` 的 `severity` 只过滤 `findings` 展示；`summary` 始终基于完整路径与规则结果；
-- `coverage.complete` 表示本次检查是否覆盖请求范围；`coverage.unchecked` 列出 `{ path?, rule?, reason: CoverageReason }`，原因使用 `PermissionDenied`、`ReadFailed`、`RuleUnavailable`、`HistoryLagged`、`IndexUnavailable`；
+- `coverage.complete` 表示本次检查是否覆盖请求范围；`coverage.unchecked` 列出 `{ path?, rule?, reason: CoverageReason }`，`CoverageReason` 的 wire 取值使用 `permission_denied`、`read_failed`、`rule_unavailable`、`history_lagged`、`index_unavailable`（Rust 枚举变体为 PascalCase）；
 - `index_coverage` 表示索引数据质量，与本次检查 `coverage` 分开；`index_coverage.complete = false` 不自动等于本次检查不完整，空状态以 `coverage.complete` 与 `summary.findings` 为准；`git_available` 表示 `stale` 是否使用 Git 时间；
 - 选中项显示详情、`related` 与稳定 `id`；
 - 跳转打开目标文档并高亮位置；带 `source_span` 的 finding 直接传给 `document.view.source_span`，没有源码位置时打开文档顶部；
@@ -153,9 +153,9 @@ TUI 的健康与搜索语义必须与 CLI 对齐：
 ## 9 错误与边界
 
 - server 连接失败：提示重连，不使用“建立索引”文案；
-- 索引缺失或损坏（`state=Missing` 或 `Error`，查询返回 `index.unavailable`）：`search.query` 与 `search.find` 不可用；文件树通过 `document.list` 继续浏览已知文件，并提供建立索引入口；
-- 首次构建进行中（`state=Missing`、`task.kind=Building`）：展示构建进度，不提供重复建立入口；文件树可用；
-- 带旧索引重建（`state=Ready` 或 `Stale`、`task.kind=Rebuilding`）：继续展示旧结果并标记索引滞后；文件树可用；重建结束后按 `index.updated` / `index.failed` 刷新；
+- 索引缺失或损坏（`state=missing` 或 `error`，查询返回 `index.unavailable`）：`search.query` 与 `search.find` 不可用；文件树通过 `document.list` 继续浏览已知文件，并提供建立索引入口；
+- 首次构建进行中（`state=missing`、`task.kind=building`）：展示构建进度，不提供重复建立入口；文件树可用；
+- 带旧索引重建（`state=ready` 或 `stale`、`task.kind=rebuilding`）：继续展示旧结果并标记索引滞后；文件树可用；重建结束后按 `index.updated` / `index.failed` 刷新；
 - 已有索引任务（`index.busy`）：提示当前任务与 `job_id`，不排队等待；
 - 查询超时或 `runtime.timeout`：保留旧结果并提示，不阻塞输入；
 - 结果过大或 `protocol.limit_exceeded`：分页或缩小视口/范围，提示调整查询；

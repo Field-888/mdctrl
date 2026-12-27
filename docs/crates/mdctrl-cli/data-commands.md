@@ -112,7 +112,7 @@ mdctrl check [paths...] [选项]
 - 检查覆盖不完整时默认 `ok=false`、`error.code=check.incomplete`、退出码 4，`data` 仍保留已检查部分的结果；使用 `--allow-partial` 时 `ok=true`，退出码按发现问题的严重度取 0 或 5，`coverage.complete=false`；
 - `data` 字段对应 protocol `HealthReport`；`scope` 回显请求的路径、规则与严重度过滤；
 - `coverage.complete` 表示本次检查是否覆盖了请求范围；目录无法枚举、文档无法读取或规则无法判定时为 `false`；
-- `coverage.unchecked` 列出未检查的路径、规则与原因，例如 `{ "path": "docs/private", "reason": "PermissionDenied" }`；原因取 `CoverageReason` 稳定值：`PermissionDenied`、`ReadFailed`、`RuleUnavailable`、`HistoryLagged`、`IndexUnavailable`；未知目录中的文档数保持未知，不计入 `summary.documents`；
+- `coverage.unchecked` 列出未检查的路径、规则与原因，例如 `{ "path": "docs/private", "reason": "permission_denied" }`；原因取 `CoverageReason` 的稳定 wire 值：`permission_denied`、`read_failed`、`rule_unavailable`、`history_lagged`、`index_unavailable`（Rust 枚举变体为 PascalCase）；未知目录中的文档数保持未知，不计入 `summary.documents`；
 - `index_coverage` 表示索引数据质量，与本次检查 `coverage` 分开；`index_version` 标注本次报告基于的索引版本；`git_available` 表示 `stale` 是否使用 Git 时间；`checked_at` 是本次检查时间；
 - `findings` 按严重度降序、路径升序、`source_span.start` 行号/列号升序、`id` 升序排列；
 - `findings` 受 `--severity` 过滤；是否发生过滤由 `scope.severity` 表达，不新增重复字段；
@@ -180,7 +180,7 @@ mdctrl index rebuild [--json | --json-stream] [--yes]
   "command": "index.status",
   "ok": true,
   "data": {
-    "state": "Ready",
+    "state": "ready",
     "index_version": 3,
     "documents": 42,
     "updated_at": "2026-12-15T08:30:00Z",
@@ -196,33 +196,33 @@ mdctrl index rebuild [--json | --json-stream] [--yes]
 }
 ```
 
-`state` 表示当前可读索引的状态；`task` 是可选字段，省略表示没有进行中的索引任务：
+`state` 表示当前可读索引的状态；`task` 是可选字段，省略表示没有进行中的索引任务。Rust 枚举类型使用 PascalCase，下列 wire 取值为 `snake_case`：
 
-| 字段 | 取值 | 含义 |
+| 字段 | wire 取值 | 含义 |
 | --- | --- | --- |
-| `state` | `Missing` | 没有可用索引 |
-| `state` | `Ready` | 有可用索引 |
-| `state` | `Stale` | 可用索引落后于工作区；覆盖缺口由 `coverage.complete` 表达 |
-| `state` | `Error` | 没有可用索引，且最近一次构建失败 |
-| `task?` | `Building` | 首次构建 |
-| `task?` | `Rebuilding` | 保留旧索引的全量重建 |
-| `task?` | `Updating` | 增量更新 |
+| `state` | `missing` | 没有可用索引 |
+| `state` | `ready` | 有可用索引 |
+| `state` | `stale` | 可用索引落后于工作区；覆盖缺口由 `coverage.complete` 表达 |
+| `state` | `error` | 没有可用索引，且最近一次构建失败 |
+| `task?` | `building` | 首次构建 |
+| `task?` | `rebuilding` | 保留旧索引的全量重建 |
+| `task?` | `updating` | 增量更新 |
 
-`task` 包含 `kind`、`job_id` 与 `progress: { done, total?, phase? }`；旧索引可读时，`state` 保持 `Ready` 或 `Stale`，同时通过 `task` 展示构建或更新。
+`task` 包含 `kind`、`job_id` 与 `progress: { done, total?, phase? }`；旧索引可读时，`state` 保持 `ready` 或 `stale`，同时通过 `task` 展示构建或更新。
 
 状态组合示例：
 
-| 场景 | `state` | `task` | 查询行为 |
+| 场景 | `state` | `task.kind` | 查询行为 |
 | --- | --- | --- | --- |
-| 首次构建 | `Missing` | `Building` | 返回 `index.unavailable`；`document.list` 文件树可用 |
-| 带旧库重建 | `Ready` / `Stale` | `Rebuilding` | 查询读取旧版本并标记索引滞后；返回旧 `IndexVersion` |
-| 增量更新 | `Ready` / `Stale` | `Updating` | 旧索引继续服务查询；更新完成后发布 `index.updated` |
-| 重建失败且旧库可用 | `Ready` / `Stale` | 省略 | 继续使用旧索引，`last_error` 记录原因 |
-| 重建失败且无旧库 | `Error` | 省略 | 全文与 `search.find` 不可用；`document.list` 文件树可用 |
+| 首次构建 | `missing` | `building` | 返回 `index.unavailable`；`document.list` 文件树可用 |
+| 带旧库重建 | `ready` / `stale` | `rebuilding` | 查询读取旧版本并标记索引滞后；返回旧 `IndexVersion` |
+| 增量更新 | `ready` / `stale` | `updating` | 旧索引继续服务查询；更新完成后发布 `index.updated` |
+| 重建失败且旧库可用 | `ready` / `stale` | 省略 | 继续使用旧索引，`last_error` 记录原因 |
+| 重建失败且无旧库 | `error` | 省略 | 全文与 `search.find` 不可用；`document.list` 文件树可用 |
 
 ### 3.3 更新与重建
 
-- `update` 只处理自上次索引后变化的文档；`document.changed.history_state = Lagged` 不阻塞索引更新；
+- `update` 只处理自上次索引后变化的文档；`document.changed.history_state = lagged` 不阻塞索引更新；
 - `rebuild` 保留现有索引，在独立临时位置全量构建并校验，成功后原子切换并发布 `index.updated`；
 - 构建失败时继续使用旧索引，记录 `last_error` 并发布 `index.failed`；无旧库可读时返回 `index.unavailable`；
 - 旧索引在切换成功前始终可读，构建期间读取方不会看到半成品；
@@ -238,7 +238,7 @@ mdctrl index rebuild [--json | --json-stream] [--yes]
 ```json
 {"schema_version":1,"command":"index.update","type":"progress","job_id":"job-1","data":{"done":12,"total":42,"message":"scan"},"error":null}
 {"schema_version":1,"command":"index.update","type":"progress","job_id":"job-1","data":{"done":30,"total":42,"message":"index"},"error":null}
-{"schema_version":1,"command":"index.update","type":"summary","job_id":"job-1","data":{"state":"Ready","index_version":4,"updated":30,"skipped":12,"errors":0,"coverage":{"complete":true,"failed_regions":[],"updated_at":"2026-12-15T08:32:00Z"}},"error":null}
+{"schema_version":1,"command":"index.update","type":"summary","job_id":"job-1","data":{"state":"ready","index_version":4,"updated":30,"skipped":12,"errors":0,"coverage":{"complete":true,"failed_regions":[],"updated_at":"2026-12-15T08:32:00Z"}},"error":null}
 ```
 
 规则：
