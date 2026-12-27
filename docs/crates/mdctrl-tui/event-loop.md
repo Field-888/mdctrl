@@ -95,7 +95,7 @@ flowchart LR
 - `Event` 按订阅的 scope 与 topic 过滤，只更新状态或标记缓存失效；
 - `View` 是 `document.view` 的响应载荷，按路径、`DocumentVersion`、`viewport` 与请求代次校验后写入缓存；首版每次都是完整 View；
 - `runtime.resync_required` 到达时按 scopes 重新查询当前状态（View、`index.status`、Job 状态与订阅范围），保持原订阅不重放历史事件；
-- `runtime.job.*` 更新 Job 状态与进度，`document.changed.history_state = Lagged` 不阻塞阅读刷新；
+- `runtime.job.*` 更新 Job 状态与进度，`document.changed.history_state = lagged` 不阻塞阅读刷新；
 - 错误按 `ErrorInfo.code` 与 `retryable` 分为可恢复与不可恢复：可恢复错误提示后重试或退避，不可恢复错误进入错误界面；
 - `runtime.overloaded` 按 `RuntimeLimits` 退避重试；`protocol.limit_exceeded` 时按 `Welcome.limits` 缩小视口高度或结果数量后重试；
 - 消息处理不阻塞输入，长任务通过 `runtime.job.progress` 等进度事件反馈。
@@ -133,7 +133,7 @@ sequenceDiagram
   T->>Term: 恢复终端状态
 ```
 
-`mdctrl init` 是 CLI/TUI 在会话建立前调用的初始化入口，由 server 执行，不属于服务原语。`runtime.hello` 只接受可服务的工作区：`SharedOnly` 与 `Migrating` 由 server 在握手前补全或迁移，`LocalOnly` 使用内置默认配置进入会话，`Error`、`workspace.not_found` 与 `workspace.not_initialized` 返回错误并关闭会话。状态与迁移规则见 [protocol runtime](../mdctrl-protocol/runtime.md) 与 [core workspace](../mdctrl-core/workspace.md)。
+`mdctrl init` 是 CLI/TUI 在会话建立前调用的初始化入口，由 server 执行，不属于服务原语。`runtime.hello` 只接受可服务的工作区：`WorkspaceState::SharedOnly` 与 `WorkspaceState::Migrating` 由 server 在握手前补全或迁移，`WorkspaceState::LocalOnly` 使用内置默认配置进入会话，`WorkspaceState::Error`、`workspace.not_found` 与 `workspace.not_initialized` 返回错误并关闭会话。状态与迁移规则见 [protocol runtime](../mdctrl-protocol/runtime.md) 与 [core workspace](../mdctrl-core/workspace.md)。
 
 退出路径统一：用户退出、server 关闭、致命错误、信号中断都走同一清理函数，保证终端状态恢复。
 
