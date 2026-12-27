@@ -39,7 +39,7 @@
 
 ## 1 欢迎与适用范围
 
-mdctrl 是一个仓库原生的 Markdown 文档控制台。项目采用 Rust workspace，当前处于 scaffold 阶段。
+mdctrl 是一个仓库原生的 Markdown 文档控制台。项目采用 Rust workspace，当前处于 MVP 开发阶段，进度见[开发计划](docs/devPlan.md)与各阶段文档。
 
 本文面向所有贡献者，覆盖：
 
