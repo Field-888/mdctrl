@@ -1,6 +1,6 @@
 # MVP1 跨模块接口与协作约定
 
-> 文档状态：已确认 · 最后复核：2026-12-24
+> 文档状态：已确认 · 最后复核：2026-12-27
 
 > 汇总 foundation、server、clients 三个方向之间的接口、协作规则与阶段决策，说明谁提供、谁使用、何时可以开始开发、如何联调。
 
@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | 已确认 | 设计已经复审并取得相应人工批准，依据见第 8 节 | 按批准范围实施，跨方向接口按第 1.4 节在 Issue 或 PR 中记录双方结论 |
 | 待验证 | 仍需实验或测量 | 按第 8.3 节执行，SV-09 使用独立工程 |
-| 已实现并验证 | 代码已合并，且 [testing.md](testing.md#12-测试结果与证据记录) 中有通过的执行记录 | 目前没有任何接口处于该状态 |
+| 已实现并验证 | 代码已合并，且 [testing.md](testing.md#12-测试结果与证据记录) 中有通过的执行记录 | 第 4 节的接口均已实现，并随 MVP1 阶段验收通过 |
 
 文档状态表示设计评审进度。代码合并、技术验证与阶段验收分别记录。
 
@@ -887,7 +887,7 @@ foundation 只提供 `History` 的纯转换与重放（P3），不参与落盘�
 
 ### 8.1 已确认的跨模块决策
 
-P1～P9 已由三方在 [#23](https://github.com/Field-888/mdctrl/issues/23) 确认，汇总见 [2026-12-23 的结论评论](https://github.com/Field-888/mdctrl/issues/23#issuecomment-7986334972)。正式实现与验收尚未开始，检索方案已有独立工程初测，见 TV-01。
+P1～P9 已由三方在 [#23](https://github.com/Field-888/mdctrl/issues/23) 确认，汇总见 [2026-12-23 的结论评论](https://github.com/Field-888/mdctrl/issues/23#issuecomment-7986334972)。各项均已实现，并随 [MVP1 阶段验收](testing.md#125-阶段验收结论)通过。
 
 | 编号 | 结论 | 提供方 → 使用方 | 影响任务 | 验证 |
 | --- | --- | --- | --- | --- |
@@ -957,10 +957,10 @@ TBC-01～14 已于 2026-12-23 获人工批准，复审结论为**已确认**。�
 | --- | --- | --- | --- | --- | --- |
 | TV-01 | `libsimple` 的构建、离线加载与中文召回 | 已在 Ubuntu 24.04 LTS 上通过，见[验证报告](https://github.com/Field-888/mdctrl/issues/29#issuecomment-8027730573)。2026-12-24 批准接入，随 SV-10 引入 | [SV-09](design/server/search-links.md#6-中文检索验证方案)，已完成 | ylgd0915 | SV-10～SV-13、SV-15、SV-16 |
 | TV-02 | 分词方案的回退 | P1 确定先评估 `trigram` 与短查询扫描，`tantivy` 只在性能或体积触发条件满足时评估 | [回退方案](design/server/search-links.md#64-回退)，TV-01 不通过时启动 | ylgd0915 | SV-10、SV-11 |
-| TV-03 | 检索性能与精确率目标 | 性能目标已校准为热查询 p95 50 ms、冷查询 p95 100 ms，实测达到，见[测试方案](testing.md#101-中文检索)。精确率待标注。都不是验收门槛 | SV-09 初测，SV-18 已复测性能 | ylgd0915 | SV-11、SV-18 |
-| TV-04 | `signal-hook` 在 MSRV 1.92 上的构建，以及与 crossterm 共用同一版本 | 上游未声明 MSRV | clients 任务 1 核实 | silkage15 | clients 4 |
-| TV-05 | CLI release 体积与依赖影响 | 没有基线 | clients 任务 1 建立基线 | silkage15 | clients 1、9 |
-| TV-06 | 真实终端对 emoji 与 ambiguous-width 字符的显示 | 规则已定，终端差异未测 | [手工矩阵](design/clients/ci-testing.md#4-手工验证矩阵) | silkage15，Field-888 配合 | clients 5、9 |
+| TV-03 | 检索性能与精确率目标 | 性能目标已校准为热查询 p95 50 ms、冷查询 p95 100 ms，实测达到，见[测试方案](testing.md#101-中文检索)。前十精确率 0.9876，高于初始目标 0.8。都不是验收门槛 | SV-09 初测，SV-18 已复测性能，精确率随阶段验收标注，已完成 | ylgd0915 | SV-11、SV-18 |
+| TV-04 | `signal-hook` 在 MSRV 1.92 上的构建，以及与 crossterm 共用同一版本 | 已在 Rust 1.92 上通过检查，与 crossterm 共用同一版本，见[技术验证结果](testing.md#124-技术验证结果) | clients 任务 1 核实，已完成 | silkage15 | clients 4 |
+| TV-05 | CLI release 体积与依赖影响 | 基线为 12,008,048 B（约 11.45 MiB），没有运行 `cargo bloat` | clients 任务 1 建立基线，已完成 | silkage15 | clients 1、9 |
+| TV-06 | 真实终端对 emoji 与 ambiguous-width 字符的显示 | 已在 Windows Terminal 中核对，对齐正确，旗帜 emoji 没有显示为图案。Ubuntu 自带终端未测 | [手工矩阵](design/clients/ci-testing.md#4-手工验证矩阵) | silkage15，Field-888 配合 | clients 5、9 |
 
 验证方法、指标与来源见 [testing.md 第 10 节](testing.md#10-性能与技术验证)。
 
@@ -981,7 +981,7 @@ TBC-01～14 已于 2026-12-23 获人工批准，复审结论为**已确认**。�
 | DIFF-09 | [技术选型](../techStack.md)中 `rusqlite`、`libsimple` 的版本，`nucleo` 与 `nucleo-matcher`、`fd-lock` 与标准库文件锁、词典查询与回退次序，与 server 阶段设计不同 | 选错依赖或回退顺序 | 基础依赖按 TBC-13 与 server 第 6 节执行。`libsimple` 按 P1 单独验证和报批。长期文档待同步 | ylgd0915 |
 | DIFF-10 | protocol 提到握手前完成 `Migrating` 迁移，server 在 MVP1 没有迁移流程 | 可能误以为需要实现迁移 | 按 server 执行：错误码保留，MVP1 不产生 | Field-888、ylgd0915 |
 | DIFF-11 | K 组语料由 FD-12 集中提供，clients 任务 5 等可能更早需要 | 夹具可能重复 | clients 先用手工夹具，FD-12 合并后换成同一组输入 | Field-888、silkage15 |
-| DIFF-12 | [clients 的 CI 约定](design/clients/ci-testing.md#11-运行环境)为 `ubuntu-24.04`，现有工作流使用 `ubuntu-latest`，也没有 MSRV 检查 | CI 环境可能与验收平台不同 | 由 clients 任务 10 处理，在此之前不把 CI 结果当作平台验收 | silkage15 |
+| DIFF-12 | [clients 的 CI 约定](design/clients/ci-testing.md#11-运行环境)为 `ubuntu-24.04`，原工作流使用 `ubuntu-latest`，也没有 MSRV 检查 | CI 环境可能与验收平台不同 | 已由 clients 任务 10 处理：工作流固定为 `ubuntu-24.04`，并增加 Rust 1.92 检查 | silkage15 |
 | DIFF-13 | [开发模式](../devMode.md)要求非作者评审，MVP1 约定不强制交叉审批 | 合并流程理解不一 | 以 [MVP1 协作约定](README.md#5-开发与协作流程)为准，接口变更仍需双方确认 | 三人 |
 | DIFF-14 | V-15 与 K-04 对单标量转换的断言不同 | 合法 Tab 和控制字符替换可能误判 | 两者按[片段规则](#74-坐标片段与显示)验证唯一位置与转换结果，生成片段无源码区间 | Field-888、ylgd0915、silkage15 |
 | DIFF-15 | [tui-interaction](design/clients/tui-interaction.md) 要求收到 `runtime.job.failed` 时显示 `ErrorInfo`，但 [protocol 5.6](design/foundation/protocol.md#56-index) 的 Job 事件只携带 `JobInfo`，没有错误字段 | 无法从 Job 事件直接取得失败原因 | 已确认：`runtime.job.failed` 保持只携带 `JobInfo`，不扩展协议字段；失败详情从 `index.failed` 或 `IndexStatus.last_error` 获取，无法确认错误归属当前任务时 TUI 只提示任务失败 | Field-888、ylgd0915、silkage15 |

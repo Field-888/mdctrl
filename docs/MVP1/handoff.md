@@ -4,11 +4,13 @@
 
 ## 1 接手位置
 
-| 负责人 | 目录 | 第一项工作 |
+| 负责人 | 目录 | 状态 |
 | --- | --- | --- |
-| Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | 按 FD-01～FD-07 的测试要求复核 protocol 与 core，然后做 FD-08，接入 comrak |
-| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-18 已完成，结果见 [testing.md 第 12 节](testing.md#12-测试结果与证据记录)。下一步配合阶段验收 |
-| silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | clients 第二轮任务 4、6、7、8 已接入真实 server 联调；任务 6/7 收尾与任务 9/10 已在 `feat/1-clients` 完成，待联调反馈 |
+| Field-888 | `mdctrl-protocol`、`mdctrl-core`、`mdctrl-render`、`mdctrl-server/src/media/` | FD-01～FD-12 已完成，结果见[自测记录](https://github.com/Field-888/mdctrl/issues/47#issuecomment-8115379736) |
+| ylgd0915 | `mdctrl-server/src/` 下的 `dispatch/`、`assembly/`、`util/` 与各业务模块 | SV-01～SV-18 已完成，结果见 [testing.md 第 12 节](testing.md#12-测试结果与证据记录) |
+| silkage15 | `mdctrl-server/src/transport/`、`policy/`，`mdctrl-tui`，`mdctrl-cli`，CI | 任务 1～10 已完成，并接入真实 server 联调 |
+
+MVP1 阶段验收已通过，结论见 [testing.md 第 12.5 节](testing.md#125-阶段验收结论)。
 
 以下文件由多方使用，修改前先与受影响的一方确认，并单独提交：
 
@@ -27,11 +29,11 @@
 | FS-05 | `core/src/workspace/` | 实现 | `core/tests/domain.rs`、`config.rs` |
 | FS-06、FS-07、FS-09 | `core/src/document/`、`history/`、`error.rs` | 实现 | `core/tests/domain.rs` |
 | FS-08 | `core/src/bus/` | 实现 | `core/tests/bus.rs` |
-| FS-10 | `render/src/parse/`、`doc_model/` | 签名 | `render/tests/pipeline.rs`、`server/src/media/mod.rs` |
-| FS-11 | `render/src/source/` | 部分，命名实体见 FD-08 | `render/tests/source.rs` |
-| FS-12 | `render/src/layout/`、`view/` | 视口投影与反查已实现，布局为签名 | `render/tests/pipeline.rs`、`server/src/media/mod.rs` |
+| FS-10 | `render/src/parse/`、`doc_model/` | 实现 | `render/tests/parse.rs`、`doc_model.rs`、`pipeline.rs` |
+| FS-11 | `render/src/source/` | 实现 | `render/tests/source.rs` |
+| FS-12 | `render/src/layout/`、`view/` | 实现 | `render/tests/layout.rs`、`view.rs`、`pipeline.rs` |
 | FS-13 | `render/src/keys.rs` | 实现 | `server/src/media/mod.rs` |
-| FS-14、SX-07 | `server/src/media/mod.rs` | 实现文本占位，降级诊断随 FD-10 | 同文件 |
+| FS-14、SX-07 | `server/src/media/mod.rs` | 实现文本占位与降级诊断 | 同文件，`render/tests/layout.rs` |
 | FC-01、FC-02 | `protocol/src/runtime/`、`domain/`、`base/error.rs` | 实现 | `cli/src/tui_backend.rs`、`tui/src/backend.rs` |
 | FC-03、FC-04、FC-06 | `protocol/src/domain/view.rs`、`base/range.rs`、`domain/search.rs` | 实现：TUI 栅格化、显示安全、检索/反链跳转完整核对、元数据命中切换与链接分组已实现 | `tui/src/raster/`、`tui/src/state/jump.rs`、`tui/src/links.rs`、`tui/src/event.rs` |
 | FC-05、FC-07 | 无 | 实现（clients 4、5） | `tui/src/raster/width.rs`、`tui/src/event.rs`、`cli/src/output/sanitize.rs` |
@@ -60,16 +62,12 @@
 
 ## 3 临时实现
 
-代码中用 `Placeholder` 标出：
+骨架中的 `Placeholder` 已全部替换，解析、文档模型与布局均为正式实现。按设计保留到 MVP2 的占位有两处：
 
-| 位置 | 当前行为 | 替换任务 |
-| --- | --- | --- |
-| `render/src/source/text.rs` | 只解码数字实体和少量命名实体，其余按原文保留 | FD-08 |
-| `render/src/parse/mod.rs` | 检查大小与源码后返回 `ParserFailure` | FD-08 |
-| `render/src/doc_model/mod.rs` | 只接受无内容的文档 | FD-09 |
-| `render/src/layout/mod.rs` | 只接受无内容的模型 | FD-10 |
+- `server/src/media/mod.rs` 把公式、Mermaid 与图片标为不可显示，由布局输出源码或替代文本。
+- TUI 的健康入口（`H`）只显示提示。
 
-CLI 已无占位实现；`init`/`status`/`search`/`find`/`open` 均已接入真实 server。clients 相关的 `ServerSession` 临时项已清理；`mdctrl-tui` 的 `input`/`pane`/`raster`/`theme` 与 `server/src/policy/mod.rs` 仍有少量 `allow(dead_code)`，用于仅供单元测试或后续任务使用的内部项，接通后按编译器提示清理。
+`render/src/doc_model/diagnostic.rs` 中的 `doc_model.media_unsupported` 诊断尚无调用方，带有 `allow(dead_code)`。
 
 ## 4 待确认与后续补充
 
@@ -102,6 +100,8 @@ embedded 握手与请求、事件、会话关闭与锁已用真实 transport 联
 | `sha2` 0.11 | 内容指纹与 WorkspaceId | MIT OR Apache-2.0 |
 | `toml` 1.2 | 读取配置与 `meta.toml` | MIT OR Apache-2.0 |
 | `tracing` 0.1、`tracing-subscriber` 0.3 | 日志 | MIT |
+| `comrak` 0.59，不带默认 feature | Markdown 解析 | BSD-2-Clause |
+| `serde-saphyr` 1，只开 `deserialize` | 解析 YAML frontmatter | MIT OR Apache-2.0 |
 | `ratatui` 0.30 | 终端后端与缓冲区适配 | MIT |
 | `crossterm` 0.29 | 终端原始模式、输入事件与恢复 | MIT |
 | `unicode-width` 0.2 | 本地 UI 文本宽度与 Cell 计算 | MIT OR Apache-2.0 |
