@@ -90,7 +90,7 @@ ViewLink {
 }
 ```
 
-`ViewLink` 是 document 域链接结果的轻量投影；完整链接列表与反链通过 `document.links` 与 `document.backlinks` 查询。
+`ViewLink` 是 document 域链接结果的轻量投影，超长 `target` 的截短规则相同；完整链接列表与反链通过 `document.links` 与 `document.backlinks` 查询。
 
 ## 4 样式 token 与主题
 

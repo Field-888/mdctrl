@@ -1,8 +1,8 @@
 # mdctrl-server 技术设计
 
-> 文档状态：已确认 · 最后复核：2026-12-11
+> 文档状态：已确认 · 最后复核：2026-12-27
 
-server 是工作区的组合根。它持有领域状态，执行文件与数据库操作，调度 render、services 与外部 hosts，并把提交结果投影成 client 可读取的响应与订阅事件。本目录描述实现目标；当前 Rust crate 仍是 scaffold。共享契约以 foundation 定稿的 architecture、protocol、core 与 render 文档为准。[服务器组成](../../architecture.md#5-服务器组成) · [服务原语与跨域流程](../mdctrl-protocol/domain.md#5-跨域流程)
+server 是工作区的组合根。它持有领域状态，执行文件与数据库操作，调度 render、services 与外部 hosts，并把提交结果投影成 client 可读取的响应与订阅事件。本目录描述长期目标，目前已实现 [MVP1 的范围](../../MVP1/README.md#21-本阶段实现)。共享契约以 foundation 定稿的 architecture、protocol、core 与 render 文档为准。[服务器组成](../../architecture.md#5-服务器组成) · [服务原语与跨域流程](../mdctrl-protocol/domain.md#5-跨域流程)
 
 ## 模块与状态所有权
 
